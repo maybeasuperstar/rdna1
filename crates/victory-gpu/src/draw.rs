@@ -20,7 +20,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
-use crate::host::HostList;
+use crate::host::{HostList, transition};
+use crate::mesh_scratch::ScratchPool;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
@@ -1538,6 +1539,18 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        self.bind_as(list, p, &p.pso, &p.stages, compute, compute)
+    }
+
+    fn bind_as(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        pso: &ID3D12PipelineState,
+        stages: &[crate::pipeline::host::Stage],
+        roots: bool,
+        compute: bool,
+    ) -> bool {
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
@@ -1606,9 +1619,14 @@ impl State {
             0
         };
         TESTED_DEPTH.set((tested, false));
-        let root = p.root.as_raw() as usize;
+        // A mesh fallback's compute pass has a root signature of its own.
+        let (root_sig, needs_sampler_heap) = match &p.fallback {
+            Some(f) if compute && !p.compute => (&f.compute_root, f.compute_sampler_heap),
+            _ => (&p.root, p.sampler_heap),
+        };
+        let root = root_sig.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
-            if p.sampler_heap
+            if needs_sampler_heap
                 && !crate::host::fallback_heaps()
                 && !self
                     .heaps
@@ -1624,29 +1642,29 @@ impl State {
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
-                    l.SetComputeRootSignature(&p.root);
+                    l.SetComputeRootSignature(root_sig);
                 } else {
-                    l.SetGraphicsRootSignature(&p.root);
+                    l.SetGraphicsRootSignature(root_sig);
                 }
             }
             self.host_roots[usize::from(compute)] = root;
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        if self.host_pipeline != pso.as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
+            unsafe { l.SetPipelineState(pso) };
+            self.host_pipeline = pso.as_raw() as usize;
             // The title may release the pipeline before it submits the list.
-            list.bind_pipeline(&p.name, &p.pso, &p.root);
+            list.bind_pipeline(&p.name, pso, root_sig);
         }
-        for stage in &p.stages {
+        for stage in stages {
             let t = stage.translated();
             STORES.set(t.stores);
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
-            let made = self.tables(list, &t.tables, compute);
+            let made = self.tables(list, &t.tables, roots);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -1669,7 +1687,7 @@ impl State {
                 } else {
                     crate::memory::Use::Reads
                 };
-                let Some(ready) = self.memory_ready(list, t, compute, use_) else {
+                let Some(ready) = self.memory_ready(list, t, roots, use_) else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     return false;
                 };
@@ -1691,7 +1709,7 @@ impl State {
                 for u in &t.host.user_data {
                     if let RootType::Other(kind) = u.root {
                         values[u.index as usize] =
-                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
+                            self.host_word(roots, kind, u.slot, u.dword, memory.as_ref());
                         continue;
                     }
                     let fresh = made
@@ -1699,7 +1717,7 @@ impl State {
                         .find(|m| m.0 == u.slot && u.root == RootType::Table);
                     values[u.index as usize] = match fresh {
                         Some(&(_, offset)) => offset,
-                        None => self.user_value(compute, u.slot, u.root, u.dword),
+                        None => self.user_value(roots, u.slot, u.root, u.dword),
                     };
                 }
                 #[cfg(feature = "diagnostics")]
@@ -1751,7 +1769,7 @@ impl State {
                         continue;
                     }
                     let tabled = srv && crate::pipeline::host::bounded_root_srvs();
-                    let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
+                    let Some(&Root::View(address)) = self.roots_ref(roots).get(usize::from(slot))
                     else {
                         once!(slot, "a shader reads a root view the title did not set");
                         // A table left unset is undefined: a null view.
@@ -1777,7 +1795,7 @@ impl State {
                     };
                     if biased {
                         gpu -= u64::from(self.host_word(
-                            compute,
+                            roots,
                             victory_shader::emit::USER_VIEW_BIAS,
                             slot,
                             0,
@@ -1811,7 +1829,7 @@ impl State {
                     }
                     continue;
                 }
-                let address = match self.roots_ref(compute).get(usize::from(slot)) {
+                let address = match self.roots_ref(roots).get(usize::from(slot)) {
                     Some(&Root::View(address)) => Some(address),
                     _ => {
                         once!(slot, "a shader writes through a root view the title did not set");
@@ -3275,14 +3293,274 @@ impl State {
         }
     }
 
+    /// Runs a direct mesh dispatch as a compute pass into scratch buffers
+    /// followed by an ordinary draw through the fallback graphics pipeline.
+    fn dispatch_mesh_fallback(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        f: &crate::pipeline::host::MeshFallback,
+        x: u32,
+    ) -> bool {
+        if x == 0 {
+            return true;
+        }
+        let [vertices, indices, prims] = f.layout.bytes(x);
+        let aligned = |n: u64| n.next_multiple_of(256);
+        let (at_indices, at_prims) = (aligned(vertices), aligned(vertices) + aligned(indices));
+        let Ok(index_bytes) = u32::try_from(indices) else {
+            once!(x, "a mesh fallback draw with more than 4 GiB of indices");
+            return false;
+        };
+        // (At least a little past `u2`'s start, so its address is in the
+        // region even when the program has no per-primitive outputs.)
+        let Some(region) = list.mesh_scratch(at_prims + prims.max(16), ScratchPool::Data) else {
+            return false;
+        };
+        let buffer = &region.buffer;
+        list.keep(buffer);
+        let l = &list.list;
+        let (uav, read) = (
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_INDEX_BUFFER,
+        );
+        // The chunk's first use in the list: out of COMMON at once, so its
+        // state is UNORDERED_ACCESS whatever happens below.
+        if region.first {
+            // SAFETY: an open list and a live buffer.
+            unsafe { l.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COMMON, uav)]) };
+        }
+        // The mesh stage, with the title's graphics arguments, as compute.
+        if !self.bind_as(list, p, &f.compute, &p.stages[..1], false, true) {
+            return false;
+        }
+        // SAFETY: the buffer lives until the list is reset.
+        let base = unsafe { buffer.GetGPUVirtualAddress() } + region.offset;
+        // SAFETY: an open list with the compute pass bound.
+        unsafe {
+            for (param, at) in f.outputs.into_iter().zip([0, at_indices, at_prims]) {
+                l.SetComputeRootUnorderedAccessView(param, base + at);
+            }
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| self.op_text(format!("mesh {x} as compute"), false));
+            l.Dispatch(x, 1, 1);
+            l.ResourceBarrier(&[transition(buffer, uav, read)]);
+        }
+        // Then the draw, as any draw (it sets the graphics pipeline again).
+        let drawn = self.prepare_for(list, false, true);
+        if drawn {
+            self.mesh_scissor(list, true);
+            #[cfg(feature = "diagnostics")]
+            list.ran_indirect(
+                p.pso.as_raw() as usize,
+                &p.name,
+                crate::host::indirects::DIRECT,
+                x,
+                &self.user,
+            );
+            // SAFETY: an open list with the draw bound.
+            unsafe {
+                for (param, at) in f.inputs.into_iter().zip([0, at_indices, at_prims]) {
+                    l.SetGraphicsRootShaderResourceView(param, base + at);
+                }
+                l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4)); // triangle list
+                #[cfg(feature = "diagnostics")]
+                list.note_op(|| self.op_text(format!("mesh {x} drawn"), false));
+                let n = 3 * f.layout.max_primitives * x;
+                if f.expanded {
+                    // Three corners per primitive, read through t1 and t2.
+                    l.DrawInstanced(n, 1, 0, 0);
+                } else {
+                    l.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
+                        BufferLocation: base + at_indices,
+                        SizeInBytes: index_bytes,
+                        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+                    }));
+                    l.DrawIndexedInstanced(n, 1, 0, 0, 0);
+                }
+            }
+            self.drew(list, Some(p));
+            self.mesh_scissor(list, false);
+            // Later draws keep the title's topology.
+            self.set_topology(list, self.topology);
+        }
+        // SAFETY: an open list; the chunk is back in UNORDERED_ACCESS for the
+        // list's next draws.
+        unsafe { l.ResourceBarrier(&[transition(buffer, read, uav)]) };
+        list.mesh_scratch_recycle();
+        drawn
+    }
+
+    /// An indirect mesh dispatch with a pipeline drawn without mesh shaders
+    /// ([`crate::mesh_indirect`]): `records` clamped records `stride` bytes
+    /// apart at host address `args` (and their count at `count`), in
+    /// NON_PIXEL_SHADER_RESOURCE / COMMON. False if it cannot run.
+    fn indirect_mesh_fallback(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        f: &crate::pipeline::host::MeshFallback,
+        (args, stride, records): (u64, u32, u32),
+        count: Option<u64>,
+    ) -> bool {
+        use crate::mesh_indirect::{COMPUTE_STRIDE, draw_stride};
+        let (Some(signatures), Some(convert)) = (&f.signatures, crate::mesh_indirect::convert())
+        else {
+            once!("indirect mesh dispatches without mesh shaders dropped");
+            return false;
+        };
+        if records == 0 {
+            return true;
+        }
+        let regions = crate::mesh_indirect::regions(&f.layout);
+        let draws = (u64::from(records) * u64::from(COMPUTE_STRIDE)).next_multiple_of(256);
+        let commands_len = draws + u64::from(records) * u64::from(draw_stride(f.expanded));
+        let (Ok(draws32), Ok(index_bytes)) =
+            (u32::try_from(draws), u32::try_from(regions.index_bytes))
+        else {
+            once!(
+                records,
+                "an indirect mesh dispatch too large for the fallback"
+            );
+            return false;
+        };
+        let (Some(data), Some(commands)) = (
+            list.mesh_scratch(regions.bytes, ScratchPool::Data),
+            list.mesh_scratch(commands_len, ScratchPool::Commands),
+        ) else {
+            return false;
+        };
+        list.keep(&data.buffer);
+        list.keep(&commands.buffer);
+        let l = &list.list;
+        // SAFETY: an open list; the buffers live until the list is reset.
+        let (base, commands_gpu) = unsafe {
+            (
+                data.buffer.GetGPUVirtualAddress() + data.offset,
+                commands.buffer.GetGPUVirtualAddress() + commands.offset,
+            )
+        };
+        let plan = crate::mesh_indirect::plan(
+            (records, stride, count.is_some()),
+            &f.layout,
+            &regions,
+            f.expanded,
+            base,
+            draws32,
+        );
+        let read =
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_INDEX_BUFFER;
+        let (common, uav, argument) = (
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+        );
+        // The chunks rest in UNORDERED_ACCESS (out of COMMON on their first
+        // use in the list). The pass reads the records the clamp just wrote.
+        let (data_buffer, commands_buffer) = (&data.buffer, &commands.buffer);
+        let first: Vec<_> = [&data, &commands]
+            .into_iter()
+            .filter(|r| r.first)
+            .map(|r| transition(&r.buffer, common, uav))
+            .collect();
+        if !first.is_empty() {
+            // SAFETY: an open list and live buffers.
+            unsafe { l.ResourceBarrier(&first) };
+        }
+        // The groups past the output buffer are counted in the list's
+        // budget words (the frame line says them).
+        crate::mesh_indirect::record(l, convert, &plan, args, count, commands_gpu, list.budget());
+        // SAFETY: an open list and a live buffer.
+        unsafe { l.ResourceBarrier(&[transition(commands_buffer, uav, argument)]) };
+        // The pass replaced the compute root signature and pipeline.
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+        let mut drawn = false;
+        if self.bind_as(list, p, &f.compute, &p.stages[..1], false, true) {
+            // SAFETY: an open list with the compute pass bound and the
+            // commands in INDIRECT_ARGUMENT.
+            unsafe {
+                #[cfg(feature = "diagnostics")]
+                list.note_op(|| self.op_text(format!("indirect mesh {records} as compute"), false));
+                l.ExecuteIndirect(
+                    &signatures.compute,
+                    records,
+                    commands_buffer,
+                    commands.offset,
+                    None,
+                    0,
+                );
+                l.ResourceBarrier(&[transition(data_buffer, uav, read)]);
+            }
+            drawn = self.prepare_for(list, false, true);
+            if drawn {
+                self.mesh_scissor(list, true);
+                #[cfg(feature = "diagnostics")]
+                list.ran_indirect(p.pso.as_raw() as usize, &p.name, 10, records, &self.user);
+                // SAFETY: an open list with the draw bound.
+                unsafe {
+                    // t0 changes per command; t1 and t2 are the regions'.
+                    for (param, at) in f
+                        .inputs
+                        .into_iter()
+                        .zip([0, regions.indices, regions.prims])
+                    {
+                        l.SetGraphicsRootShaderResourceView(param, base + at);
+                    }
+                    l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4)); // triangle list
+                    if !f.expanded {
+                        l.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
+                            BufferLocation: base + regions.indices,
+                            SizeInBytes: index_bytes,
+                            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+                        }));
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    list.note_op(|| self.op_text(format!("indirect mesh {records} drawn"), false));
+                    l.ExecuteIndirect(
+                        &signatures.draw,
+                        records,
+                        commands_buffer,
+                        commands.offset + draws,
+                        None,
+                        0,
+                    );
+                }
+                self.drew(list, Some(p));
+                self.mesh_scissor(list, false);
+                self.set_topology(list, self.topology);
+            }
+            // SAFETY: an open list and a live buffer.
+            unsafe { l.ResourceBarrier(&[transition(data_buffer, read, uav)]) };
+        }
+        // Both chunks back in UNORDERED_ACCESS for the list's next draws.
+        // SAFETY: an open list and a live buffer.
+        unsafe { l.ResourceBarrier(&[transition(commands_buffer, argument, uav)]) };
+        list.mesh_scratch_recycle();
+        drawn
+    }
+
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = mesh_test() != 1
-            && mesh_kept(self.pipeline)
+        let kept = mesh_test() != 1 && mesh_kept(self.pipeline);
+        if kept
+            && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && let Some(f) = &p.fallback
+        {
+            if self.dispatch_mesh_fallback(list, p, f, x) {
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+            } else {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                dropped(self.pipeline);
+            }
+            return;
+        }
+        let ran = kept
             && self.prepare_for(list, false, true)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
@@ -4052,13 +4330,6 @@ impl State {
             },
             None => None,
         };
-        let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
-            .then(|| host_signature(kind, stride))
-            .flatten()
-        else {
-            why("no host signature");
-            return false;
-        };
         if kind == MESH && (mesh_test() == 1 || !mesh_kept(self.pipeline)) {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
@@ -4153,6 +4424,46 @@ impl State {
                 });
                 (bounded, 0)
             }
+        };
+        // A mesh pipeline drawn without mesh shaders: its own pass and two
+        // executions instead (moving `bounded` from INDIRECT_ARGUMENT to
+        // NON_PIXEL_SHADER_RESOURCE for `mesh_indirect::record`, then back).
+        if kind == MESH
+            && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && let Some(f) = &p.fallback
+        {
+            list.keep(&bounded);
+            let (argument, read) = (
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            );
+            // SAFETY: an open list and `bounded` in INDIRECT_ARGUMENT from `bound`/window.
+            let bounded_gpu = unsafe {
+                list.list
+                    .ResourceBarrier(&[transition(&bounded, argument, read)]);
+                bounded.GetGPUVirtualAddress() + at
+            };
+            let count = counter.as_ref().map(|(s, at)| s.gpu(*at));
+            let ran = self.indirect_mesh_fallback(list, p, f, (bounded_gpu, stride, max), count);
+            // SAFETY: an open list; return `bounded` to INDIRECT_ARGUMENT for
+            // subsequent window hits and list state consistency.
+            unsafe {
+                list.list
+                    .ResourceBarrier(&[transition(&bounded, read, argument)]);
+            }
+            if ran {
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+            } else {
+                why("mesh fallback could not run");
+            }
+            return ran;
+        }
+        let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
+            .then(|| host_signature(kind, stride))
+            .flatten()
+        else {
+            why("no host signature");
+            return false;
         };
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),

@@ -52,6 +52,10 @@ mod indirect;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
+mod mesh_indirect;
+#[cfg(windows)]
+mod mesh_scratch;
+#[cfg(windows)]
 mod port;
 #[cfg(windows)]
 mod port_cbv;

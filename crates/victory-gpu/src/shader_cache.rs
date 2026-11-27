@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 const FORMAT: u32 = 2;
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, UserData};
+use victory_shader::emit::{HostShader, MeshFallback, MeshLayout, StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
@@ -180,18 +180,57 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     }
 }
 
+/// A container's mesh program run as compute (hosts without mesh shaders,
+/// issue #3), from the cache when there is one.
+pub(crate) fn mesh_fallback(container: &[u8]) -> Result<MeshFallback, String> {
+    let translate =
+        |c: &[u8]| victory_shader::emit::translate_mesh_as_compute(c).map_err(|e| e.to_string());
+    match CACHE.get() {
+        Some(cache) => cached_as(
+            cache,
+            &build(),
+            SOURCE,
+            container,
+            &MESH_FALLBACK,
+            translate,
+            refresh_in_runs(),
+        ),
+        None => translate(container),
+    }
+}
+
+/// How one kind of entry is named and written.
+struct Kind<T: 'static> {
+    id: &'static str,
+    encode: fn(&T, &str) -> Vec<u8>,
+    decode: fn(&[u8]) -> Option<(T, Vec<u8>)>,
+}
+
+const SHADER: Kind<HostShader> = Kind {
+    id: "shader.dxil",
+    encode,
+    decode,
+};
+
+const MESH_FALLBACK: Kind<MeshFallback> = Kind {
+    id: "shader.mesh-fallback.dxil",
+    encode: encode_fallback,
+    decode: decode_fallback,
+};
+
 /// The cache entry's converter: the build and the container in, the
 /// encoded translation out. `ran` tells a miss from a hit.
-struct Translate<'a, F> {
+struct Translate<'a, T: 'static, F> {
     translate: F,
+    kind: &'static Kind<T>,
     /// The build of the translator, written into the entry.
     source: &'a str,
     ran: AtomicBool,
 }
 
-impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<'_, F> {
+impl<T: 'static, F: Fn(&[u8]) -> Result<T, String> + Send + Sync> Converter for Translate<'_, T, F> {
     fn id(&self) -> &'static str {
-        "shader.dxil"
+        self.kind.id
     }
     fn version(&self) -> u32 {
         // The build fingerprint in the input does the versioning.
@@ -200,7 +239,7 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
         let shader = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
-        Ok(encode(&shader, self.source))
+        Ok((self.kind.encode)(&shader, self.source))
     }
 }
 
@@ -225,18 +264,31 @@ fn cached_by(
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
     refresh: bool,
 ) -> Result<HostShader, String> {
+    cached_as(cache, build, source, container, &SHADER, translate, refresh)
+}
+
+fn cached_as<T: PartialEq + 'static>(
+    cache: &Cache,
+    build: &[u8; 32],
+    source: &str,
+    container: &[u8],
+    kind: &'static Kind<T>,
+    translate: impl Fn(&[u8]) -> Result<T, String> + Send + Sync,
+    refresh: bool,
+) -> Result<T, String> {
     let input = [&build[..], container].concat();
     let converter = Translate {
         translate,
+        kind,
         source,
         ran: AtomicBool::new(false),
     };
-    let mut old: Option<HostShader> = None;
+    let mut old: Option<T> = None;
     for _ in 0..3 {
         let path = cache
             .get_or_convert(&converter, &input)
             .map_err(|e| format!("{e:#}"))?;
-        if let Some((shader, made_by)) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
+        if let Some((shader, made_by)) = std::fs::read(&path).ok().and_then(|b| (kind.decode)(&b)) {
             let ran = converter.ran.load(Ordering::Relaxed);
             if !ran && made_by != source.as_bytes() {
                 STALE.fetch_add(1, Ordering::Relaxed);
@@ -455,6 +507,72 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
     ))
 }
 
+const FALLBACK_MAGIC: &[u8; 4] = b"VMF2";
+
+/// The compute and vertex shaders as [`encode`]s, length-prefixed, then
+/// `expanded` and the layout's words.
+fn encode_fallback(f: &MeshFallback, source: &str) -> Vec<u8> {
+    let mut out = FALLBACK_MAGIC.to_vec();
+    for s in [&f.compute, &f.vertex] {
+        let bytes = encode(s, source);
+        out.extend((bytes.len() as u32).to_le_bytes());
+        out.extend(bytes);
+    }
+    let l = &f.layout;
+    for v in [
+        u32::from(f.expanded),
+        l.threads,
+        l.max_vertices,
+        l.max_primitives,
+        l.vertex_dwords,
+        l.primitive_dwords,
+    ] {
+        out.extend(v.to_le_bytes());
+    }
+    out
+}
+
+fn decode_fallback(bytes: &[u8]) -> Option<(MeshFallback, Vec<u8>)> {
+    let mut rest = bytes.strip_prefix(FALLBACK_MAGIC)?;
+    let mut take = |n: usize| -> Option<&[u8]> {
+        let (head, tail) = rest.split_at_checked(n)?;
+        rest = tail;
+        Some(head)
+    };
+    let word = |b: &[u8]| -> Option<u32> { Some(u32::from_le_bytes(b.try_into().ok()?)) };
+    let n = word(take(4)?)? as usize;
+    let (compute, made_by) = decode(take(n)?)?;
+    let n = word(take(4)?)? as usize;
+    let (vertex, _) = decode(take(n)?)?;
+    let mut words = [0u32; 6];
+    for w in &mut words {
+        *w = word(take(4)?)?;
+    }
+    let [
+        expanded,
+        threads,
+        max_vertices,
+        max_primitives,
+        vertex_dwords,
+        primitive_dwords,
+    ] = words;
+    (rest.is_empty() && expanded <= 1).then_some((
+        MeshFallback {
+            compute,
+            vertex,
+            expanded: expanded == 1,
+            layout: MeshLayout {
+                threads,
+                max_vertices,
+                max_primitives,
+                vertex_dwords,
+                primitive_dwords,
+            },
+        },
+        made_by,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -532,6 +650,62 @@ mod tests {
             }
         }
         files
+    }
+
+    fn fallback() -> MeshFallback {
+        let mut vertex = shader();
+        vertex.stage = HwStage::Vs;
+        MeshFallback {
+            compute: HostShader {
+                stage: HwStage::Ms,
+                ..shader()
+            },
+            vertex,
+            expanded: true,
+            layout: MeshLayout {
+                threads: 64,
+                max_vertices: 64,
+                max_primitives: 126,
+                vertex_dwords: 12,
+                primitive_dwords: 4,
+            },
+        }
+    }
+
+    #[test]
+    fn mesh_fallbacks_come_back_from_the_cache_apart_from_translations() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [7u8; 32];
+        let container = b"a console container".as_slice();
+        let runs = AtomicU64::new(0);
+        let translate = |_: &[u8]| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(fallback())
+        };
+        let get = || cached_as(&cache, &build, "test", container, &MESH_FALLBACK, translate, false);
+        assert_eq!(get(), Ok(fallback()));
+        assert_eq!(get(), Ok(fallback()));
+        assert_eq!(runs.load(Ordering::Relaxed), 1, "the second came from disk");
+        // The same container's plain translation is an entry of its own.
+        assert_eq!(
+            cached(&cache, &build, container, |_| Ok(shader()), false),
+            Ok(shader())
+        );
+        assert_eq!(get(), Ok(fallback()));
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn mesh_fallback_entries_round_trip_and_reject_damage() {
+        let bytes = encode_fallback(&fallback(), "made by");
+        assert_eq!(
+            decode_fallback(&bytes),
+            Some((fallback(), b"made by".to_vec()))
+        );
+        assert_eq!(decode_fallback(&bytes[..bytes.len() - 1]), None);
+        assert_eq!(decode_fallback(&[bytes.as_slice(), &[0]].concat()), None);
+        assert_eq!(decode_fallback(&encode(&shader(), "made by")), None);
     }
 
     #[test]

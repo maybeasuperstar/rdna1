@@ -1336,6 +1336,8 @@ pub(crate) struct HostList {
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
+    /// Device-local chunks for mesh fallback draws (`crate::mesh_scratch`).
+    mesh_scratch: Mutex<crate::mesh_scratch::MeshScratch>,
     /// Host texture states the list assumes, by host copy: at its start and
     /// at its end. Lists are recorded on many threads and run in submission
     /// order, so the transitions from a texture's real state are made at
@@ -1896,13 +1898,18 @@ fn list_number(name: &str) -> Option<u32> {
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
-/// count a record asked for, and the groups asked in all (from the lists'
-/// budget buffers, a run late).
-static MESH_GROUPS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// count a record asked for, the groups asked in all, the most groups one
+/// dispatch asked for, and the groups past the output buffer, not drawn
+/// (from the lists' budget buffers, a run late).
+static MESH_GROUPS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// Indirect records that ran empty for want of their list's budget, and the
 /// largest cost of one (told from 2^22 on), likewise.
 static BUDGET_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// A list's budget words: the budget, the clamp notes (words 1..=4), and the
+/// mesh fallback argument-pass notes (words 5..=6).
+const BUDGET_WORDS: usize = 7;
 
 /// Whether a list's indirect-work budget lives in the card's own memory
 /// (`VICTORY_INDIRECT_CARD_BUDGET=0` keeps it in memory the CPU maps, as
@@ -4199,6 +4206,19 @@ impl Host {
         })
     }
 
+    /// Whether mesh programs run as compute and draw what they wrote with
+    /// a vertex shader: on hosts without mesh shaders, or everywhere with
+    /// `VICTORY_MESH_FALLBACK=1` (to compare).
+    pub(crate) fn mesh_fallback(&self) -> bool {
+        static FALLBACK: OnceLock<bool> = OnceLock::new();
+        *FALLBACK.get_or_init(|| {
+            let forced = std::env::var("VICTORY_MESH_FALLBACK").is_ok_and(|v| v == "1");
+            let fallback = forced || !self.mesh_shaders();
+            tracing::info!(fallback, forced, "mesh programs run as compute");
+            fallback
+        })
+    }
+
     /// Whether the host GPU supports the depth bounds test; logged once.
     pub(crate) fn depth_bounds(&self) -> bool {
         static BOUNDS: OnceLock<bool> = OnceLock::new();
@@ -4309,6 +4329,7 @@ impl Host {
                 list: rec::Rec::new(list),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
+                mesh_scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
                 prelude,
@@ -6615,6 +6636,7 @@ impl HostList {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
+        self.mesh_scratch.lock().unwrap_or_else(|e| e.into_inner()).reset();
         {
             let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
             let left = std::mem::take(&mut args.1);
@@ -7334,6 +7356,27 @@ impl HostList {
         scratch.chunks.iter().map(|c| c.1).sum()
     }
 
+    /// Device-local memory of at least `len` bytes in `pool` for a mesh
+    /// fallback draw (reused after [`Self::mesh_scratch_recycle`] or reset).
+    pub(crate) fn mesh_scratch(
+        &self,
+        len: u64,
+        pool: crate::mesh_scratch::ScratchPool,
+    ) -> Option<crate::mesh_scratch::ScratchRegion> {
+        self.mesh_scratch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .alloc(len, pool)
+    }
+
+    /// Reuses mesh fallback chunks across draws on this list.
+    pub(crate) fn mesh_scratch_recycle(&self) {
+        self.mesh_scratch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .recycle();
+    }
+
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
@@ -7363,7 +7406,10 @@ impl HostList {
                 let (refused, biggest) = (words.add(3).read_volatile(), words.add(4).read_volatile());
                 BUDGET_NOTES[0].fetch_add(u64::from(refused), Ordering::Relaxed);
                 BUDGET_NOTES[1].fetch_max(u64::from(biggest), Ordering::Relaxed);
-                for k in 0..5 {
+                let (dispatch, dropped) = (words.add(5).read_volatile(), words.add(6).read_volatile());
+                MESH_GROUPS[2].fetch_max(u64::from(dispatch), Ordering::Relaxed);
+                MESH_GROUPS[3].fetch_add(u64::from(dropped), Ordering::Relaxed);
+                for k in 0..BUDGET_WORDS {
                     words.add(k).write_volatile(0);
                 }
             });
@@ -7398,8 +7444,8 @@ impl HostList {
         };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
-        let zeros = [0u64, 4, 8, 12, 16].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
-            Dest: at + offset,
+        let zeros: [_; BUDGET_WORDS] = std::array::from_fn(|k| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+            Dest: at + 4 * k as u64,
             Value: 0,
         });
         // SAFETY: an open list; the buffer is the list's own and in the
@@ -7439,7 +7485,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
+            self.list.CopyBufferRegion(mapped, 4, card, 4, 4 * (BUDGET_WORDS as u64 - 1));
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -9359,10 +9405,15 @@ impl Meter {
             let indirect = crate::list::take_indirect() as f64 / frames;
             let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
             let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
+            let mesh_dispatch = MESH_GROUPS[2].swap(0, Ordering::Relaxed);
+            let mesh_dropped = MESH_GROUPS[3].swap(0, Ordering::Relaxed) as f64 / frames;
             let refused = BUDGET_NOTES[0].swap(0, Ordering::Relaxed) as f64 / frames;
             let biggest = BUDGET_NOTES[1].swap(0, Ordering::Relaxed);
             tracing::info!(
-                "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22)"
+                "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; \
+                 at most {mesh_dispatch} groups in one dispatch, {mesh_dropped:.0} groups per frame past the output buffer and not drawn \
+                 ({} MiB, VICTORY_MESH_INDIRECT_MB); {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22)",
+                crate::mesh_indirect::bytes() >> 20
             );
             crate::shadow::exact_line(frames);
             crate::descriptor::sync_line(frames);
@@ -9436,6 +9487,18 @@ impl Meter {
             if !five {
                 return;
             }
+                let mesh = crate::mesh_scratch::chunk_bytes();
+                if mesh.total > 0 || mesh.made > 0 {
+                    let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
+                    tracing::info!(
+                        "mesh_chunks={:.1}MiB(live={:.1}, free={:.1}, retiring={:.1}, made={})",
+                        mib(mesh.total),
+                        mib(mesh.live),
+                        mib(mesh.free),
+                        mib(mesh.retiring),
+                        mesh.made,
+                    );
+                }
                 tracing::info!(
                     "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                     crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
