@@ -195,6 +195,21 @@ pub struct Io {
 /// Raises the I/O of `p`, built from `native`'s patched code. Fails for
 /// stages whose stage data is not read and on constructs not covered yet.
 pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
+    raise_structured(p, native, None)
+}
+
+/// [`raise`] knowing `st`, the per-lane form the program is emitted with:
+/// a write that needs no old value there (no guard, and it writes whole
+/// dwords: [`Inst::writes_whole_dwords`]) does not count as a use of the
+/// value it overwrites. Without it, an interpolation's first half whose
+/// register a later instruction overwrites (an `image_sample` result, a
+/// `v_fma_mix_f32`) reads as data, and its attribute as per vertex: on
+/// hosts without barycentrics (RDNA1) the pixel shader is then refused.
+pub fn raise_structured(
+    p: &Program,
+    native: &NativeProgram,
+    st: Option<&crate::structure::Structured>,
+) -> Result<Io, ShaderError> {
     let unsupported = |offset, what| ShaderError::Unsupported { offset, what };
     let (loaded, ps_inputs, params) = match (&native.io, native.stage) {
         (
@@ -486,7 +501,24 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                 .map(move |(i, inst)| ((b, i), inst))
         })
         .filter(|(s, _)| !folded.contains(s))
-        .flat_map(|(_, inst)| inst.reads.iter().map(|r| r.1))
+        .flat_map(|((b, i), inst)| {
+            // The old values an unguarded whole-dword write reads go nowhere:
+            // every lane that runs it writes all of each dword.
+            let unguarded = st.is_some_and(|st| {
+                st.guards.get(b).and_then(|g| g.get(i)).is_some_and(Option::is_none)
+            });
+            let dead = if unguarded && inst.writes_whole_dwords() {
+                let operands = operand_reads(p, inst);
+                inst.writes
+                    .iter()
+                    .map(|w| w.0)
+                    .filter(|r| matches!(r, Reg::V(_)) && !operands.contains(r))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            inst.reads.iter().filter(move |r| !dead.contains(&r.0)).map(|r| r.1)
+        })
         .collect();
     loop {
         let before = used.len();
@@ -816,6 +848,53 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(&io.interps[..], [(_, Interp::Weighted { .. })]));
+    }
+
+    #[test]
+    fn a_first_half_whose_register_is_overwritten_whole_still_pairs() {
+        // An f16 pair (v_interp_p1ll_f16 v15, v0, attr1.z, then
+        // v_interp_p2_f16 v20, v1, attr1.z, v15), v15 written again, and
+        // v20 exported.
+        let words = |overwrite: &[u32]| {
+            let mut w = vec![0xD742_000F, 0x0002_0081, 0xD75A_0014, 0x043E_0281];
+            w.extend_from_slice(overwrite);
+            w.extend([0xF800_180F, 0x1414_1414, S_ENDPGM]);
+            w
+        };
+        let native = pixel(
+            vec![PsInput {
+                attr: 1,
+                mask: 0xF,
+                fp16: true,
+                ..TEXCOORD
+            }],
+            2,
+        );
+        let raised = |w: &[u32]| {
+            let p = program(w);
+            let st = crate::structure::structure(&p).unwrap();
+            (
+                raise(&p, &native).unwrap(),
+                raise_structured(&p, &native, Some(&st)).unwrap(),
+            )
+        };
+        let weighted = |io: &Io| {
+            io.interps
+                .iter()
+                .any(|(_, i)| matches!(i, Interp::Weighted { .. }))
+        };
+        // v_cvt_f32_f16 v15, v20 writes all of v15 in every lane: the old
+        // value it reads is the first half's, for lanes that do not run it.
+        let (plain, structured) = raised(&words(&[0x7E1E_1714]));
+        assert!(weighted(&plain));
+        assert!(!weighted(&structured));
+        assert!(structured.interps.iter().all(|(_, i)| matches!(i, Interp::Interpolated { .. })));
+        // v_cvt_f16_f32 v15, v20 keeps v15's high half.
+        let (_, structured) = raised(&words(&[0x7E1E_1514]));
+        assert!(weighted(&structured));
+        // After v_cmpx_gt_f32 v0, v1 the lanes outside EXEC keep v15.
+        let (_, structured) = raised(&words(&[0x7C28_0300, 0x7E1E_1714]));
+        assert!(weighted(&structured));
     }
 
     #[test]

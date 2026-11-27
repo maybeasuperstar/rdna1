@@ -524,7 +524,7 @@ pub fn translate_mesh_as_compute(container: &[u8]) -> Result<MeshFallback, Shade
     // As `translate`: structurisation first, for per-lane descriptors.
     let st = structure::structure(&p);
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
-    let io = io::raise(&p, &native)?;
+    let io = io::raise_structured(&p, &native, st.as_ref().ok())?;
     let st = st?;
     emit_mesh_as_compute(&c, &native, &p, &st, &io, &res)
 }
@@ -635,7 +635,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     // failure is reported after the earlier stages').
     let st = structure::structure(&p);
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
-    let io = io::raise(&p, &native)?;
+    let io = io::raise_structured(&p, &native, st.as_ref().ok())?;
     let st = st?;
     emit(&c, &native, &p, &st, &io, &res)
 }
@@ -721,7 +721,7 @@ pub fn emit(
         let form = |p: Option<ir::Program>| {
             p.and_then(|p| {
                 let st = structure::structure(&p).ok()?;
-                let io = io::raise(&p, native).ok()?;
+                let io = io::raise_structured(&p, native, Some(&st)).ok()?;
                 let res = resource::track(&p, &native.layout, native.stage, Some(&st)).ok()?;
                 Some((p, st, io, res))
             })
@@ -856,7 +856,7 @@ pub fn emit(
     }
     let p = ir::thread_edges(p, &edges)?;
     let st = structure::structure(&p)?;
-    let io = io::raise(&p, native)?;
+    let io = io::raise_structured(&p, native, Some(&st))?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
     emit_program(c, native, &p, &st, &io, &res).map(|(shader, _)| shader)
 }
@@ -893,7 +893,7 @@ fn widen(
     let mut wide = std::collections::HashSet::new();
     loop {
         let st = structure::structure_wide(p, &wide)?;
-        let io = io::raise(p, native)?;
+        let io = io::raise_structured(p, native, Some(&st))?;
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         lower::take_needs();
         let r = emit_program(c, native, p, &st, &io, &res);
@@ -3202,17 +3202,20 @@ mod barycentric_tests {
         pixel(&words, PERSP_CENTER).unwrap()
     }
 
-    #[test]
+    /// One triangle covers an 8x8 target, with attribute values 2, 6, 10:
+    /// POSITION and TEXCOORD.x per vertex ([`texcoord_vs`]).
     #[cfg(windows)]
-    fn first_half_values_render_on_hardware_and_warp() {
+    const TRIANGLE: [f32; 24] = [
+        -1.0, 1.0, 0.5, 1.0, 2.0, 0.0, 0.0, 0.0, -1.0, -3.0, 0.5, 1.0, 6.0, 0.0, 0.0, 0.0, 3.0,
+        1.0, 0.5, 1.0, 10.0, 0.0, 0.0, 0.0,
+    ];
+
+    /// Passes POSITION and TEXCOORD through, with TEXCOORD in the same
+    /// output row as the translated pixel shader's input signature.
+    #[cfg(windows)]
+    fn texcoord_vs() -> HostShader {
         use super::bitcode::{Attr, Term};
-        use super::host::{Draw, Host};
         use super::shader::Shader;
-        let _one = super::valu_tests::ONE_AT_A_TIME
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        // Pass POSITION and TEXCOORD through, with TEXCOORD in the same
-        // output row as the translated pixel shader's input signature.
         let mut s = Shader::new(false);
         s.inputs = vec![element("POSITION", 0, 0), element("TEXCOORD", 0, 1)];
         for e in &mut s.inputs {
@@ -3251,11 +3254,18 @@ mod barycentric_tests {
             root_indexed_views: Vec::new(),
         };
         validate(&vs);
-        // One triangle covers an 8x8 target, with attribute values 2, 6, 10.
-        let vertices = [
-            -1.0, 1.0, 0.5, 1.0, 2.0, 0.0, 0.0, 0.0, -1.0, -3.0, 0.5, 1.0, 6.0, 0.0, 0.0, 0.0, 3.0,
-            1.0, 0.5, 1.0, 10.0, 0.0, 0.0, 0.0,
-        ];
+        vs
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn first_half_values_render_on_hardware_and_warp() {
+        use super::host::{Draw, Host};
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let vs = texcoord_vs();
+        let vertices = TRIANGLE;
         let mut ran = 0;
         for (backend, warp) in [("hardware", false), ("WARP", true)] {
             let Ok(host) = Host::new(warp) else { continue };
@@ -3316,6 +3326,120 @@ mod barycentric_tests {
         }
         if ran == 0 {
             eprintln!("no SM 6.6 host with barycentrics; GPU checks skipped");
+        }
+    }
+
+    /// An f16 pair whose first half's register is written again, as the
+    /// title's pixel shaders do: TEXCOORD.x, as an f32, to MRT0. `structured`
+    /// raises the I/O knowing the per-lane form ([`io::raise_structured`]).
+    fn f16_pair_pixel(structured: bool) -> HostShader {
+        let [e0, e1] = exp_mrt0(4);
+        let words = [
+            0xD742_0002,
+            0x0002_0000, // v_interp_p1ll_f16 v2, v0, attr0.x
+            0xD75A_0003,
+            0x040A_0200, // v_interp_p2_f16 v3, v1, attr0.x, v2
+            0x7E04_1703, // v_cvt_f32_f16 v2, v3: all of v2 again
+            0x7E08_1703, // v_cvt_f32_f16 v4, v3
+            e0,
+            e1,
+            S_ENDPGM,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ps {
+                inputs: vec![PsInput {
+                    usage: Usage::Generic,
+                    row: 0,
+                    mask: 0b1111,
+                    attr: 0,
+                    flat: false,
+                    fp16: true,
+                    pack2: false,
+                    row2: 0,
+                }],
+                input_addr: PERSP_CENTER,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let mut target = element("SV_Target", 16, 0);
+        target.usage = 15;
+        let isg1 = container::signature(&[element("TEXCOORD", 0, 0)], true);
+        let osg1 = container::signature(&[target], false);
+        let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, None).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let io = io::raise_structured(&p, &native, structured.then_some(&st)).unwrap();
+        emit(&c, &native, &p, &st, &io, &res).unwrap()
+    }
+
+    /// The old value `v_cvt_f32_f16 v2` reads is for lanes that do not run
+    /// it, and every lane does: the pair stays one host interpolation, and
+    /// a host without barycentrics (RDNA1) takes the shader.
+    #[test]
+    fn a_first_half_written_over_whole_needs_no_barycentrics() {
+        let plain = f16_pair_pixel(false);
+        assert_ne!(parts(&plain).0 & 0x2_0000, 0, "the I/O without the per-lane form");
+        let shader = f16_pair_pixel(true);
+        let (features, inputs) = parts(&shader);
+        assert_eq!(features & 0x2_0000, 0, "Barycentrics feature");
+        assert!(inputs.iter().all(|e| e.kind != 28), "{inputs:?}");
+        assert_eq!(texcoord_mode(&shader), 2, "TEXCOORD interpolated (perspective)");
+        validate(&shader);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_first_half_written_over_whole_renders_on_hardware_and_warp() {
+        use super::host::{Draw, Host};
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let vs = texcoord_vs();
+        let ps = f16_pair_pixel(true);
+        let mut ran = 0;
+        for (backend, warp) in [("hardware", false), ("WARP", true)] {
+            let Ok(host) = Host::new(warp) else { continue };
+            let (root, pso) = host.pipeline(&vs, &ps).expect("f16 interpolation pipeline");
+            let out = host
+                .draw(
+                    &root,
+                    &pso,
+                    &Draw {
+                        roots: Vec::new(),
+                        textures: &[],
+                        samplers: &[],
+                        vertices: &TRIANGLE,
+                        stride: 32,
+                        size: (8, 8),
+                        mesh_groups: 0,
+                    },
+                )
+                .expect("draw f16 interpolation");
+            for (n, texel) in out.iter().enumerate() {
+                let i = (n / 8) as f32 / 16.0 + 0.5 / 16.0;
+                let j = (n % 8) as f32 / 16.0 + 0.5 / 16.0;
+                let want = 2.0 + i * 4.0 + j * 8.0;
+                // f16 steps are 1/256 between 2 and 4, 1/128 above.
+                assert!(
+                    (texel[0] - want).abs() < 1e-2,
+                    "{backend} pixel={n}: got {}, want {want}",
+                    texel[0]
+                );
+            }
+            ran += 1;
+            eprintln!("f16 interpolation renders correctly on {backend}");
+        }
+        if ran == 0 {
+            eprintln!("no SM 6.6 host; GPU checks skipped");
         }
     }
 

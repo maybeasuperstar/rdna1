@@ -115,6 +115,64 @@ impl Inst {
         self.machine.name().unwrap_or("")
     }
 
+    /// Whether every VGPR dword the instruction writes gets all of its bits
+    /// in each lane the instruction runs in, so only lanes outside EXEC keep
+    /// an old value. Conservative: false for writes of part of a dword
+    /// (16-bit results, SDWA, `d16`), for DPP and lane writes that keep the
+    /// old value elsewhere, for results that depend on it (accumulators,
+    /// atomics), and for what is not listed.
+    pub fn writes_whole_dwords(&self) -> bool {
+        let name = self.name();
+        match &self.fields {
+            Fields::Valu(v) => {
+                const KEEPS: [&str; 11] = [
+                    "writelane", "mixlo", "mixhi", "permlane", "movrel", "swap", "mac", "dot2c",
+                    "dot4c", "dot8c", "v_interp_p2",
+                ];
+                if v.sdwa.is_some() || v.dpp.is_some() || KEEPS.iter().any(|k| name.contains(k)) {
+                    return false;
+                }
+                // An f32 result from 16-bit vertex values.
+                name == "v_interp_p1ll_f16" || result_dwords_whole(name)
+            }
+            // `v_interp_p2_f32` adds to its destination.
+            Fields::Vintrp { .. } => matches!(name, "v_interp_p1_f32" | "v_interp_mov_f32"),
+            Fields::Image {
+                data: Operand::Vector { dwords, .. },
+                dmask,
+                d16: false,
+                tfe: false,
+                lwe: false,
+                ..
+            } => {
+                let loads = name.starts_with("image_sample")
+                    || name.starts_with("image_gather4")
+                    || name.starts_with("image_load") && !name.contains("atomic");
+                let channels =
+                    if name.starts_with("image_gather4") { 4 } else { dmask.count_ones() };
+                loads && channels == u32::from(*dwords)
+            }
+            Fields::Buffer {
+                lds: false,
+                tfe: false,
+                ..
+            } => {
+                (name.starts_with("buffer_load_") || name.starts_with("tbuffer_load_format_"))
+                    && !name.contains("d16")
+            }
+            Fields::Flat { lds: false, .. } => {
+                ["global_load_", "flat_load_", "scratch_load_"].iter().any(|p| name.starts_with(p))
+                    && !name.contains("d16")
+            }
+            Fields::Ds { .. } => {
+                (name.starts_with("ds_read_") || name.starts_with("ds_read2"))
+                    && !name.contains("d16")
+                    && !name.contains("addtid")
+            }
+            _ => false,
+        }
+    }
+
     /// The value `reg` holds when this instruction reads it.
     pub fn read(&self, reg: Reg) -> Option<Value> {
         self.reads.iter().find(|r| r.0 == reg).map(|r| r.1)
@@ -1406,6 +1464,24 @@ pub(crate) fn operand_reads(p: &Program, inst: &Inst) -> Vec<Reg> {
         .map_or_else(Vec::new, |e| e.0)
 }
 
+/// Whether VALU opcode `name` writes whole dwords: its result (the first
+/// type in the name, `v_cvt_f32_f16` an f32) has 32 or 64 bits. A 16-bit
+/// result keeps the rest of its dword; an untyped name is not known.
+fn result_dwords_whole(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (0..bytes.len().saturating_sub(3))
+        .find_map(|i| {
+            let typed = bytes[i] == b'_' && matches!(bytes[i + 1], b'f' | b'i' | b'u' | b'b');
+            typed.then(|| &name[i + 2..]).and_then(|bits| {
+                ["16", "32", "64"].into_iter().find(|w| {
+                    bits.starts_with(w)
+                        && !bits[w.len()..].bytes().next().is_some_and(|c| c.is_ascii_digit())
+                })
+            })
+        })
+        .is_some_and(|w| w != "16")
+}
+
 /// Registers an instruction reads and writes, one per dword, or `None` if
 /// the IR drops it.
 fn effects(
@@ -1787,6 +1863,45 @@ mod tests {
 
     fn input(p: &Program, reg: Reg) -> Value {
         p.inputs.iter().find(|i| i.0 == reg).expect("input").1
+    }
+
+    #[test]
+    fn result_widths_read_from_opcode_names() {
+        let whole = [
+            "v_cvt_f32_f16",
+            "v_fma_mix_f32",
+            "v_mad_u64_u32",
+            "v_cndmask_b32",
+            "v_mul_legacy_f32",
+        ];
+        for name in whole {
+            assert!(result_dwords_whole(name), "{name}");
+        }
+        let part = [
+            "v_cvt_f16_f32",
+            "v_add_f16",
+            "v_pk_fma_f16",
+            "v_sad_u16",
+            "v_nop",
+            "v_add_f320",
+        ];
+        for name in part {
+            assert!(!result_dwords_whole(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn whole_dword_writes_exclude_partial_and_keeping_ones() {
+        let first = |words: &[u32]| build_words(words, false).blocks[0].insts[0].clone();
+        // v_cvt_f32_f16 v15, v20; v_cvt_f16_f32 v15, v20 (a 16-bit result)
+        assert!(first(&[0x7E1E_1714, S_ENDPGM]).writes_whole_dwords());
+        assert!(!first(&[0x7E1E_1514, S_ENDPGM]).writes_whole_dwords());
+        // v_interp_p1ll_f16 v15, v0, attr1.z (f32) and v_interp_p2_f16 (f16)
+        assert!(first(&[0xD742_000F, 0x0002_0081, S_ENDPGM]).writes_whole_dwords());
+        assert!(!first(&[0xD75A_0014, 0x043E_0281, S_ENDPGM]).writes_whole_dwords());
+        // v_interp_p1_f32 v2, v0, attr0.x; v_interp_p2_f32 adds to v2
+        assert!(first(&[0xC808_0000, S_ENDPGM]).writes_whole_dwords());
+        assert!(!first(&[0xC809_0001, S_ENDPGM]).writes_whole_dwords());
     }
 
     /// `if (v0 < s0) { ... }` whose body changes s6: `body` are its words, `after` what
