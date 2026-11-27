@@ -895,6 +895,13 @@ mod tests {
         // After v_cmpx_gt_f32 v0, v1 the lanes outside EXEC keep v15.
         let (_, structured) = raised(&words(&[0x7C28_0300, 0x7E1E_1714]));
         assert!(weighted(&structured));
+        // SDWA v_cvt_f32_u32 v15, v20 src0_sel:WORD_1 (dst_sel:DWORD) writes
+        // all of v15; with dst_sel:WORD_1 (UNUSED_PRESERVE) the low word stays.
+        let (plain, structured) = raised(&words(&[0x7E1E_0CF9, 0x0005_0614]));
+        assert!(weighted(&plain));
+        assert!(!weighted(&structured));
+        let (_, structured) = raised(&words(&[0x7E1E_0CF9, 0x0005_1514]));
+        assert!(weighted(&structured));
     }
 
     #[test]

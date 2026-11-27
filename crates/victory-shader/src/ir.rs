@@ -129,7 +129,10 @@ impl Inst {
                     "writelane", "mixlo", "mixhi", "permlane", "movrel", "swap", "mac", "dot2c",
                     "dot4c", "dot8c", "v_interp_p2",
                 ];
-                if v.sdwa.is_some() || v.dpp.is_some() || KEEPS.iter().any(|k| name.contains(k)) {
+                // SDWA that selects the whole destination dword (`dst_sel:DWORD`,
+                // e.g. a conversion of a source's high word) keeps none of the old value.
+                let partial_sdwa = v.sdwa.as_ref().is_some_and(|s| s.dst_sel != 6);
+                if partial_sdwa || v.dpp.is_some() || KEEPS.iter().any(|k| name.contains(k)) {
                     return false;
                 }
                 // An f32 result from 16-bit vertex values.
@@ -1902,6 +1905,10 @@ mod tests {
         // v_interp_p1_f32 v2, v0, attr0.x; v_interp_p2_f32 adds to v2
         assert!(first(&[0xC808_0000, S_ENDPGM]).writes_whole_dwords());
         assert!(!first(&[0xC809_0001, S_ENDPGM]).writes_whole_dwords());
+        // SDWA v_cvt_f32_u32 v8, v15 src0_sel:WORD_1 (dst_sel:DWORD) writes all of v8;
+        // with dst_sel:WORD_1 dst_unused:UNUSED_PRESERVE it keeps the low word
+        assert!(first(&[0x7E10_0CF9, 0x0005_060F, S_ENDPGM]).writes_whole_dwords());
+        assert!(!first(&[0x7E10_0CF9, 0x0005_150F, S_ENDPGM]).writes_whole_dwords());
     }
 
     /// `if (v0 < s0) { ... }` whose body changes s6: `body` are its words, `after` what
