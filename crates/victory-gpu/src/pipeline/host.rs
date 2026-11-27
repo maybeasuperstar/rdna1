@@ -17,6 +17,25 @@ use windows::core::PCSTR;
 use super::{Shader, Translated};
 use crate::host::host;
 
+/// Shader Feature Info bit for direct sampler descriptor heap indexing
+/// (`flags::SAMPLER_HEAP` in `victory-shader/src/emit/shader.rs`).
+const SFI0_SAMPLER_HEAP: u64 = 0x400_0000;
+
+/// Whether a translated DXBC container declares direct sampler-heap indexing
+/// in its `SFI0` feature flags.
+fn uses_sampler_heap(dxil: &[u8]) -> bool {
+    let Ok(container) = victory_shader::dxbc::Container::parse(dxil) else {
+        return false;
+    };
+    let Some(part) = container.part(victory_shader::dxbc::FourCC::SFI0) else {
+        return false;
+    };
+    let Some(bytes) = part.data.get(..8).and_then(|s| s.try_into().ok()) else {
+        return false;
+    };
+    (u64::from_le_bytes(bytes) & SFI0_SAMPLER_HEAP) != 0
+}
+
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
 pub(crate) struct GraphicsState {
@@ -381,6 +400,8 @@ pub(crate) struct HostPipeline {
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
+    /// Whether `root` indexes the host sampler heap directly.
+    pub(crate) sampler_heap: bool,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
@@ -594,7 +615,11 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+        let sampler_heap = stages
+            .iter()
+            .any(|(s, _)| s.translated().is_some_and(|t| uses_sampler_heap(&t.host.dxil)));
+        let (root, root_blob) =
+            match root_signature(&host.device, &params, &samplers, compute.is_some(), sampler_heap) {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature refused");
@@ -638,6 +663,7 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
+                sampler_heap,
                 pso,
                 root,
                 stages: bound,
@@ -691,6 +717,7 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
+                sampler_heap,
                 pso,
                 root,
                 stages: bound,
@@ -807,6 +834,7 @@ impl HostPipeline {
         Some(HostPipeline {
             compute: false,
             mesh: false,
+            sampler_heap,
             pso,
             root,
             stages: bound,
@@ -1019,8 +1047,9 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
 }
 
-/// The heaps translated shaders index directly (shader model 6.6): every
-/// host pipeline's root signature carries both flags.
+/// The heaps translated shaders index directly (shader model 6.6): `runtime_refuses`
+/// checks both heap flags together, while individual root signatures only set
+/// `SAMPLER_HEAP_DIRECTLY_INDEXED` when a stage declares it (`uses_sampler_heap`).
 pub(crate) const DIRECTLY_INDEXED: D3D12_ROOT_SIGNATURE_FLAGS = D3D12_ROOT_SIGNATURE_FLAGS(
     D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED.0
         | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED.0,
@@ -1068,12 +1097,17 @@ fn root_signature(
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
+    sampler_heap: bool,
 ) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
         D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
     };
+    let mut flags = input | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
+    if sampler_heap {
+        flags |= D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+    }
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
         Version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1_1,
         Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
@@ -1082,7 +1116,7 @@ fn root_signature(
                 pParameters: params.as_ptr(),
                 NumStaticSamplers: samplers.len() as u32,
                 pStaticSamplers: samplers.as_ptr(),
-                Flags: input | DIRECTLY_INDEXED,
+                Flags: flags,
             },
         },
     };
@@ -1174,7 +1208,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ms = compile(&dxc, dir.path(), MS, "ms_6_5");
         let ps = compile(&dxc, dir.path(), PS, "ps_6_5");
-        let (root, root_blob) = root_signature(&host.device, &[], &[], false).unwrap();
+        let (root, root_blob) = root_signature(&host.device, &[], &[], false, false).unwrap();
         let mut g = GraphicsState::default();
         // This pipeline has only a color target, with no depth buffer.
         g.depth.DepthEnable = false.into();
@@ -1247,8 +1281,9 @@ mod tests {
             assert_eq!(runtime_refuses(flags), None);
         }
         if sm66 {
-            assert!(root_signature(&host.device, &[], &[], false).is_ok());
-            assert!(root_signature(&host.device, &[], &[], true).is_ok());
+            assert!(root_signature(&host.device, &[], &[], false, false).is_ok());
+            assert!(root_signature(&host.device, &[], &[], true, false).is_ok());
+            assert!(root_signature(&host.device, &[], &[], true, true).is_ok());
         }
     }
 
@@ -1312,7 +1347,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vs = compile(&dxc, dir.path(), VS, "vs_6_5");
         let ps = compile(&dxc, dir.path(), PS, "ps_6_5");
-        let (root, root_blob) = root_signature(&host.device, &[], &[], false).unwrap();
+        let (root, root_blob) = root_signature(&host.device, &[], &[], false, false).unwrap();
 
         let mut g = GraphicsState::default();
         // WARP can ignore depth bounds with DepthEnable off even when it
@@ -1609,5 +1644,65 @@ mod tests {
             element(DXGI_FORMAT_R32_FLOAT, D3D12_APPEND_ALIGNED_ELEMENT),
         ];
         let _ = offsets(&inputs);
+    }
+
+    #[test]
+    fn uses_sampler_heap_reads_sfi0_feature_bit() {
+        use victory_shader::dxbc::FourCC;
+
+        let build = |parts: &[(FourCC, &[u8])]| -> Vec<u8> {
+            let table = 32 + 4 * parts.len();
+            let total = table + parts.iter().map(|(_, d)| 8 + d.len()).sum::<usize>();
+            let mut out = Vec::with_capacity(total);
+            out.extend_from_slice(b"DXBC");
+            out.extend_from_slice(&[0; 16]);
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&(total as u32).to_le_bytes());
+            out.extend_from_slice(&(parts.len() as u32).to_le_bytes());
+            let mut offset = table;
+            for (_, d) in parts {
+                out.extend_from_slice(&(offset as u32).to_le_bytes());
+                offset += 8 + d.len();
+            }
+            for (fourcc, d) in parts {
+                out.extend_from_slice(&fourcc.0);
+                out.extend_from_slice(&(d.len() as u32).to_le_bytes());
+                out.extend_from_slice(d);
+            }
+            out
+        };
+
+        let sampler_only = build(&[(FourCC::SFI0, &SFI0_SAMPLER_HEAP.to_le_bytes())]);
+        assert!(uses_sampler_heap(&sampler_only));
+
+        let both = build(&[(FourCC::SFI0, &(0x200_0000u64 | SFI0_SAMPLER_HEAP).to_le_bytes())]);
+        assert!(uses_sampler_heap(&both));
+
+        let resource_only = build(&[(FourCC::SFI0, &0x200_0000u64.to_le_bytes())]);
+        assert!(!uses_sampler_heap(&resource_only));
+
+        let empty_flags = build(&[(FourCC::SFI0, &0u64.to_le_bytes())]);
+        assert!(!uses_sampler_heap(&empty_flags));
+
+        let no_sfi0 = build(&[(FourCC::HASH, &[0; 20])]);
+        assert!(!uses_sampler_heap(&no_sfi0));
+
+        assert!(!uses_sampler_heap(b"not dxbc"));
+    }
+
+    #[test]
+    fn compute_root_signature_differs_when_sampler_heap_flag_is_set() {
+        let Some(host) = host() else {
+            return;
+        };
+        let (_, without_sampler_heap) =
+            root_signature(&host.device, &[], &[], true, false).expect("without sampler heap");
+        let (_, with_sampler_heap) =
+            root_signature(&host.device, &[], &[], true, true).expect("with sampler heap");
+        assert_ne!(
+            without_sampler_heap, with_sampler_heap,
+            "the SAMPLER_HEAP_DIRECTLY_INDEXED flag changes the serialized root signature"
+        );
     }
 }

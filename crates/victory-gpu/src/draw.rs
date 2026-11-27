@@ -1608,6 +1608,19 @@ impl State {
         TESTED_DEPTH.set((tested, false));
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
+            if p.sampler_heap
+                && !crate::host::fallback_heaps()
+                && !self
+                    .heaps
+                    .iter()
+                    .any(|&h| h != 0 && crate::descriptor::heap(h as This).samplers())
+            {
+                once!(
+                    pipeline = %p.name,
+                    compute,
+                    "a pipeline needing SamplerDescriptorHeap is bound without a sampler heap"
+                );
+            }
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
