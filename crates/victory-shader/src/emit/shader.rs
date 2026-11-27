@@ -12,6 +12,10 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// Where root CBVs and SRVs are bound: `b<root parameter index>` and
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
+/// Where a mesh program run as compute writes its output: raw UAVs `u0`
+/// (vertex outputs), `u1` (triangle indices) and `u2` (per-primitive
+/// outputs) in this space.
+pub const MESH_OUT_SPACE: u32 = 2;
 
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
@@ -235,6 +239,15 @@ pub(crate) struct Shader {
     pub mesh: Option<Mesh>,
     /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.
     pub geometry: Option<Geometry>,
+    /// The mesh program is emitted as a compute shader that writes its
+    /// outputs to the [`MESH_OUT_SPACE`] UAVs (hosts without mesh shaders).
+    pub mesh_as_compute: bool,
+    /// Handles of the [`MESH_OUT_SPACE`] UAVs, by register.
+    mesh_out: [Option<V>; 3],
+    /// Handles of `t0`-`t2` in [`MESH_OUT_SPACE`], by register: what a mesh
+    /// program run as compute wrote to `u0`-`u2`, read by the vertex shader
+    /// that draws it.
+    mesh_in: [Option<V>; 3],
     /// Dwords of user data the shader reads (0: no user-data buffer).
     pub user_data: u32,
     /// Immediate samplers, bound as `s0..` in [`SAMPLER_SPACE`].
@@ -298,6 +311,9 @@ impl Shader {
             prims: Vec::new(),
             mesh: None,
             geometry: None,
+            mesh_as_compute: false,
+            mesh_out: [None; 3],
+            mesh_in: [None; 3],
             user_data: 0,
             samplers: 0,
             cmp_samplers: 0,
@@ -420,14 +436,10 @@ impl Shader {
         h
     }
 
-    /// The handle of the root UAV (a raw buffer) of root parameter `slot`:
-    /// `u<slot>` in [`ROOT_CBV_SPACE`].
-    pub fn root_uav_handle(&mut self, slot: u8) -> V {
-        if let Some(&(_, h)) = self.root_uavs.iter().find(|r| r.0 == slot) {
-            return h;
-        }
-        let r = self.m.i32(u32::from(slot));
-        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(1)];
+    /// The handle of a raw-buffer UAV at `(space, register)`, made in the entry block.
+    fn raw_uav_handle(&mut self, space: u32, register: u8) -> V {
+        let r = self.m.i32(u32::from(register));
+        let bind = [r, r, self.m.i32(space), self.m.i8(1)]; // UAV
         let bind = self.m.aggregate(self.t.bind, &bind);
         let f = self.m.bool(false);
         let block = self.entry;
@@ -441,7 +453,53 @@ impl Shader {
         );
         let h = self.annotate(block, h, 11 | 0x1000, 0);
         self.flags |= flags::RAW_BUFFERS;
+        h
+    }
+
+    /// The handle of the root UAV (a raw buffer) of root parameter `slot`:
+    /// `u<slot>` in [`ROOT_CBV_SPACE`].
+    pub fn root_uav_handle(&mut self, slot: u8) -> V {
+        if let Some(&(_, h)) = self.root_uavs.iter().find(|r| r.0 == slot) {
+            return h;
+        }
+        let h = self.raw_uav_handle(ROOT_CBV_SPACE, slot);
         self.root_uavs.push((slot, h));
+        h
+    }
+
+    /// The handle of mesh output UAV `u<register>` in [`MESH_OUT_SPACE`] (a
+    /// raw buffer), made in the entry block.
+    pub fn mesh_out_handle(&mut self, register: u8) -> V {
+        if let Some(h) = self.mesh_out[usize::from(register)] {
+            return h;
+        }
+        let h = self.raw_uav_handle(MESH_OUT_SPACE, register);
+        self.mesh_out[usize::from(register)] = Some(h);
+        h
+    }
+
+    /// The handle of `t<register>` in [`MESH_OUT_SPACE`] (a raw buffer: what
+    /// the mesh program wrote to `u<register>`), made in the entry block.
+    pub fn mesh_in_handle(&mut self, register: u8) -> V {
+        if let Some(h) = self.mesh_in[usize::from(register)] {
+            return h;
+        }
+        let r = self.m.i32(u32::from(register));
+        let bind = [r, r, self.m.i32(MESH_OUT_SPACE), self.m.i8(0)]; // SRV
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let h = self.annotate(block, h, 11, 0);
+        self.flags |= flags::RAW_BUFFERS;
+        self.mesh_in[usize::from(register)] = Some(h);
         h
     }
 
@@ -553,6 +611,14 @@ impl Shader {
 
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
+        // Run as compute, a mesh program is a compute shader with no
+        // signatures: its outputs went to the mesh output UAVs.
+        if self.mesh_as_compute {
+            self.mesh = None;
+            self.inputs.clear();
+            self.outputs.clear();
+            self.prims.clear();
+        }
         if self.pixel {
             // Reading a per-vertex value with attributeAtVertex needs a
             // constant input, even when the source declaration was smooth.
@@ -615,6 +681,8 @@ impl Shader {
             || !self.root_cbvs.is_empty()
             || !self.root_srvs.is_empty()
             || !self.root_uavs.is_empty()
+            || self.mesh_out.iter().any(Option::is_some)
+            || self.mesh_in.iter().any(Option::is_some)
         {
             let empty = self.m.md_str("");
             let mut cbvs = None;
@@ -669,20 +737,31 @@ impl Shader {
                 cbvs = Some(self.m.md_node(cbv_list));
             }
             let mut srvs = None;
-            if !self.root_srvs.is_empty() {
+            // Raw buffer SRVs: (space, register).
+            let mut raw: Vec<(u32, u32)> = self
+                .root_srvs
+                .iter()
+                .map(|r| (ROOT_CBV_SPACE, u32::from(r.0)))
+                .collect();
+            for r in 0..3u32 {
+                if self.mesh_in[r as usize].is_some() {
+                    raw.push((MESH_OUT_SPACE, r));
+                }
+            }
+            if !raw.is_empty() {
                 let ty = self
                     .m
                     .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
                 let p = self.m.ptr(ty);
                 let u = self.m.undef(p);
                 let mut list = Vec::new();
-                for (n, (slot, _)) in self.root_srvs.clone().into_iter().enumerate() {
+                for (n, (space, register)) in raw.into_iter().enumerate() {
                     let ops = vec![
                         Some(i32c(&mut self, n as u32)),
                         Some(self.m.md_value(u)),
                         Some(empty),
-                        Some(i32c(&mut self, ROOT_CBV_SPACE)),
-                        Some(i32c(&mut self, u32::from(slot))),
+                        Some(i32c(&mut self, space)),
+                        Some(i32c(&mut self, register)),
                         Some(i32c(&mut self, 1)),
                         Some(i32c(&mut self, 11)),
                         Some(i32c(&mut self, 0)),
@@ -691,45 +770,54 @@ impl Shader {
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 4,
-                        space: ROOT_CBV_SPACE,
-                        register: u32::from(slot),
+                        space,
+                        register,
                         dxil_kind: 11,
                     });
                 }
                 srvs = Some(self.m.md_node(list));
             }
             let mut uavs = None;
-            if !self.root_uavs.is_empty() {
+            let mut raw_uavs: Vec<(u32, u32)> = self
+                .root_uavs
+                .iter()
+                .map(|r| (ROOT_CBV_SPACE, u32::from(r.0)))
+                .collect();
+            for r in 0..3u32 {
+                if self.mesh_out[r as usize].is_some() {
+                    raw_uavs.push((MESH_OUT_SPACE, r));
+                }
+            }
+            if !raw_uavs.is_empty() {
                 let ty = self
                     .m
                     .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
                 let p = self.m.ptr(ty);
                 let u = self.m.undef(p);
-                let no = self.m.bool(false);
-                let no = self.m.md_value(no);
+                let f = self.m.bool(false);
+                let f = self.m.md_value(f);
                 let mut list = Vec::new();
-                for (n, (slot, _)) in self.root_uavs.clone().into_iter().enumerate() {
-                    // Id, variable, name, space, lower bound, range size,
-                    // shape (11: raw buffer), globally coherent, counter,
-                    // rasterizer ordered, no extra properties.
+                for (n, (space, register)) in raw_uavs.into_iter().enumerate() {
+                    // ID, variable, name, space, first register, count, shape
+                    // (11: raw buffer), globally coherent, counter, ROV, tags.
                     let ops = vec![
                         Some(i32c(&mut self, n as u32)),
                         Some(self.m.md_value(u)),
                         Some(empty),
-                        Some(i32c(&mut self, ROOT_CBV_SPACE)),
-                        Some(i32c(&mut self, u32::from(slot))),
+                        Some(i32c(&mut self, space)),
+                        Some(i32c(&mut self, register)),
                         Some(i32c(&mut self, 1)),
                         Some(i32c(&mut self, 11)),
-                        Some(no),
-                        Some(no),
-                        Some(no),
+                        Some(f),
+                        Some(f),
+                        Some(f),
                         None,
                     ];
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
-                        kind: 7,
-                        space: ROOT_CBV_SPACE,
-                        register: u32::from(slot),
+                        kind: 7, // raw UAV
+                        space,
+                        register,
                         dxil_kind: 11,
                     });
                 }

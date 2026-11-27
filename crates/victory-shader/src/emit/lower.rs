@@ -24,6 +24,9 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
 pub(super) mod intersect;
+/// Integer dot products (`v_dot4*_i32_i8`) lowered manually for RDNA1 compatibility.
+#[path = "dot.rs"]
+mod dot;
 
 type Why = &'static str;
 
@@ -78,6 +81,9 @@ pub(crate) struct Parts<'a> {
     pub prims: Vec<SigElement>,
     /// Mesh: what the group id arrives multiplied by.
     pub mesh_stride: u32,
+    /// Mesh: emit a compute shader that writes the outputs to the mesh
+    /// output UAVs ([`super::MeshLayout`]) instead of a mesh shader.
+    pub mesh_as_compute: bool,
 }
 
 enum Stop {
@@ -131,6 +137,10 @@ pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, Sha
 const TWO_PI: f32 = std::f32::consts::TAU;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
+/// Mesh output UAV registers (in [`super::shader::MESH_OUT_SPACE`]).
+const MESH_VERTICES: u8 = 0;
+const MESH_INDICES: u8 = 1;
+const MESH_PRIMITIVES: u8 = 2;
 /// `s_sendmsg` id that ends a pixel wave's ordered section.
 const ORDERED_PS_DONE: u16 = 7;
 /// Hardware register (of `s_setreg_b32`) a pixel wave names its packer in
@@ -1996,6 +2006,7 @@ impl<'a> Lower<'a> {
                 max_primitives: ms.max_primitives,
                 topology: ms.topology,
             });
+            s.mesh_as_compute = x.mesh_as_compute;
             // Barriers order the lanes' LDS accesses; the console's
             // allocation request needs them too, but the host does not. One
             // lane sends that request, and what it dominates (the path for
@@ -5188,29 +5199,33 @@ impl<'a> Lower<'a> {
         if mesh.topology != 2 {
             return Err("a mesh shader not drawing triangles");
         }
-        if threads > 128 || mesh.max_vertices > 256 || mesh.max_primitives > 256 {
+        if !(1..=128).contains(&threads) || mesh.max_vertices > 256 || mesh.max_primitives > 256 {
             return Err("a mesh shader beyond the host's limits");
         }
         // D3D12 caps the outputs of the declared maxima at 32 KiB. Lane n
         // writes only vertex n and primitive n, so maxima past the lanes are
         // never reached: they come down to the lane count when the outputs
-        // do not fit.
-        use super::container::{MESH_OUTPUT_LIMIT, mesh_output_bytes};
-        let (outputs, prims) = (&self.s.outputs, &self.s.prims);
-        let fits = |m: super::shader::Mesh| {
-            mesh_output_bytes(outputs, prims, m.max_vertices, m.max_primitives) <= MESH_OUTPUT_LIMIT
-        };
-        if !fits(mesh) {
-            mesh.max_vertices = mesh.max_vertices.min(threads);
-            mesh.max_primitives = mesh.max_primitives.min(threads);
-            // shortcut: outputs past the cap even at the lane count are
-            // still emitted with the lower maxima (drivers take them);
-            // refuse them here if one hangs.
-            // Experiment (`VICTORY_MESH_OUTPUT_STRICT=1`): they are refused.
-            if !fits(mesh) && std::env::var_os("VICTORY_MESH_OUTPUT_STRICT").is_some() {
-                return Err("a mesh shader whose outputs pass the host's 32 KiB");
+        // do not fit. Compute-emulated mesh shaders write to buffers and have
+        // no 32 KiB output limit.
+        if !self.s.mesh_as_compute {
+            use super::container::{MESH_OUTPUT_LIMIT, mesh_output_bytes};
+            let (outputs, prims) = (&self.s.outputs, &self.s.prims);
+            let fits = |m: super::shader::Mesh| {
+                mesh_output_bytes(outputs, prims, m.max_vertices, m.max_primitives)
+                    <= MESH_OUTPUT_LIMIT
+            };
+            if !fits(mesh) {
+                mesh.max_vertices = mesh.max_vertices.min(threads);
+                mesh.max_primitives = mesh.max_primitives.min(threads);
+                // shortcut: outputs past the cap even at the lane count are
+                // still emitted with the lower maxima (drivers take them);
+                // refuse them here if one hangs.
+                // Experiment (`VICTORY_MESH_OUTPUT_STRICT=1`): they are refused.
+                if !fits(mesh) && std::env::var_os("VICTORY_MESH_OUTPUT_STRICT").is_some() {
+                    return Err("a mesh shader whose outputs pass the host's 32 KiB");
+                }
+                self.s.mesh = Some(mesh);
             }
-            self.s.mesh = Some(mesh);
         }
         let e = self.s.entry;
         let void = self.s.t.void;
@@ -5218,8 +5233,10 @@ impl<'a> Lower<'a> {
             self.s.m.i32(mesh.max_vertices),
             self.s.m.i32(mesh.max_primitives),
         );
-        self.s
-            .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        if !self.s.mesh_as_compute {
+            self.s
+                .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        }
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those
@@ -5238,17 +5255,64 @@ impl<'a> Lower<'a> {
             let guard = ((pass + 1) * threads > mesh.max_primitives)
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
             let at = self.begin_guarded(guard);
-            self.s.op(
-                self.cur,
-                "emitIndices",
-                Attr::NoUnwind,
-                void,
-                169,
-                &[index, z, z, z],
-            );
+            if self.s.mesh_as_compute {
+                self.mesh_out_store(MESH_INDICES, index, &[z, z, z]);
+            } else {
+                self.s.op(
+                    self.cur,
+                    "emitIndices",
+                    Attr::NoUnwind,
+                    void,
+                    169,
+                    &[index, z, z, z],
+                );
+            }
             self.end_guarded(at, &[]);
         }
         Ok(())
+    }
+
+    /// Mesh run as compute: stores `vals` (consecutive dwords) for vertex or
+    /// primitive `slot` of this group in mesh output UAV `out`, at dword
+    /// `dword` of its record. See [`super::MeshLayout`] for the layout.
+    fn mesh_out_store_at(&mut self, out: u8, slot: V, dword: u32, vals: &[V]) {
+        let mesh = self.s.mesh.expect("mesh");
+        let (per_group, record) = match out {
+            MESH_VERTICES => (mesh.max_vertices, 4 * self.s.outputs.len() as u32),
+            MESH_INDICES => (mesh.max_primitives, 3),
+            _ => (mesh.max_primitives, 4 * self.s.prims.len() as u32),
+        };
+        let c = self.cur;
+        let g = self.mesh_group_id();
+        let n = self.s.m.i32(per_group);
+        let first = self.s.m.bin(c, Bin::Mul, g, n);
+        let index = self.s.m.bin(c, Bin::Add, first, slot);
+        let rec = self.s.m.i32(record * 4);
+        let base = self.s.m.bin(c, Bin::Mul, index, rec);
+        let within = self.s.m.i32(dword * 4);
+        let off = self.s.m.bin(c, Bin::Add, base, within);
+        let h = self.s.mesh_out_handle(out);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let mut args = vec![h, off, iu];
+        args.extend(vals);
+        args.resize(3 + 4, iu);
+        args.push(self.s.m.i8((1u8 << vals.len()) - 1));
+        args.push(self.s.m.i32(4));
+        let void = self.s.t.void;
+        self.s
+            .op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+    }
+
+    fn mesh_out_store(&mut self, out: u8, slot: V, vals: &[V]) {
+        self.mesh_out_store_at(out, slot, 0, vals);
+    }
+
+    /// Mesh run as compute: the group's number (its id in x).
+    fn mesh_group_id(&mut self) -> V {
+        let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
+            unreachable!()
+        };
+        g
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -8768,61 +8832,7 @@ impl<'a> Lower<'a> {
                     .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, op, &[a]);
                 int(self, r)
             }
-            "v_dot4c_i32_i8" => {
-                // D += the dot product of four signed bytes, wrapping: DXIL's
-                // Dot4AddI8Packed.
-                let (a, bb) = (s(self, 0)?, s(self, 1)?);
-                let Some(Operand::Vector { reg, .. }) = v.dst else {
-                    return Err("an accumulator");
-                };
-                let acc = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
-                let i32_ty = self.s.t.i32;
-                let r = self.s.op(
-                    c,
-                    "dot4AddPacked.i32",
-                    Attr::ReadNone,
-                    i32_ty,
-                    163,
-                    &[acc, a, bb],
-                );
-                int(self, r)
-            }
-            "v_dot4_i32_i8" => {
-                // VOP3P: op_sel picks the half each multiplicand's low half
-                // reads, op_sel_hi its high half's; the accumulator is read
-                // whole (as AMD's compilers fold constants into it).
-                if v.clamp || v.neg_hi != 0 {
-                    return Err("a saturating or negated dot product");
-                }
-                let mut xs = Vec::new();
-                for k in 0..2 {
-                    let x = s(self, k)?;
-                    let (lo, hi) = (v.opsel >> k & 1 != 0, v.opsel_hi >> k & 1 != 0);
-                    if (lo, hi) == (false, true) {
-                        xs.push(x);
-                        continue;
-                    }
-                    let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
-                    let top = self.s.m.bin(c, Bin::LShr, x, k16);
-                    let bottom = self.s.m.bin(c, Bin::And, x, low);
-                    let hi = self
-                        .s
-                        .m
-                        .bin(c, Bin::Shl, if hi { top } else { bottom }, k16);
-                    xs.push(self.s.m.bin(c, Bin::Or, if lo { top } else { bottom }, hi));
-                }
-                let acc = s(self, 2)?;
-                let i32_ty = self.s.t.i32;
-                let r = self.s.op(
-                    c,
-                    "dot4AddPacked.i32",
-                    Attr::ReadNone,
-                    i32_ty,
-                    163,
-                    &[acc, xs[0], xs[1]],
-                );
-                int(self, r)
-            }
+            "v_dot4_i32_i8" | "v_dot4c_i32_i8" => self.dot4_i8(inst, guard),
             "v_mov_b32" => {
                 if v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 {
                     let a = f(self, 0)?;
@@ -12976,7 +12986,19 @@ impl<'a> Lower<'a> {
             }
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
-            let (suffix, x) = match el.comp {
+            let comp = el.comp;
+            if self.s.mesh_as_compute {
+                // The record holds every output's four dwords, raw bits.
+                let out = if primitive {
+                    MESH_PRIMITIVES
+                } else {
+                    MESH_VERTICES
+                };
+                let slot = self.mesh_thread();
+                self.mesh_out_store_at(out, slot, id as u32 * 4 + u32::from(col), &[x]);
+                continue;
+            }
+            let (suffix, x) = match comp {
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
                     let f = match self.floats.get(&value) {
@@ -13045,25 +13067,42 @@ impl<'a> Lower<'a> {
             m.max_vertices
                 .min(self.s.threads.map_or(u32::MAX, |t| t[0]))
         });
+        // Run as compute, indices are into the vertex buffer of all groups:
+        // this group's first vertex is added (a culled triangle stays 0, 0, 0).
+        let first = if self.s.mesh_as_compute {
+            let g = self.mesh_group_id();
+            let n = self.s.m.i32(self.s.mesh.expect("mesh").max_vertices);
+            Some(self.s.m.bin(c, Bin::Mul, g, n))
+        } else {
+            None
+        };
         let mut indices = [z; 3];
         for (k, slot) in indices.iter_mut().enumerate() {
             let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(0x1FF));
-            let i = self.s.m.bin(c, Bin::LShr, x, shift);
-            let i = self.s.m.bin(c, Bin::And, i, mask);
+            let mut i = self.s.m.bin(c, Bin::LShr, x, shift);
+            i = self.s.m.bin(c, Bin::And, i, mask);
             if let Some(n) = written {
                 let n = self.s.m.i32(n);
                 let past = self.s.m.cmp(c, pred::IUGE, i, n);
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }
+            if let Some(first) = first {
+                i = self.s.m.bin(c, Bin::Add, i, first);
+            }
             *slot = i;
         }
-        let mut args = vec![flat];
-        for i in indices {
-            args.push(self.s.m.select(c, culled, z, i));
+        for slot in &mut indices {
+            *slot = self.s.m.select(c, culled, z, *slot);
         }
-        let void = self.s.t.void;
-        self.s
-            .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
+        if self.s.mesh_as_compute {
+            self.mesh_out_store(MESH_INDICES, flat, &indices);
+        } else {
+            let mut args = vec![flat];
+            args.extend(indices);
+            let void = self.s.t.void;
+            self.s
+                .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
+        }
         self.end_guarded(at, &[]);
         Ok(())
     }
@@ -13618,6 +13657,7 @@ mod tests {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 0,
+            mesh_as_compute: false,
         })
         .map(|_| ())
     }
@@ -13668,6 +13708,7 @@ mod tests {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 0,
+            mesh_as_compute: false,
         })
     }
 
@@ -13838,6 +13879,7 @@ mod tests {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 0,
+            mesh_as_compute: false,
         }).unwrap();
 
         let container =
