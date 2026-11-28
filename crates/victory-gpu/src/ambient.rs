@@ -183,6 +183,53 @@ fn frame_ms(role: Role) -> f32 {
     dt
 }
 
+/// How the raise treats a point against the light of the whole room
+/// (`VICTORY_AMBIENT_ROOM=<most>[,<least>[,<toward>]]`; unset or `0`: as
+/// before). `[most, least, toward]`:
+///
+/// - `most` (4 when set): what the title's resolve left is kept up to that
+///   multiple of the room's slow mean too, not only up to four times the
+///   estimate at the point. On faces and hands the estimate collapses: it is
+///   gathered from the light the visible surfaces sent out the frame before,
+///   where the face was already dark, so the title's own, right light there
+///   was cut to near black (run c-ambient0, 2026-11-28: with the stand-in off
+///   the faces were right).
+/// - `least` (0.5): the estimate is no less than that share of the room's
+///   slow mean (half of it in creases), which breaks that loop.
+/// - `toward` (0.6; 1.2 unset): the weight of the estimate's direction. With
+///   a normal taken from the depth it made faces too bright.
+fn room() -> [f32; 3] {
+    static SET: OnceLock<[f32; 3]> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let room = parse_room(&std::env::var("VICTORY_AMBIENT_ROOM").unwrap_or_default());
+        if room[0] > 0.0 {
+            tracing::info!(
+                most = room[0],
+                least = room[1],
+                toward = room[2],
+                "the stand-in keeps the title's light up to a multiple of the room's (VICTORY_AMBIENT_ROOM)"
+            );
+        }
+        room
+    })
+}
+
+fn parse_room(set: &str) -> [f32; 3] {
+    const OFF: [f32; 3] = [0.0, 0.0, 1.2];
+    let set = set.trim();
+    if set.is_empty() || set == "off" {
+        return OFF;
+    }
+    let mut room = [4.0, 0.5, 0.6];
+    for (to, v) in room.iter_mut().zip(set.split(',')) {
+        match v.trim().parse::<f32>() {
+            Ok(v) if v.is_finite() && v >= 0.0 => *to = v,
+            _ => return OFF,
+        }
+    }
+    if room[0] == 0.0 { OFF } else { room }
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -199,7 +246,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=15, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
+#define RS "RootConstants(num32BitConstants=18, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -210,6 +257,8 @@ cbuffer Set : register(b0) {
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; uint probe;
     float jump; float fresh; float dt;
+    // `VICTORY_AMBIENT_ROOM` (`room()`): 0 most: as before.
+    float room_most; float room_least; float toward;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -399,9 +448,16 @@ void raise(uint3 at : SV_DispatchThreadID) {
         sum += w;
     }
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
-    found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
+    found = all + toward * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    // The room's slow mean, at the stand-in's level.
+    float3 room = cells[CELLS].rgb * level;
+    if (room_most > 0.0) found = max(found, room * room_least * max(open, 0.5));
+    // NaN, infinities and negatives pass every bound below (comparisons with
+    // NaN are false) and the blur spreads them into blocks.
+    if (any(isnan(found)) || any(isinf(found))) found = 0.0;
+    found = max(found, 0.0);
     float3 was = unpack(light[p]);
     // Filter magenta garbage probes left by uninitialized/corrupted memory on AMD.
     if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
@@ -413,6 +469,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // `most` times it again: its history holds the place before.
     float bound = fresh > 0.0 ? lerp(1.0, most, saturate(cells[CELLS].a / fresh)) : most;
     float top = max(dot(found, LUMA) * bound, 1e-6);
+    // `VICTORY_AMBIENT_ROOM`: the title's light is kept up to a multiple of
+    // the room's too (faces: the estimate at the point collapses there).
+    if (room_most > 0.0) top = max(top, dot(room, LUMA) * room_most);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
     float3 written = max(was, found);
@@ -563,7 +622,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.stats);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 15];
+    let mut words = [0u32; 18];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -576,6 +635,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[12] = settle().map_or(0.0, |s| s.jump).to_bits();
     words[13] = settle().map_or(0.0, |s| s.fresh).to_bits();
     words[14] = (frame_ms(role) / 1000.0).to_bits();
+    for (to, v) in words[15..].iter_mut().zip(room()) {
+        *to = v.to_bits();
+    }
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -583,7 +645,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 15, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
@@ -625,6 +687,19 @@ mod tests {
         assert_eq!(parse("0.8"), Set::Estimate(0.8));
         assert_eq!(parse("constant:0.3"), Set::Constant(0.3));
         assert_eq!(parse("constant:nan"), Set::Off);
+    }
+
+    #[test]
+    fn room_settings() {
+        let off = [0.0, 0.0, 1.2];
+        assert_eq!(parse_room(""), off);
+        assert_eq!(parse_room("off"), off);
+        assert_eq!(parse_room("0"), off);
+        assert_eq!(parse_room("x"), off);
+        assert_eq!(parse_room("-1"), off);
+        assert_eq!(parse_room("1"), [1.0, 0.5, 0.6]);
+        assert_eq!(parse_room("4,0.3"), [4.0, 0.3, 0.6]);
+        assert_eq!(parse_room(" 6 , 0 , 1.2 "), [6.0, 0.0, 1.2]);
     }
 
     #[test]
