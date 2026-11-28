@@ -127,6 +127,7 @@ pub use bary_emul::{
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_thread_max_wave};
+pub use lower::nan_scrub::nan_scrub;
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MESH_OUT_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE,
@@ -3592,6 +3593,72 @@ mod barycentric_tests {
             }
             ran += 1;
             eprintln!("f16 interpolation renders correctly on {backend}");
+        }
+        if ran == 0 {
+            eprintln!("no SM 6.6 host; GPU checks skipped");
+        }
+    }
+
+    /// `VICTORY_NAN_SCRUB=1` (`nan_scrub.rs`): an infinity and a NaN a pixel
+    /// program writes as its colour come out as 0, the other channels as they
+    /// are; with the switch off they come out as written.
+    #[test]
+    fn nan_scrub_zeroes_infinities_and_nans_in_colours() {
+        use super::host::{Draw, Host};
+        let words = [
+            0x7E04_02FF, // v_mov_b32 v2, +inf
+            0x7F80_0000,
+            0x7E06_02FF, // v_mov_b32 v3, NaN
+            0x7FC0_0000,
+            0x7E08_02F4, // v_mov_b32 v4, 2.0
+            0x7E0A_02F2, // v_mov_b32 v5, 1.0
+            0xF800_180F, // exp mrt0, v2, v3, v4, v5 done vm
+            0x0504_0302,
+            0xBF81_0000,
+        ];
+        let translated = |on: bool| {
+            super::lower::nan_scrub::NAN_SCRUB_HERE.set(Some(on));
+            let shader = pixel(&words, PERSP_CENTER);
+            super::lower::nan_scrub::NAN_SCRUB_HERE.set(None);
+            shader.unwrap()
+        };
+        let (off, on) = (translated(false), translated(true));
+        assert_ne!(off.dxil, on.dxil, "the switch changes the translation");
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let vs = texcoord_vs();
+        let mut ran = 0;
+        for (backend, warp) in [("hardware", false), ("WARP", true)] {
+            let Ok(host) = Host::new(warp) else { continue };
+            for (scrubbed, ps) in [(false, &off), (true, &on)] {
+                let (root, pso) = host.pipeline(&vs, ps).expect("NaN scrub pipeline");
+                let out = host
+                    .draw(
+                        &root,
+                        &pso,
+                        &Draw {
+                            roots: Vec::new(),
+                            textures: &[],
+                            samplers: &[],
+                            vertices: &TRIANGLE,
+                            stride: 32,
+                            size: (8, 8),
+                            mesh_groups: 0,
+                        },
+                    )
+                    .expect("draw NaN scrub");
+                for (n, texel) in out.iter().enumerate() {
+                    if scrubbed {
+                        assert_eq!(texel[..], [0.0, 0.0, 2.0, 1.0], "{backend} pixel={n}");
+                    } else {
+                        assert!(texel[0] == f32::INFINITY && texel[1].is_nan(), "{backend} pixel={n}: {texel:?}");
+                        assert_eq!(texel[2..], [2.0, 1.0], "{backend} pixel={n}");
+                    }
+                }
+            }
+            ran += 1;
+            eprintln!("NaN scrub renders correctly on {backend}");
         }
         if ran == 0 {
             eprintln!("no SM 6.6 host; GPU checks skipped");

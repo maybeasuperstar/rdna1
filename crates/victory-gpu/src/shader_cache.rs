@@ -139,6 +139,11 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
         }
+        // `VICTORY_NAN_SCRUB=1`: colours and image stores scrubbed of NaN and
+        // infinities. Only when on, as above.
+        if victory_shader::emit::nan_scrub() {
+            bytes.extend_from_slice(b"VICTORY_NAN_SCRUB=1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
