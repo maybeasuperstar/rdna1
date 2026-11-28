@@ -3527,6 +3527,17 @@ impl Shadow {
         put_changed(start + at, &was, title)
     }
 
+    /// Thread boundary `i` in `0..=threads` for parallel [`Shadow::differing`],
+    /// aligned down to a 64 KiB piece boundary without underflowing when
+    /// `from < (start + from) % PIECE` (port of VIctory-NVIDIA PR #241).
+    fn parallel_cut(start: usize, from: usize, to: usize, threads: usize, i: usize) -> usize {
+        if i == threads {
+            return to;
+        }
+        let at = from + (to - from) / threads * i;
+        at.saturating_sub((start + at) % PIECE).max(from)
+    }
+
     /// The 64 KiB pieces (cut at multiples of 64 KiB of title memory) of
     /// `[from, to)` of the copy that differ from `before` (the bytes from
     /// `from` on), as (offset, bytes) in order; compared on several threads
@@ -3554,13 +3565,7 @@ impl Shadow {
             return scan(from, to);
         }
         // Cut on piece boundaries, so that every thread sees whole pieces.
-        let cut = |i: usize| {
-            if i == threads {
-                return to;
-            }
-            let at = from + (to - from) / threads * i;
-            (at - (start + at) % PIECE).max(from)
-        };
+        let cut = |i: usize| Self::parallel_cut(start, from, to, threads, i);
         let scan = &scan;
         std::thread::scope(|s| {
             let parts: Vec<_> = (0..threads)
@@ -5877,6 +5882,33 @@ mod window_tests {
             let (start, len) = window_of(address, end, g);
             assert!(start <= address && start + len >= end);
             assert!(start % g == 0 && len % g == 0);
+        }
+    }
+
+    #[test]
+    fn parallel_cut_does_not_underflow_on_unaligned_start() {
+        // Thread 0 starts at `from = 0` with `start % PIECE != 0`: previously
+        // `at - (start + at) % PIECE` underflowed in release or panicked in debug.
+        let (start, from, to, threads) = (4096usize, 0usize, 40 << 20, 2usize);
+        let c0 = super::Shadow::parallel_cut(start, from, to, threads, 0);
+        let c1 = super::Shadow::parallel_cut(start, from, to, threads, 1);
+        let c2 = super::Shadow::parallel_cut(start, from, to, threads, 2);
+        assert_eq!(c0, 0);
+        assert!(c0 < c1 && c1 < c2);
+        assert_eq!((start + c1) % super::PIECE, 0);
+        assert_eq!(c2, to);
+
+        let (start, from, to, threads) = (0x1_2345usize, 100usize, 64 << 20, 4usize);
+        let cuts: Vec<_> = (0..=threads)
+            .map(|i| super::Shadow::parallel_cut(start, from, to, threads, i))
+            .collect();
+        assert_eq!(cuts[0], from);
+        assert_eq!(cuts[threads], to);
+        for w in cuts.windows(2) {
+            assert!(w[0] < w[1]);
+        }
+        for &cut in &cuts[1..threads] {
+            assert_eq!((start + cut) % super::PIECE, 0);
         }
     }
 }
