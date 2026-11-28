@@ -945,6 +945,135 @@ fn compare_with_the_mesh_shader(prims: bool) {
     }
 }
 
+/// A console pixel program reading i (v0) and j (v1) as values and the
+/// first half of `TEXCOORD0.x`'s interpolation (P0 + i (P1 - P0), corners 0
+/// and 1): target 0 is (i, j, that, j). `TEXCOORD0` is attribute 0 at row 1,
+/// as the mesh program outputs it. With `emulate_from`, translated with
+/// barycentrics emulated from that row on, and the inputs declared for them.
+fn barycentric_pixel(emulate_from: Option<u32>) -> (HostShader, Vec<super::bary_emul::Emulated>) {
+    use crate::native::PsInput;
+    let words = [
+        0xC808_0000, // v_interp_p1_f32 v2, v0, attr0.x
+        0xF800_180F,
+        0x0102_0100, // exp mrt0, v0, v1, v2, v1 done vm
+        S_ENDPGM,
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ps {
+            inputs: vec![PsInput {
+                usage: Usage::Generic,
+                row: 1,
+                mask: 0b1111,
+                attr: 0,
+                flat: false,
+                fp16: false,
+                pack2: false,
+                row2: 0,
+            }],
+            // PERSP_CENTER.
+            input_addr: 1 << 1,
+            db_shader_control: 0,
+            patches: vec![],
+        },
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let mut target = element("SV_Target", 16, 0, 0);
+    target.usage = 15;
+    let isg1 = super::container::signature(&[element("TEXCOORD", 0, 0, 1)], true);
+    let osg1 = super::container::signature(&[target], false);
+    let bytes = crate::dxbc::build(&[
+        (crate::dxbc::FourCC::ISG1, &isg1),
+        (crate::dxbc::FourCC::OSG1, &osg1),
+    ]);
+    let c = crate::dxbc::Container::parse(&bytes).unwrap();
+    let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise_structured(&p, &native, Some(&st)).unwrap();
+    let emit = || super::emit(&c, &native, &p, &st, &io, &res);
+    let (ps, declared) = match emulate_from {
+        Some(from) => super::bary_emul::with_emulated(from, emit),
+        None => (emit(), Vec::new()),
+    };
+    let ps = ps.expect("pixel program");
+    validate(&ps);
+    (ps, declared)
+}
+
+/// Barycentrics emulated for the fallback (`bary_emul`): the pixel program
+/// declares no barycentrics, and drawn unindexed with the vertex shader
+/// that writes its weights and corners it gives what D3D12's own give: the
+/// weights of a point of the triangle, and P0 + i (P1 - P0) = i (the
+/// vertices' `TEXCOORD0.x` are 0, 1, 2). Compared, where a device has
+/// barycentrics (WARP), with the plain translation drawn indexed.
+#[test]
+fn emulated_barycentrics_draw_what_barycentrics_draw() {
+    let (cs, layout) = lowered(true);
+    // After the vertex shader's rows (SV_Position 0, TEXCOORD0 1).
+    let (ps, declared) = barycentric_pixel(Some(2));
+    assert!(!super::uses_barycentrics(&ps.dxil), "barycentrics declared");
+    assert_eq!(
+        declared.iter().map(|e| (e.element.name.as_str(), e.element.row)).collect::<Vec<_>>(),
+        [("VICTORYBARY", Some(2)), ("VICTORYCORNER", Some(3))],
+        "{declared:?}"
+    );
+    let vs = shader(
+        HwStage::Vs,
+        mesh_vs::vertex_shader_with(&outputs(), &[], layout.vertex_dwords, 0, &declared)
+            .expect("vertex shader"),
+    );
+    validate(&vs);
+    let emulated = Draw::Fallback {
+        cs: &cs,
+        vs: &vs,
+        layout: &layout,
+        expanded: true,
+    };
+    let (plain_ps, _) = barycentric_pixel(None);
+    assert!(super::uses_barycentrics(&plain_ps.dxil));
+    let plain_vs = fallback_vs(&layout);
+    let plain = Draw::Fallback {
+        cs: &cs,
+        vs: &plain_vs,
+        layout: &layout,
+        expanded: false,
+    };
+    let groups = 2;
+    let mut drawn = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let image = render(&host, &emulated, &ps, groups)
+            .unwrap_or_else(|e| panic!("{label} emulated: {e}"));
+        let covered: Vec<_> = image.iter().filter(|t| t[1] != -1.0).collect();
+        assert!(covered.len() > (SIZE * SIZE / 5) as usize, "{label}: {} texels", covered.len());
+        for t in &covered {
+            let (i, j) = (t[0], t[1]);
+            assert!(i >= -1e-6 && j >= -1e-6 && i + j <= 1.0 + 1e-5, "{label}: weights {t:?}");
+            assert!((t[2] - i).abs() <= 1e-5, "{label}: P0 + i (P1 - P0) {t:?}");
+        }
+        // Not one point: the weights vary over the triangle.
+        assert!(covered.iter().any(|t| (t[0] - covered[0][0]).abs() > 0.1), "{label}");
+        drawn += 1;
+        match render(&host, &plain, &plain_ps, groups) {
+            Ok(reference) => {
+                same_image(&reference, &image, 1e-5)
+                    .unwrap_or_else(|e| panic!("{label} barycentrics vs emulated: {e}"));
+                eprintln!("{label}: emulated barycentrics draw what barycentrics draw");
+            }
+            Err(e) => eprintln!("{label}: no barycentrics to compare with ({e})"),
+        }
+    }
+    assert!(drawn > 0, "neither hardware nor WARP SM 6.6 device available");
+}
+
 /// A full wave32 group for the benchmark: lane n exports vertex n near the
 /// origin (triangles of under a pixel, so the raster costs little) with
 /// `TEXCOORD0` as in [`program`], and the triangle (n, n + 1, n + 2), all

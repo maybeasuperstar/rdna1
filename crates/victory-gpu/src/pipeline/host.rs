@@ -40,6 +40,71 @@ fn uses_sampler_heap(dxil: &[u8]) -> bool {
     (u64::from_le_bytes(bytes) & SFI0_SAMPLER_HEAP) != 0
 }
 
+/// The pixel program `ps` with barycentrics emulated, with the vertex shader
+/// for mesh program `ms`'s fallback `f` that feeds it, when its plain
+/// translation needs barycentrics the host does not have
+/// (`Host::emulate_barycentrics`). Only with the bindings of the plain
+/// translation, from which the root signature was made.
+fn emulated_barycentrics(
+    ms: &Shader,
+    ps: &Shader,
+    f: &victory_shader::emit::MeshFallback,
+    host: &crate::host::Host,
+) -> Option<Arc<victory_shader::emit::EmulatedBarycentrics>> {
+    let plain = &ps.translated()?.host;
+    if !victory_shader::emit::uses_barycentrics(&plain.dxil) || !host.emulate_barycentrics() {
+        return None;
+    }
+    let e = ps.emulated_barycentrics(ms, &f.layout)?;
+    if !same_bindings(plain, &e.pixel) || uses_sampler_heap(&e.vertex.dxil) {
+        tracing::warn!(
+            mesh = %ms.hash,
+            pixel = %ps.hash,
+            "barycentrics emulated bind otherwise; the pipeline is refused"
+        );
+        return None;
+    }
+    Some(e)
+}
+
+/// The pixel program `ps` with barycentrics emulated behind vertex shader
+/// `vs`, with the geometry shader that feeds it, when its plain translation
+/// needs barycentrics the host does not have; only with the plain
+/// translation's bindings, as [`emulated_barycentrics`].
+fn emulated_geometry(
+    vs: &Shader,
+    ps: &Shader,
+    host: &crate::host::Host,
+) -> Option<Arc<victory_shader::emit::EmulatedGeometry>> {
+    let plain = &ps.translated()?.host;
+    if !victory_shader::emit::uses_barycentrics(&plain.dxil) || !host.emulate_barycentrics() {
+        return None;
+    }
+    let e = ps.emulated_barycentrics_with_geometry(vs)?;
+    if !same_bindings(plain, &e.pixel) || uses_sampler_heap(&e.geometry) {
+        tracing::warn!(
+            vertex = %vs.hash,
+            pixel = %ps.hash,
+            "barycentrics emulated bind otherwise; the pipeline is refused"
+        );
+        return None;
+    }
+    Some(e)
+}
+
+/// Whether pixel program `p` binds what `plain` binds (the root signature
+/// was made from `plain`).
+fn same_bindings(plain: &victory_shader::emit::HostShader, p: &victory_shader::emit::HostShader) -> bool {
+    p.user_data == plain.user_data
+        && p.samplers == plain.samplers
+        && p.static_samplers == plain.static_samplers
+        && p.root_cbvs == plain.root_cbvs
+        && p.root_srvs == plain.root_srvs
+        && p.root_uavs == plain.root_uavs
+        && p.root_indexed_views == plain.root_indexed_views
+        && uses_sampler_heap(&p.dxil) == uses_sampler_heap(&plain.dxil)
+}
+
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
 pub(crate) struct GraphicsState {
@@ -872,6 +937,15 @@ impl HostPipeline {
                 pShaderBytecode: dxil.as_ptr().cast(),
                 BytecodeLength: dxil.len(),
             };
+            // A pixel program that needs barycentrics the host lacks: with
+            // them emulated, and the vertex shader that feeds it, unindexed.
+            let emulated = match (mesh, stages.get(1)) {
+                (Some(ms), Some((ps, _))) => emulated_barycentrics(ms, ps, f, host),
+                _ => None,
+            };
+            let expanded = f.expanded || emulated.is_some();
+            let vertex_dxil: &[u8] = emulated.as_ref().map_or(&vertex.dxil, |e| &e.vertex.dxil);
+            let pixel_code = emulated.as_ref().map_or_else(|| code(1), |e| bytes(&e.pixel.dxil));
             let cs = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
                 pRootSignature: unsafe { std::mem::transmute_copy(&compute_root) },
@@ -897,8 +971,8 @@ impl HostPipeline {
             let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
                 pRootSignature: unsafe { std::mem::transmute_copy(&root) },
-                VS: bytes(&vertex.dxil),
-                PS: code(1),
+                VS: bytes(vertex_dxil),
+                PS: pixel_code,
                 BlendState: host_blend(&g.blend, &g.targets),
                 SampleMask: g.sample_mask,
                 RasterizerState: g.rasterizer,
@@ -913,7 +987,7 @@ impl HostPipeline {
             let name = super::library::name(
                 "mesh-fallback",
                 &root_blob,
-                &[&vertex.dxil, &code_bytes(&code(1))],
+                &[vertex_dxil, &code_bytes(&pixel_code)],
                 &state,
             );
             let made = if depth_bounds {
@@ -938,7 +1012,8 @@ impl HostPipeline {
             tracing::info!(
                 ?shaders,
                 layout = ?f.layout,
-                expanded = f.expanded,
+                expanded,
+                emulated_barycentrics = emulated.is_some(),
                 "host mesh pipeline, run as compute"
             );
             crate::host::name(&pso, || format!("{shaders:?} fallback"));
@@ -948,7 +1023,7 @@ impl HostPipeline {
                 (&compute_root, &root),
                 outputs,
                 inputs[0],
-                f.expanded,
+                expanded,
             );
             if let Err(e) = &signatures {
                 tracing::warn!(error = %e, ?shaders, "no mesh fallback command signatures");
@@ -965,7 +1040,7 @@ impl HostPipeline {
                     layout: f.layout,
                     outputs,
                     inputs,
-                    expanded: f.expanded,
+                    expanded,
                     signatures,
                 }),
                 pso,
@@ -1028,12 +1103,34 @@ impl HostPipeline {
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
         }
+        // A pixel program that needs barycentrics the host lacks: with them
+        // emulated, behind a geometry stage that writes them (triangles).
+        let emulated = match stages.get(1) {
+            Some((ps, _)) if g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE => {
+                emulated_geometry(stages[0].0, ps, host)
+            }
+            _ => None,
+        };
+        let pixel_code = emulated.as_ref().map_or_else(
+            || code(1),
+            |e| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: e.pixel.dxil.as_ptr().cast(),
+                BytecodeLength: e.pixel.dxil.len(),
+            },
+        );
+        // The geometry stage: the rectangles' or the barycentrics'.
+        fn geometry<'a>(
+            rect_gs: Option<&'a Vec<u8>>,
+            emulated: &'a Option<Arc<victory_shader::emit::EmulatedGeometry>>,
+        ) -> Option<&'a [u8]> {
+            rect_gs.map(|gs| &gs[..]).or(emulated.as_ref().map(|e| &e.geometry[..]))
+        }
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
-            PS: code(1),
-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+            PS: pixel_code,
+            GS: geometry(rect_gs.as_ref(), &emulated).map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
                 D3D12_SHADER_BYTECODE {
                     pShaderBytecode: gs.as_ptr().cast(),
                     BytecodeLength: gs.len(),
@@ -1062,17 +1159,21 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage has a name of its own in the
         // library; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| match gs {
+        let name = |gs: Option<&[u8]>| match gs {
             Some(gs) => super::library::name(
-                "graphics rectangles",
+                if emulated.is_some() {
+                    "graphics barycentrics"
+                } else {
+                    "graphics rectangles"
+                },
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
+                &[&code_bytes(&code(0)), &code_bytes(&pixel_code), gs],
                 &state,
             ),
             None => super::library::name(
                 "graphics",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[&code_bytes(&code(0)), &code_bytes(&pixel_code)],
                 &state,
             ),
         };
@@ -1088,7 +1189,7 @@ impl HostPipeline {
                 || unsafe { host.device.CreateGraphicsPipelineState(desc) },
             )
         };
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
+        let mut made = make(&desc, &name(geometry(rect_gs.as_ref(), &emulated)));
         if made.is_err() && rect_gs.is_some() {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
@@ -1105,7 +1206,7 @@ impl HostPipeline {
                 return None;
             }
         };
-        tracing::info!(?shaders, "host pipeline");
+        tracing::info!(?shaders, emulated_barycentrics = emulated.is_some(), "host pipeline");
         crate::host::name(&pso, || format!("{shaders:?}"));
         tracing::debug!(
             ?shaders,

@@ -227,6 +227,112 @@ impl Shader {
             .as_ref()
     }
 
+    /// This pixel program translated with barycentrics emulated, and the
+    /// fallback vertex shader of mesh program `mesh` (whose fallback has
+    /// `layout`) that feeds it, drawn unindexed
+    /// ([`victory_shader::emit::emulate_barycentrics`]); made once per pair,
+    /// and a pair that cannot be is logged once.
+    pub(crate) fn emulated_barycentrics(
+        &self,
+        mesh: &Shader,
+        layout: &victory_shader::emit::MeshLayout,
+    ) -> Option<Arc<victory_shader::emit::EmulatedBarycentrics>> {
+        type Made = Arc<OnceLock<Option<Arc<victory_shader::emit::EmulatedBarycentrics>>>>;
+        static MADE: Mutex<Option<HashMap<(String, String), Made>>> = Mutex::new(None);
+        let slot = MADE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .entry((mesh.hash.clone(), self.hash.clone()))
+            .or_default()
+            .clone();
+        slot.get_or_init(|| {
+            let done = {
+                let _translation = crate::timeline::span("pipeline: emulate barycentrics");
+                victory_shader::emit::emulate_barycentrics(&mesh.container, &self.container, layout)
+            };
+            match done {
+                Ok(e) => {
+                    // As `VICTORY_SHADER_SAVE` keeps translations (`translated`).
+                    if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
+                        let dir = std::path::PathBuf::from(dir);
+                        let stem = format!("{}.{}.emulated", self.hash, mesh.hash);
+                        let _ = std::fs::write(dir.join(format!("{stem}.pixel.dxil")), &e.pixel.dxil);
+                        let _ = std::fs::write(dir.join(format!("{stem}.vertex.dxil")), &e.vertex.dxil);
+                    }
+                    tracing::info!(
+                        mesh = %mesh.hash,
+                        pixel = %self.hash,
+                        "pixel shader translated with barycentrics emulated"
+                    );
+                    Some(Arc::new(e))
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        mesh = %mesh.hash,
+                        pixel = %self.hash,
+                        error = %e,
+                        "barycentrics cannot be emulated; the pipeline is refused"
+                    );
+                    None
+                }
+            }
+        })
+        .clone()
+    }
+
+    /// This pixel program translated with barycentrics emulated, and the
+    /// geometry shader that feeds it behind the translated vertex shader
+    /// `vs` ([`victory_shader::emit::emulate_barycentrics_with_geometry`]);
+    /// made once per pair, and a pair that cannot be is logged once.
+    pub(crate) fn emulated_barycentrics_with_geometry(
+        &self,
+        vs: &Shader,
+    ) -> Option<Arc<victory_shader::emit::EmulatedGeometry>> {
+        type Made = Arc<OnceLock<Option<Arc<victory_shader::emit::EmulatedGeometry>>>>;
+        static MADE: Mutex<Option<HashMap<(String, String), Made>>> = Mutex::new(None);
+        let slot = MADE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .entry((vs.hash.clone(), self.hash.clone()))
+            .or_default()
+            .clone();
+        slot.get_or_init(|| {
+            let vs_dxil = &vs.translated()?.host.dxil;
+            let done = {
+                let _translation = crate::timeline::span("pipeline: emulate barycentrics");
+                victory_shader::emit::emulate_barycentrics_with_geometry(vs_dxil, &self.container)
+            };
+            match done {
+                Ok(e) => {
+                    if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
+                        let dir = std::path::PathBuf::from(dir);
+                        let stem = format!("{}.{}.emulated", self.hash, vs.hash);
+                        let _ = std::fs::write(dir.join(format!("{stem}.pixel.dxil")), &e.pixel.dxil);
+                        let _ = std::fs::write(dir.join(format!("{stem}.geometry.dxil")), &e.geometry);
+                    }
+                    tracing::info!(
+                        vertex = %vs.hash,
+                        pixel = %self.hash,
+                        "pixel shader translated with barycentrics emulated (geometry stage)"
+                    );
+                    Some(Arc::new(e))
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        vertex = %vs.hash,
+                        pixel = %self.hash,
+                        error = %e,
+                        "barycentrics cannot be emulated; the pipeline is refused"
+                    );
+                    None
+                }
+            }
+        })
+        .clone()
+    }
+
     /// Whether its mesh program outputs more per group than D3D12's
     /// [`MESH_OUTPUT_LIMIT`](victory_shader::emit::MESH_OUTPUT_LIMIT) allows
     /// a mesh shader (the device refuses such a pipeline), so that it must

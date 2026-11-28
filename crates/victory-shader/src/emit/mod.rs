@@ -80,6 +80,7 @@
 //!   shaders and draws triangle lists with the title's own vertex counts.
 //!   It binds nothing.
 
+mod bary_emul;
 mod bitcode;
 mod container;
 #[cfg(all(test, windows))]
@@ -119,6 +120,10 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
+pub use bary_emul::{
+    EmulatedBarycentrics, EmulatedGeometry, emulate_barycentrics, emulate_barycentrics_with_geometry,
+    uses_barycentrics,
+};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_thread_max_wave};
@@ -567,14 +572,20 @@ fn fallback_vertex_shader(
     prims: &[container::SigElement],
     layout: &MeshLayout,
 ) -> HostShader {
+    fallback_vertex_host(mesh_vs::vertex_shader(
+        outputs,
+        prims,
+        layout.vertex_dwords,
+        layout.primitive_dwords,
+    ))
+}
+
+/// A fallback vertex shader's container as a host shader: it binds nothing
+/// but `t0`-`t2` in [`MESH_OUT_SPACE`].
+fn fallback_vertex_host(dxil: Vec<u8>) -> HostShader {
     HostShader {
         stage: HwStage::Vs,
-        dxil: mesh_vs::vertex_shader(
-            outputs,
-            prims,
-            layout.vertex_dwords,
-            layout.primitive_dwords,
-        ),
+        dxil,
         user_data: Vec::new(),
         samplers: Vec::new(),
         static_samplers: Vec::new(),
@@ -972,17 +983,7 @@ fn emit_with(
         &mut outputs
     };
     for e in interpolated {
-        e.interp = match (e.kind, e.comp) {
-            (3, _) => 4,
-            // Constant, as DXC declares it (the AMD compiler crashed on a
-            // front face without a mode).
-            (13, _) => 1,
-            // Until a read says which mode (`lower`).
-            (28, _) => 2,
-            (0 | 6 | 7, 9) => 2,
-            (0, _) => 1,
-            _ => 0,
-        };
+        default_interp(e);
     }
     // (DexNom/VIctory 5f4c3df4.)
     if native.stage == HwStage::Vs
@@ -1059,6 +1060,22 @@ fn emit_with(
         root_indexed_views: res.root_indexed_views.clone(),
     };
     Ok((shader, wave_size, kept.0, kept.1))
+}
+
+/// Interpolation as DXC declares it by default, for a pixel input or for an
+/// output of the stage before.
+fn default_interp(e: &mut container::SigElement) {
+    e.interp = match (e.kind, e.comp) {
+        (3, _) => 4,
+        // Constant, as DXC declares it (the AMD compiler crashed on a
+        // front face without a mode).
+        (13, _) => 1,
+        // Until a read says which mode (`lower`).
+        (28, _) => 2,
+        (0 | 6 | 7, 9) => 2,
+        (0, _) => 1,
+        _ => 0,
+    };
 }
 
 /// The title's vertex output interpolation lives in PSV0. A float packed
@@ -3392,6 +3409,78 @@ mod barycentric_tests {
         }
         if ran == 0 {
             eprintln!("no SM 6.6 host with barycentrics; GPU checks skipped");
+        }
+    }
+
+    /// The same partial interpolations with barycentrics emulated behind the
+    /// vertex shader (`bary_emul::geometry`): no barycentrics declared, and
+    /// the values `first_half_values_render_on_hardware_and_warp` checks,
+    /// on devices without barycentrics too.
+    #[test]
+    #[cfg(windows)]
+    fn first_half_values_render_with_emulated_barycentrics() {
+        use super::host::{Draw, Host};
+        let _one = super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let vs = texcoord_vs();
+        let outputs = signature(
+            Container::parse(&vs.dxil).unwrap().part(FourCC::OSG1).unwrap().data,
+        )
+        .unwrap();
+        let mut ran = 0;
+        for paired in [false, true] {
+            // After the vertex shader's rows (TEXCOORD 0, SV_Position 1).
+            let (ps, declared) = super::bary_emul::with_emulated(2, || first_half_pixel(paired));
+            assert!(!super::uses_barycentrics(&ps.dxil), "paired={paired}");
+            assert!(!declared.is_empty(), "paired={paired}");
+            validate(&ps);
+            let (_, ps_inputs) = parts(&ps);
+            let gs = super::bary_emul::geometry(outputs.clone(), &declared, &ps_inputs).unwrap();
+            validate(&HostShader { dxil: gs.clone(), ..vs.clone() });
+            for (backend, warp) in [("hardware", false), ("WARP", true)] {
+                let Ok(host) = Host::new(warp) else { continue };
+                let root = host.root_signature(&vs, &ps).expect("root signature");
+                let pso = host
+                    .pipeline_with_gs(&root, &vs.dxil, Some(&gs), &ps.dxil)
+                    .expect("emulated barycentrics pipeline");
+                let out = host
+                    .draw(
+                        &root,
+                        &pso,
+                        &Draw {
+                            roots: Vec::new(),
+                            textures: &[],
+                            samplers: &[],
+                            vertices: &TRIANGLE,
+                            stride: 32,
+                            size: (8, 8),
+                            mesh_groups: 0,
+                        },
+                    )
+                    .expect("draw emulated barycentrics");
+                for (n, texel) in out.iter().enumerate() {
+                    let i = (n / 8) as f32 / 16.0 + 0.5 / 16.0;
+                    let j = (n % 8) as f32 / 16.0 + 0.5 / 16.0;
+                    let partial = 2.0 + i * 4.0;
+                    let want = if paired {
+                        partial + 2.0 + i * 4.0 + j * 8.0
+                    } else {
+                        partial
+                    };
+                    for &got in texel {
+                        assert!(
+                            (got - want).abs() < 1e-5,
+                            "{backend} paired={paired} pixel={n}: got {got}, want {want}"
+                        );
+                    }
+                }
+                ran += 1;
+                eprintln!("emulated barycentrics render correctly on {backend} (paired={paired})");
+            }
+        }
+        if ran == 0 {
+            eprintln!("no SM 6.6 host; GPU checks skipped");
         }
     }
 

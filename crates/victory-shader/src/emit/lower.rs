@@ -119,6 +119,7 @@ fn counted_in_threads(parts: &Parts) -> bool {
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     loop {
+        super::bary_emul::forget();
         match Lower::new(parts, &bad).run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
@@ -3179,6 +3180,11 @@ impl<'a> Lower<'a> {
         };
         if index > 1 {
             return Val::Missing("pull-model barycentrics");
+        }
+        // Emulated: an ordinary input the vertex shader writes.
+        if let Some(from) = super::bary_emul::from() {
+            let id = super::bary_emul::declare(&mut self.s.inputs, from, super::bary_emul::weights(mode));
+            return self.load_any_input(id, index + 1);
         }
         // One element per interpolation mode (the console's own, if its
         // signature declares one): DXIL allows two.
@@ -11351,6 +11357,21 @@ impl<'a> Lower<'a> {
     /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
     /// of a constant input element's channel, as a float.
     fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
+        // Emulated (`bary_emul`): corner 0 is the constant element itself
+        // (the provoking vertex's value), the others inputs of their own.
+        if let Some(from) = super::bary_emul::from() {
+            let at = match k {
+                0 => id,
+                _ => {
+                    let corner = super::bary_emul::corner(&self.s.inputs[id], k);
+                    super::bary_emul::declare(&mut self.s.inputs, from, corner)
+                }
+            };
+            let Val::I32(x) = self.load_any_input(at, col) else {
+                unreachable!("an input's channel loads as 32 bits")
+            };
+            return self.s.m.cast(self.s.entry, Cast::Bitcast, x, self.s.t.f32);
+        }
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
         let int = e.comp != 9;
