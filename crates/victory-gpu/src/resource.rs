@@ -1798,8 +1798,15 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < budget / 100 * room_percent()
+            let texture_room = crate::pool::texture_room();
+            let card_kept = crate::shadow::card_room_kept();
+            let targets_kept = targets_room_kept();
+            let line = budget / 100 * room_percent();
+            let room = used.saturating_sub(texture_room) + card_kept + targets_kept < line;
+            if !room {
+                say_no_room([budget, used, texture_room, card_kept, targets_kept, line, filled]);
+            }
+            room
         }
         None => filled < WITHOUT_BUDGET,
     }
@@ -1807,8 +1814,10 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 
 /// The bytes of the card's memory the texture queue leaves free for
 /// render targets and other host copies the host itself writes that are
-/// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (3,072; 0: none, as
-/// before) less what such copies hold now.
+/// not made yet: half as much again as they have held at their most this
+/// run ([`targets_kept_from_peak`], at most 3,072 MB), or, when
+/// `VICTORY_CARD_ROOM_FOR_TARGETS_MB` is set, that flat amount (3072: as
+/// before; 0: none), less what such copies hold now.
 ///
 /// Measured (runs 193, 197, 198): 652 MB of them before the world, 2,255
 /// to 2,352 MB right after its first frame, 2,800 to 3,100 MB two minutes
@@ -1834,7 +1843,66 @@ pub(crate) fn targets_room_kept() -> u64 {
     });
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
-    most.saturating_sub(targets)
+    let peak = TARGETS_PEAK.fetch_max(targets, Relaxed).max(targets);
+    // Set by hand, the room stays flat as before (3072: the old default).
+    static FLAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *FLAT.get_or_init(|| std::env::var_os("VICTORY_CARD_ROOM_FOR_TARGETS_MB").is_some()) {
+        return most.saturating_sub(targets);
+    }
+    targets_kept_from_peak(most, targets, peak)
+}
+
+/// The most bytes the render targets ([`targets_room_kept`]) have held this
+/// run.
+#[cfg(windows)]
+static TARGETS_PEAK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What [`targets_room_kept`] keeps of `most` without the flat switch: half
+/// as much again as the targets have held at their most (`peak`), at least
+/// 256 MiB, never more than `most`, less what they hold now (port of
+/// VIctory-NVIDIA PR #76).
+///
+/// The flat 3,072 MB is never given back while the targets stay well below
+/// it: with the SeriesS profile on a 6 GB card they hold about 1.3 GB, so
+/// the flat reserve left the texture queue refused ("no room") while the
+/// card's own use was still under its line.
+#[cfg(any(windows, test))]
+fn targets_kept_from_peak(most: u64, targets: u64, peak: u64) -> u64 {
+    /// Room for targets to grow into while they are still being made.
+    const LEAST: u64 = 256 << 20;
+    peak.saturating_add(peak / 2).max(LEAST).min(most).saturating_sub(targets)
+}
+
+/// Logs, at most every 10 seconds, what [`room`] weighed when it said no:
+/// `[budget, used, texture_room, card_kept, targets_kept, line, filled]`
+/// in bytes, shown in MB.
+#[cfg(windows)]
+fn say_no_room(weighed: [u64; 7]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms().max(1);
+    let last = LAST.load(Relaxed);
+    if last != 0 && now.saturating_sub(last) < 10_000 {
+        return;
+    }
+    if LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let mb = |bytes: u64| bytes >> 20;
+    let [budget, used, texture_room, card_kept, targets_kept, line, filled] = weighed;
+    let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
+    tracing::info!(
+        budget_mb = mb(budget),
+        used_mb = mb(used),
+        texture_room_mb = mb(texture_room),
+        card_kept_mb = mb(card_kept),
+        targets_kept_mb = mb(targets_kept),
+        targets_mb = mb(targets),
+        targets_peak_mb = mb(TARGETS_PEAK.load(Relaxed)),
+        line_mb = mb(line),
+        textures_mb = mb(filled),
+        "texture queue: the card has no room"
+    );
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question
@@ -4651,6 +4719,32 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(texture_floor_bytes(Some(12 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(24 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
+    }
+
+    /// The room kept for render targets follows the most they have held,
+    /// not a flat 3,072 MB.
+    #[test]
+    fn room_for_targets_follows_their_peak() {
+        const MIB: u64 = 1 << 20;
+        let most = 3072 * MIB;
+        // Targets steady at 390 MB: 195 MB kept instead of 2,682 MB.
+        assert_eq!(targets_kept_from_peak(most, 390 * MIB, 390 * MIB), 195 * MIB);
+        // While they are made: half as much again as their peak so far.
+        assert_eq!(targets_kept_from_peak(most, 650 * MIB, 650 * MIB), 325 * MIB);
+        // A peak past what the switch allows: never more than it.
+        assert_eq!(targets_kept_from_peak(most, 2900 * MIB, 2900 * MIB), 172 * MIB);
+        // Targets given back: the peak still holds what they may want.
+        assert_eq!(targets_kept_from_peak(most, 0, 2900 * MIB), most);
+    }
+
+    /// A 6 GB card with the SeriesS profile, and a run that has made no
+    /// targets yet.
+    #[test]
+    fn room_for_targets_on_a_6_gb_card() {
+        const MIB: u64 = 1 << 20;
+        let most = 3072 * MIB;
+        assert_eq!(targets_kept_from_peak(most, 1300 * MIB, 1300 * MIB), 650 * MIB);
+        assert_eq!(targets_kept_from_peak(most, 0, 0), 256 * MIB);
     }
 
     /// A placed texture viewed from a later level has a host copy of that
