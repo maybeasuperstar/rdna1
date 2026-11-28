@@ -562,6 +562,9 @@ fn sweep() {
         trim_spare_chunks();
         send::trim();
     }
+    if shared_high || shared_pressure::vram_active() {
+        crate::mesh_scratch::trim_free();
+    }
     crate::pool::room(video);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
@@ -610,11 +613,15 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
 /// in particular. Objects let go while nothing runs wait as well: lists
 /// recorded and not yet sent may name them. `VICTORY_BURY_LAG=0`: not.
 fn bury_lag() -> u64 {
-    static LAG: OnceLock<u64> = OnceLock::new();
-    *LAG.get_or_init(|| {
-        let default = if crate::residency::limited_host_ram() { 16 } else { 64 };
-        std::env::var("VICTORY_BURY_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
-    })
+    static ENV: OnceLock<Option<u64>> = OnceLock::new();
+    let env_override = *ENV.get_or_init(|| {
+        std::env::var("VICTORY_BURY_LAG").ok().and_then(|v| v.parse().ok())
+    });
+    shared_pressure::effective_bury_lag(
+        env_override,
+        crate::residency::limited_host_ram(),
+        shared_pressure::active(),
+    )
 }
 
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
@@ -2118,7 +2125,13 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                let limit = if keep_freed() && !crate::residency::limited_host_ram() { SPARE_KEPT } else { SPARE_MOST };
+                let limit = shared_pressure::scratch_spare_limit(
+                    keep_freed(),
+                    crate::residency::limited_host_ram(),
+                    shared_pressure::active(),
+                    SPARE_KEPT,
+                    SPARE_MOST,
+                );
                 spare.give(chunk, size, limit)
             } else {
                 Some(chunk)
@@ -6618,6 +6631,20 @@ impl HostList {
         deferred
             .copies
             .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
+    }
+
+    /// Releases private scratch chunks and deferred copy refs as soon as the
+    /// submission finishes, without waiting for `bury_lag`.
+    pub(crate) fn release_on_landing(&self) {
+        self.deferred().copies.clear();
+        {
+            let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+            (scratch.current, scratch.used) = (0, 0);
+            if scratch_pool() {
+                give_chunks(std::mem::take(&mut scratch.chunks));
+            }
+        }
+        self.mesh_scratch.lock().unwrap_or_else(|e| e.into_inner()).reset();
     }
 
     /// Only after the list's last submission finished (every one is waited

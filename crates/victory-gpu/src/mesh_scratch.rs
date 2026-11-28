@@ -160,6 +160,23 @@ fn free_chunks_max() -> u64 {
     })
 }
 
+/// Retires idle chunks held in [`FREE_CHUNKS`] when VRAM or shared memory is
+/// tight, freeing up to `VICTORY_MESH_FREE_MB` through [`RetiredMeshChunk`].
+pub(crate) fn trim_free() {
+    let drained: Vec<(ID3D12Resource, u64)> = {
+        let mut free = FREE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
+        if free.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *free)
+    };
+    let freed_bytes: u64 = drained.iter().map(|(_, s)| *s).sum();
+    MESH_FREE_BYTES.fetch_sub(freed_bytes, Ordering::Relaxed);
+    for (buffer, size) in drained {
+        RetiredMeshChunk::retire(buffer, size);
+    }
+}
+
 /// A mesh fallback chunk let go of: [`retire`]d, so that it is released
 /// only once every submission running when it was let go of has finished.
 /// It counts as retiring until then.
@@ -427,5 +444,32 @@ mod tests {
         let c = region(&mut pool, 72 * 100);
         assert_eq!((c.offset, c.first), (0, false));
         assert_eq!(made, [256 << 10, 512 << 10]);
+    }
+
+    #[test]
+    fn trim_free_retires_all_idle_chunks_and_clears_free_bytes() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a plain device creation with a valid out pointer.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            eprintln!("no D3D12 device; skipped");
+            return;
+        }
+        let device = device.unwrap();
+        super::trim_free();
+        const SIZE: u64 = 1 << 20;
+        let retiring_before = MESH_RETIRING_BYTES.load(SeqCst);
+        let total_before = MESH_CHUNK_BYTES.load(SeqCst);
+        {
+            let mut free = super::FREE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
+            free.push((buffer(&device), SIZE));
+            super::MESH_FREE_BYTES.fetch_add(SIZE, SeqCst);
+            MESH_CHUNK_BYTES.fetch_add(SIZE, SeqCst);
+        }
+        assert_eq!(super::MESH_FREE_BYTES.load(SeqCst), SIZE);
+        super::trim_free();
+        assert_eq!(super::MESH_FREE_BYTES.load(SeqCst), 0);
+        assert!(super::FREE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        assert_eq!(MESH_RETIRING_BYTES.load(SeqCst), retiring_before + SIZE);
+        assert_eq!(MESH_CHUNK_BYTES.load(SeqCst), total_before + SIZE);
     }
 }

@@ -209,6 +209,8 @@ impl Detached {
     /// allocator delay: preventing dynamic slot exhaustion at ~10k draws/frame.
     pub(crate) fn release_tables(&mut self) {
         self._state.tables_done();
+        self._uploads.clear();
+        self.host.release_on_landing();
     }
 }
 
