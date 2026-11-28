@@ -1451,11 +1451,11 @@ impl State {
     /// Brings the host list up to date for a draw; false if the draw cannot
     /// run on the host.
     fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
-        self.prepare_for(list, indexed, false)
+        self.prepare_for(list, indexed, false, false)
     }
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
-    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool, allow_fallback: bool) -> bool {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
@@ -1463,7 +1463,7 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
-        if p.compute || p.mesh != mesh || p.fallback.is_some() {
+        if !pipeline_matches_prepare(p.compute, p.mesh, p.fallback.is_some(), mesh, allow_fallback) {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
             return false;
         }
@@ -3359,7 +3359,7 @@ impl State {
             l.ResourceBarrier(&[transition(buffer, uav, read)]);
         }
         // Then the draw, as any draw (it sets the graphics pipeline again).
-        let drawn = self.prepare_for(list, false, true);
+        let drawn = self.prepare_for(list, false, true, true);
         if drawn {
             self.mesh_scissor(list, true);
             #[cfg(feature = "diagnostics")]
@@ -3506,7 +3506,7 @@ impl State {
                 );
                 l.ResourceBarrier(&[transition(data_buffer, uav, read)]);
             }
-            drawn = self.prepare_for(list, false, true);
+            drawn = self.prepare_for(list, false, true, true);
             if drawn {
                 self.mesh_scissor(list, true);
                 #[cfg(feature = "diagnostics")]
@@ -3585,7 +3585,7 @@ impl State {
             return;
         }
         let ran = route == MeshDispatchRoute::Native
-            && self.prepare_for(list, false, true)
+            && self.prepare_for(list, false, true, false)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
@@ -4491,7 +4491,7 @@ impl State {
         };
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
-            MESH => self.prepare_for(list, false, true),
+            MESH => self.prepare_for(list, false, true, false),
             DISPATCH => self.bind(list, p, true),
             _ => false,
         };
@@ -5074,9 +5074,21 @@ fn mesh_dispatch_route(kept: bool, has_pipeline: bool, has_fallback: bool) -> Me
     }
 }
 
+fn pipeline_matches_prepare(
+    compute: bool,
+    pipeline_mesh: bool,
+    has_fallback: bool,
+    want_mesh: bool,
+    allow_fallback: bool,
+) -> bool {
+    !compute && pipeline_mesh == want_mesh && (!has_fallback || allow_fallback)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{MeshDispatchRoute, mesh_dispatch_route, staging_budget_per_frame};
+    use super::{
+        MeshDispatchRoute, mesh_dispatch_route, pipeline_matches_prepare, staging_budget_per_frame,
+    };
 
     #[test]
     fn mesh_dispatch_route_never_falls_back_to_native_when_missing_or_fallback() {
@@ -5085,6 +5097,26 @@ mod tests {
         assert_eq!(mesh_dispatch_route(true, false, true), MeshDispatchRoute::Drop);
         assert_eq!(mesh_dispatch_route(true, true, true), MeshDispatchRoute::Fallback);
         assert_eq!(mesh_dispatch_route(true, true, false), MeshDispatchRoute::Native);
+    }
+
+    #[test]
+    fn pipeline_matches_prepare_allows_fallback_only_for_fallback_draw_paths() {
+        // Normal draw path (`want_mesh = false, allow_fallback = false`).
+        assert!(pipeline_matches_prepare(false, false, false, false, false));
+        assert!(!pipeline_matches_prepare(false, true, false, false, false));
+        assert!(!pipeline_matches_prepare(false, true, true, false, false));
+        assert!(!pipeline_matches_prepare(true, false, false, false, false));
+
+        // Fallback draw paths (`want_mesh = true, allow_fallback = true`).
+        assert!(pipeline_matches_prepare(false, true, true, true, true));
+        assert!(pipeline_matches_prepare(false, true, false, true, true));
+        assert!(!pipeline_matches_prepare(false, false, false, true, true));
+        assert!(!pipeline_matches_prepare(true, true, false, true, true));
+
+        // Native mesh / indirect mesh paths (`want_mesh = true, allow_fallback = false`):
+        // never allow a fallback PSO through to hardware DispatchMesh (ERR-017).
+        assert!(pipeline_matches_prepare(false, true, false, true, false));
+        assert!(!pipeline_matches_prepare(false, true, true, true, false));
     }
 
     #[test]
