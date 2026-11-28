@@ -556,10 +556,13 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    if crate::residency::pressured() {
+    let video = host().and_then(|h| h.video_memory());
+    let shared_high = shared_pressure::update(video);
+    if crate::residency::pressured() || shared_high {
         trim_spare_chunks();
+        send::trim();
     }
-    crate::pool::room(host().and_then(|h| h.video_memory()));
+    crate::pool::room(video);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
@@ -3907,8 +3910,13 @@ mod panel;
 mod place;
 pub(crate) mod rec;
 mod send;
+mod shared_pressure;
 mod upq;
 pub(crate) use send::{goes_as_words, words_under};
+
+pub(crate) fn shared_pressured() -> bool {
+    shared_pressure::active()
+}
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 mod torn;

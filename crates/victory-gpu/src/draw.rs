@@ -906,7 +906,19 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         if host.copied_tabled(index, frame) {
             return None;
         }
-        let view = host.mirror(index, heap.handle(index)?, true)?;
+        let handle = heap.handle(index)?;
+        if let Some(raw_view) = crate::descriptor::view(handle)
+            && matches!(raw_view, crate::descriptor::View::Placed(_, resource, _) if resource[0] == 1)
+            && let Some((addr, len)) = crate::descriptor::host::buffer_range(&raw_view)
+            && len > 0
+        {
+            if crate::texture::mapped_bytes(addr as *const u8, len.min(usize::MAX as u64) as usize) == 0 {
+                host.buffer_slot_gone(index);
+                return None;
+            }
+            host.texture_slot_here(index);
+        }
+        let view = host.mirror(index, handle, true)?;
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
         let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;

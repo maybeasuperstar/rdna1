@@ -120,7 +120,13 @@ static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    if on_card() {
+        256 << 20
+    } else if super::shared_pressure::active() {
+        64 << 20
+    } else {
+        768 << 20
+    }
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -167,6 +173,18 @@ pub(super) fn give_back(memory: Memory) {
     while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
         spare.remove(0);
     }
+}
+
+/// Drops idle upload buffers kept in [`SPARE`] when shared host memory is tight.
+pub(super) fn trim() {
+    let freed = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *spare)
+    };
+    drop(freed);
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,

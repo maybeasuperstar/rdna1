@@ -2266,23 +2266,8 @@ impl HostHeap {
         remade
     }
 
-    /// The memory of the texture title slot `index` views is not mapped
-    /// (any more): a host slot made from it becomes null again, so that
-    /// the host copy can be let go (`crate::resource::let_go_idle`; a slot
-    /// keeps what it views). True if the slot was made.
-    ///
-    /// Not at the first look: a title that moves a texture in its streaming
-    /// memory unmaps it before it maps it again, and what was shown went
-    /// black for the pictures in between (session play-1125-0127: faces,
-    /// books, posters and sleeves for 0.3 to 2 s). Only when it is still
-    /// away `AWAY_MS` after it was first found away
-    /// (`VICTORY_TEXTURE_AWAY_MS`; 0: at once, as before).
-    pub(crate) fn texture_slot_gone(&self, index: u32) -> bool {
-        const AWAY_MS: u64 = 3000;
-        static WAIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let wait = *WAIT.get_or_init(|| {
-            std::env::var("VICTORY_TEXTURE_AWAY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(AWAY_MS)
-        });
+    /// Shared grace-period check for [`texture_slot_gone`] and [`buffer_slot_gone`].
+    fn slot_gone(&self, index: u32, wait: u64, clear_buffer_note: bool, count_stale: bool) -> bool {
         let _made = self.made.lock(index);
         let Some(key) = self.made.get(index).filter(|&key| key != 0) else {
             return false;
@@ -2303,8 +2288,41 @@ impl HostHeap {
             }
         }
         self.unmake(index);
-        STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if clear_buffer_note {
+            let _ = self.note_buffer(index, None, false);
+        }
+        if count_stale {
+            STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         true
+    }
+
+    /// The memory of the texture title slot `index` views is not mapped
+    /// (any more): a host slot made from it becomes null again, so that
+    /// the host copy can be let go (`crate::resource::let_go_idle`; a slot
+    /// keeps what it views). True if the slot was made.
+    ///
+    /// Not at the first look: a title that moves a texture in its streaming
+    /// memory unmaps it before it maps it again, and what was shown went
+    /// black for the pictures in between (session play-1125-0127: faces,
+    /// books, posters and sleeves for 0.3 to 2 s). Only when it is still
+    /// away `AWAY_MS` after it was first found away
+    /// (`VICTORY_TEXTURE_AWAY_MS`; 0: at once, as before).
+    pub(crate) fn texture_slot_gone(&self, index: u32) -> bool {
+        const AWAY_MS: u64 = 3000;
+        static WAIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let wait = *WAIT.get_or_init(|| {
+            std::env::var("VICTORY_TEXTURE_AWAY_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(AWAY_MS)
+        });
+        self.slot_gone(index, wait, false, true)
+    }
+
+    /// Drops a static placed buffer view slot whose title memory is no longer
+    /// committed after a short grace period, releasing its `HostHeap::kept`
+    /// buffer reference and removing it from `buffers`.
+    pub(crate) fn buffer_slot_gone(&self, index: u32) -> bool {
+        let wait = if crate::host::shared_pressured() { 1_000 } else { 3_000 };
+        self.slot_gone(index, wait, true, false)
     }
 
     /// Whether host slot `index` shows the placed texture the title's record
@@ -2781,13 +2799,29 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
+        let mut to_retire = Vec::new();
+        {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let end = (at + n).min(self.dynamic) as usize;
+            if let Some(slots) = guard.1.get_mut(at as usize..end) {
+                let mut given = 0u32;
+                for (k, taken) in slots.iter_mut().enumerate() {
+                    if *taken {
+                        *taken = false;
+                        given += 1;
+                        if let Some(slot_kept) = self.kept.get(first as usize + k)
+                            && let Some(old) = slot_kept.lock().unwrap_or_else(|e| e.into_inner()).take()
+                        {
+                            to_retire.push(old);
+                        }
+                    }
+                }
+                self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+                self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        for old in to_retire {
+            crate::host::retire_resource(old);
         }
     }
 
@@ -6083,6 +6117,44 @@ mod tests {
         let last = first + heap.dynamic - 1;
         heap.release(last, 1);
         assert_eq!(heap.dynamic(2), None);
+    }
+
+    #[test]
+    fn release_clears_kept_for_released_slots_and_ignores_reallocated_slots_on_double_release() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        let Some(host) = host() else {
+            return;
+        };
+        let (buf1, _) = host.upload_buffer(256).expect("upload buffer 1");
+        let (buf2, _) = host.upload_buffer(256).expect("upload buffer 2");
+        let slot_a = heap.dynamic(2).unwrap();
+        let _rest = heap.dynamic(heap.dynamic - 2).unwrap();
+        heap.keep(slot_a, Some(buf1.clone()));
+        heap.keep(slot_a + 1, Some(buf2.clone()));
+        assert!(heap.kept_in(slot_a).is_some());
+        assert!(heap.kept_in(slot_a + 1).is_some());
+
+        heap.release(slot_a, 2);
+        assert!(heap.kept_in(slot_a).is_none());
+        assert!(heap.kept_in(slot_a + 1).is_none());
+
+        // Reallocate `slot_a`, keep a resource on it, and ensure a stale release
+        // on its still-free sibling (`slot_a + 1`) or empty slice leaves it intact.
+        let slot_b = heap.dynamic(1).unwrap();
+        assert_eq!(slot_b, slot_a);
+        heap.keep(slot_b, Some(buf1));
+        heap.release(slot_b, 0);
+        assert!(heap.kept_in(slot_b).is_some());
+
+        // Release only the second slot of the original pair (now free, so `taken == false`).
+        heap.release(slot_a + 1, 1);
+        assert!(heap.kept_in(slot_b).is_some());
+
+        // Release the reallocated slot properly.
+        heap.release(slot_b, 1);
+        assert!(heap.kept_in(slot_b).is_none());
     }
 }
 
