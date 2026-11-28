@@ -3004,14 +3004,13 @@ static WINDOW_BAND: std::sync::Mutex<crate::host::RamBand> =
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
-    let mut idle_frames: u64 = 4;
     let budget = window_budget();
-    let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let (mut idle_ms, idle_frames) = crate::host::shared_pressure::window_idle_limits(
+        crate::host::ram_idle_ms(crate::host::available_physical_ram()),
+        crate::host::shared_pressure::active(),
+        crate::host::shared_pressure::critical(),
+    );
     let mut keep = u64::MAX;
-    if crate::host::shared_pressured() {
-        idle_ms = idle_ms.min(1_000);
-        idle_frames = 2;
-    }
     if let Some(bytes) = budget
         && let Some((working, private, free, commit, total, limit)) = crate::host::ram_sample()
     {
@@ -3077,7 +3076,6 @@ pub(crate) fn let_go_idle() {
 /// For the memory line: host copies alive and their bytes, of them the
 /// windows of memory outside buffers and their bytes, and the snapshot
 /// buffers kept for reuse and the bytes they reserve.
-#[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 6] {
     let (windows, window_bytes) = {
         let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());

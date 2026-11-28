@@ -558,6 +558,7 @@ fn sweep() {
     crate::residency::refresh();
     let video = host().and_then(|h| h.video_memory());
     let shared_high = shared_pressure::update(video);
+    shared_pressure::maybe_log(now, video);
     if crate::residency::pressured() || shared_high {
         trim_spare_chunks();
         send::trim();
@@ -3923,12 +3924,16 @@ mod panel;
 mod place;
 pub(crate) mod rec;
 mod send;
-mod shared_pressure;
+pub(crate) mod shared_pressure;
 mod upq;
 pub(crate) use send::{goes_as_words, words_under};
 
 pub(crate) fn shared_pressured() -> bool {
     shared_pressure::active()
+}
+
+pub(super) fn retired_pending() -> usize {
+    RETIRED.iter().map(|p| p.lock().unwrap_or_else(|e| e.into_inner()).len()).sum()
 }
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
