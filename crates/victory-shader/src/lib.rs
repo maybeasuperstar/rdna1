@@ -16,6 +16,7 @@ pub mod ir;
 pub mod native;
 pub mod resource;
 pub mod spill;
+mod demanded;
 pub mod structure;
 
 /// The version of what the translator makes, part of the key of every
@@ -26,7 +27,7 @@ pub mod structure;
 /// translated before is kept across the rebuild. `victory shaders`
 /// translates again what an earlier build of the translator cached and says
 /// how many came out different: if any did, the bump was due.
-pub const TRANSLATOR_VERSION: u32 = 4;
+pub const TRANSLATOR_VERSION: u32 = 6;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
