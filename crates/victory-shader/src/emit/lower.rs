@@ -3151,11 +3151,7 @@ impl<'a> Lower<'a> {
             Input::Barycentric { kind, index } if w == v => Some((kind, index)),
             _ => None,
         })?;
-        // Only lanes that overwrite it later read it (`Io::dead_barycentrics`).
-        let val = match self.x.io.dead_barycentrics.contains(&v) {
-            true => Val::I32(self.s.m.i32(0)),
-            false => self.barycentric(kind, index),
-        };
+        let val = self.barycentric(kind, index);
         self.vals.insert(v, val);
         Some(match val {
             Val::Missing(w) => Err(w),

@@ -167,12 +167,10 @@ impl Inst {
                 ["global_load_", "flat_load_", "scratch_load_"].iter().any(|p| name.starts_with(p))
                     && !name.contains("d16")
             }
-            // Lane exchanges give each lane that runs them a whole dword.
             Fields::Ds { .. } => {
                 (name.starts_with("ds_read_") || name.starts_with("ds_read2"))
                     && !name.contains("d16")
                     && !name.contains("addtid")
-                    || matches!(name, "ds_swizzle_b32" | "ds_permute_b32" | "ds_bpermute_b32")
             }
             _ => false,
         }
@@ -1911,11 +1909,6 @@ mod tests {
         // with dst_sel:WORD_1 dst_unused:UNUSED_PRESERVE it keeps the low word
         assert!(first(&[0x7E10_0CF9, 0x0005_060F, S_ENDPGM]).writes_whole_dwords());
         assert!(!first(&[0x7E10_0CF9, 0x0005_150F, S_ENDPGM]).writes_whole_dwords());
-        // ds_swizzle_b32 v3, v2 and ds_bpermute_b32 v3, v2, v4 set each running lane's dword;
-        // ds_write_b32 v2, v4 writes no VGPR
-        assert!(first(&[0xD8D4_041F, 0x0300_0002, S_ENDPGM]).writes_whole_dwords());
-        assert!(first(&[0xDACC_0000, 0x0300_0402, S_ENDPGM]).writes_whole_dwords());
-        assert!(!first(&[0xD834_0000, 0x0000_0402, S_ENDPGM]).writes_whole_dwords());
     }
 
     /// `if (v0 < s0) { ... }` whose body changes s6: `body` are its words, `after` what
