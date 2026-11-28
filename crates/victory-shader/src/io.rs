@@ -190,9 +190,6 @@ pub struct Io {
     /// Compute: how many SGPRs the hardware initializes
     /// ([`ComputeIo::initialized_sgprs`](crate::native::ComputeIo::initialized_sgprs)).
     pub initialized_sgprs: Option<u8>,
-    /// Barycentric input values (of `inputs`) none of whose bits reach a use
-    /// ([`crate::demanded`]): they read as zero.
-    pub dead_barycentrics: Vec<Value>,
 }
 
 /// Raises the I/O of `p`, built from `native`'s patched code. Fails for
@@ -482,7 +479,6 @@ pub fn raise_structured(
         }
     }
     if first_halves.is_empty() {
-        dead_barycentrics(p, st, &mut io, &[]);
         return Ok(io);
     }
     // A loaded i/j pair normally becomes one host interpolation: its first
@@ -535,7 +531,6 @@ pub fn raise_structured(
             break;
         }
     }
-    let first: Vec<Site> = first_halves.iter().map(|f| f.0).collect();
     for (site, attribute) in first_halves {
         if !io.interps.iter().any(|(s, _)| *s == site)
             && p.blocks[site.0].insts[site.1]
@@ -546,28 +541,7 @@ pub fn raise_structured(
             io.interps.push((site, Interp::Weighted { attribute }));
         }
     }
-    dead_barycentrics(p, st, &mut io, &first);
     Ok(io)
-}
-
-/// Fills [`Io::dead_barycentrics`] knowing the sites of the first halves
-/// (`first`): the halves of a host interpolation and a first half that is
-/// not evaluated do not read i and j.
-fn dead_barycentrics(p: &Program, st: Option<&crate::structure::Structured>, io: &mut Io, first: &[Site]) {
-    let Some(st) = st else { return };
-    let mut skip: std::collections::HashSet<Site> = io
-        .interps
-        .iter()
-        .filter(|(_, i)| matches!(i, Interp::Interpolated { .. }))
-        .map(|(s, _)| *s)
-        .collect();
-    skip.extend(first.iter().filter(|f| !io.interps.iter().any(|(s, _)| s == *f)));
-    io.dead_barycentrics = io
-        .inputs
-        .iter()
-        .filter(|(v, i)| matches!(i, Input::Barycentric { .. }) && crate::demanded::demanded(p, st, *v, &skip) == 0)
-        .map(|(v, _)| *v)
-        .collect();
 }
 
 /// The pixel input VGPRs that `addr` enables, with their meaning.
@@ -928,38 +902,6 @@ mod tests {
         assert!(!weighted(&structured));
         let (_, structured) = raised(&words(&[0x7E1E_0CF9, 0x0005_1514]));
         assert!(weighted(&structured));
-    }
-
-    #[test]
-    fn barycentrics_dead_only_when_no_bit_reaches_a_use() {
-        let native = pixel(
-            vec![PsInput {
-                fp16: true,
-                ..TEXCOORD
-            }],
-            2,
-        );
-        let dead = |w: &[u32]| {
-            let p = program(w);
-            let st = crate::structure::structure(&p).unwrap();
-            let io = raise_structured(&p, &native, Some(&st)).unwrap();
-            assert!(raise(&p, &native).unwrap().dead_barycentrics.is_empty());
-            let input = |reg| p.inputs.iter().find(|i| i.0 == Reg::V(reg)).unwrap().1;
-            (io.dead_barycentrics.contains(&input(0)), io.dead_barycentrics.contains(&input(1)))
-        };
-        let p1 = [0xD742_0002, 0x0002_0000]; // v_interp_p1ll_f16 v2, v0, attr0.x
-        let exp = [0xF800_1803, 0x0000_0103]; // exp mrt0, v3, v1, off, off done vm
-        // The pair into v3, then v0 = 1.0 and v[0:1] <<= 40: no bit of i or j is left.
-        let mut w = p1.to_vec();
-        w.extend([0xD75A_0003, 0x040A_0200, 0x7E00_02F2, 0xD6FF_0000, 0x0002_00A8]);
-        w.extend(exp);
-        w.push(S_ENDPGM);
-        assert_eq!(dead(&w), (true, true));
-        // The f16 second half written into j's own register keeps j's high half.
-        let mut w = p1.to_vec();
-        w.extend([0xD75A_0001, 0x040A_0200]); // v_interp_p2_f16 v1, v1, attr0.x, v2
-        w.extend([0xF800_1803, 0x0000_0101, S_ENDPGM]); // exp mrt0, v1, v1, off, off done vm
-        assert_eq!(dead(&w), (true, false));
     }
 
     #[test]
