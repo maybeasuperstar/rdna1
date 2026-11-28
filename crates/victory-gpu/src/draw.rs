@@ -1451,7 +1451,7 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
-        if p.compute || p.mesh != mesh {
+        if p.compute || p.mesh != mesh || p.fallback.is_some() {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
             return false;
         }
@@ -3382,7 +3382,9 @@ impl State {
             self.drew(list, Some(p));
             self.mesh_scissor(list, false);
             // Later draws keep the title's topology.
-            self.set_topology(list, self.topology);
+            if self.topology_set {
+                self.set_topology(list, self.topology);
+            }
         }
         // SAFETY: an open list; the chunk is back in UNORDERED_ACCESS for the
         // list's next draws.
@@ -3528,7 +3530,9 @@ impl State {
                 }
                 self.drew(list, Some(p));
                 self.mesh_scissor(list, false);
-                self.set_topology(list, self.topology);
+                if self.topology_set {
+                    self.set_topology(list, self.topology);
+                }
             }
             // SAFETY: an open list and a live buffer.
             unsafe { l.ResourceBarrier(&[transition(data_buffer, read, uav)]) };
@@ -3547,8 +3551,16 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let kept = mesh_test() != 1 && mesh_kept(self.pipeline);
-        if kept
-            && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+        // Query `host_pipeline` at most once so a wait timeout cannot fall
+        // through to `prepare_for`, where a second lookup after a frame turn
+        // could pick up a newly finished fallback PSO and call hardware
+        // `DispatchMesh` on an RDNA1 GPU without mesh shaders (ERR-017).
+        let p = kept
+            .then(|| crate::pipeline::host_pipeline(self.pipeline as This))
+            .flatten();
+        let route = mesh_dispatch_route(kept, p.is_some(), p.is_some_and(|p| p.fallback.is_some()));
+        if route == MeshDispatchRoute::Fallback
+            && let Some(p) = p
             && let Some(f) = &p.fallback
         {
             if self.dispatch_mesh_fallback(list, p, f, x) {
@@ -3560,7 +3572,7 @@ impl State {
             }
             return;
         }
-        let ran = kept
+        let ran = route == MeshDispatchRoute::Native
             && self.prepare_for(list, false, true)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
@@ -3568,7 +3580,7 @@ impl State {
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
                     self.mesh_scissor(list, true);
                     #[cfg(feature = "diagnostics")]
-                    if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+                    if let Some(p) = p {
                         list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, x, &self.user);
                     }
                     // (The host takes 65,535 groups in a dimension: more is
@@ -3578,7 +3590,7 @@ impl State {
                     }
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
-                    self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
+                    self.drew(list, p);
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
@@ -5030,9 +5042,38 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MeshDispatchRoute {
+    Drop,
+    Fallback,
+    Native,
+}
+
+/// Decides how a mesh dispatch runs from a single pipeline lookup: if the
+/// pipeline is still missing (e.g. wait timed out), it must drop and never
+/// fall through to the native `DispatchMesh` path.
+fn mesh_dispatch_route(kept: bool, has_pipeline: bool, has_fallback: bool) -> MeshDispatchRoute {
+    if !kept || !has_pipeline {
+        MeshDispatchRoute::Drop
+    } else if has_fallback {
+        MeshDispatchRoute::Fallback
+    } else {
+        MeshDispatchRoute::Native
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::staging_budget_per_frame;
+    use super::{MeshDispatchRoute, mesh_dispatch_route, staging_budget_per_frame};
+
+    #[test]
+    fn mesh_dispatch_route_never_falls_back_to_native_when_missing_or_fallback() {
+        assert_eq!(mesh_dispatch_route(false, true, false), MeshDispatchRoute::Drop);
+        assert_eq!(mesh_dispatch_route(true, false, false), MeshDispatchRoute::Drop);
+        assert_eq!(mesh_dispatch_route(true, false, true), MeshDispatchRoute::Drop);
+        assert_eq!(mesh_dispatch_route(true, true, true), MeshDispatchRoute::Fallback);
+        assert_eq!(mesh_dispatch_route(true, true, false), MeshDispatchRoute::Native);
+    }
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {
