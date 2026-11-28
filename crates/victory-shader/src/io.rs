@@ -190,6 +190,10 @@ pub struct Io {
     /// Compute: how many SGPRs the hardware initializes
     /// ([`ComputeIo::initialized_sgprs`](crate::native::ComputeIo::initialized_sgprs)).
     pub initialized_sgprs: Option<u8>,
+    /// Barycentric input values (of `inputs`) no lane uses: what reads them
+    /// only gives the old value of a register to lanes that overwrite it
+    /// later ([`raise_structured`]), so they read as zero.
+    pub dead_barycentrics: Vec<Value>,
 }
 
 /// Raises the I/O of `p`, built from `native`'s patched code. Fails for
@@ -205,6 +209,10 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
 /// register a later instruction overwrites (an `image_sample` result, a
 /// `v_fma_mix_f32`) reads as data, and its attribute as per vertex: on
 /// hosts without barycentrics (RDNA1) the pixel shader is then refused.
+/// Guarded writes count by lanes ([`crate::old_values`]): the old value
+/// is a use only if a lane that keeps it reads it later, which an
+/// `if`/`else` writing the register on both sides rules out. The same
+/// holds for the loaded i and j ([`Io::dead_barycentrics`]).
 pub fn raise_structured(
     p: &Program,
     native: &NativeProgram,
@@ -478,7 +486,9 @@ pub fn raise_structured(
             }
         }
     }
+    let old_values = st.map(|st| crate::old_values::OldValues::new(p, st));
     if first_halves.is_empty() {
+        dead_barycentrics(&mut io, old_values.as_ref(), &[]);
         return Ok(io);
     }
     // A loaded i/j pair normally becomes one host interpolation: its first
@@ -531,17 +541,40 @@ pub fn raise_structured(
             break;
         }
     }
-    for (site, attribute) in first_halves {
+    for &(site, attribute) in &first_halves {
+        let writes = &p.blocks[site.0].insts[site.1].writes;
         if !io.interps.iter().any(|(s, _)| *s == site)
-            && p.blocks[site.0].insts[site.1]
-                .writes
-                .iter()
-                .any(|w| used.contains(&w.1))
+            && writes.iter().any(|w| used.contains(&w.1))
+            && old_values
+                .as_ref()
+                .is_none_or(|o| writes.iter().any(|w| o.reaches_use(w.1, &folded)))
         {
             io.interps.push((site, Interp::Weighted { attribute }));
         }
     }
+    let first: Vec<Site> = first_halves.iter().map(|f| f.0).collect();
+    dead_barycentrics(&mut io, old_values.as_ref(), &first);
     Ok(io)
+}
+
+/// Fills [`Io::dead_barycentrics`] from `io.interps`, knowing the sites of
+/// the first halves (`first`): the halves of a host interpolation and a
+/// first half that is not evaluated do not read i and j.
+fn dead_barycentrics(io: &mut Io, old_values: Option<&crate::old_values::OldValues>, first: &[Site]) {
+    let Some(o) = old_values else { return };
+    let mut skip: std::collections::HashSet<Site> = io
+        .interps
+        .iter()
+        .filter(|(_, i)| matches!(i, Interp::Interpolated { .. }))
+        .map(|(s, _)| *s)
+        .collect();
+    skip.extend(first.iter().filter(|f| !io.interps.iter().any(|(s, _)| s == *f)));
+    io.dead_barycentrics = io
+        .inputs
+        .iter()
+        .filter(|(v, i)| matches!(i, Input::Barycentric { .. }) && !o.reaches_use(*v, &skip))
+        .map(|(v, _)| *v)
+        .collect();
 }
 
 /// The pixel input VGPRs that `addr` enables, with their meaning.
@@ -892,8 +925,11 @@ mod tests {
         // v_cvt_f16_f32 v15, v20 keeps v15's high half.
         let (_, structured) = raised(&words(&[0x7E1E_1514]));
         assert!(weighted(&structured));
-        // After v_cmpx_gt_f32 v0, v1 the lanes outside EXEC keep v15.
+        // After v_cmpx_gt_f32 v0, v1 the lanes outside EXEC keep v15, which
+        // no lane reads again; exported too (exp mrt1, v15...), it is read.
         let (_, structured) = raised(&words(&[0x7C28_0300, 0x7E1E_1714]));
+        assert!(!weighted(&structured));
+        let (_, structured) = raised(&words(&[0x7C28_0300, 0x7E1E_1714, 0xF800_001F, 0x0F0F_0F0F]));
         assert!(weighted(&structured));
         // SDWA v_cvt_f32_u32 v15, v20 src0_sel:WORD_1 (dst_sel:DWORD) writes
         // all of v15; with dst_sel:WORD_1 (UNUSED_PRESERVE) the low word stays.
@@ -902,6 +938,78 @@ mod tests {
         assert!(!weighted(&structured));
         let (_, structured) = raised(&words(&[0x7E1E_0CF9, 0x0005_1514]));
         assert!(weighted(&structured));
+    }
+
+    /// `if (v2 > v3) { then } else { other }` in wave32, after `before`, and
+    /// `after`, then the end.
+    fn if_else(before: &[u32], then: &[u32], other: &[u32], after: &[u32]) -> Vec<u32> {
+        let mut w = before.to_vec();
+        w.extend([0x7C08_0702, 0xBE86_3C6A]); // v_cmp_gt_f32 vcc_lo, v2, v3; s_and_saveexec_b32 s6, vcc_lo
+        w.extend_from_slice(then);
+        w.push(0x897E_7E06); // s_xor_b32 exec_lo, s6, exec_lo
+        w.extend_from_slice(other);
+        w.push(0x887E_067E); // s_or_b32 exec_lo, exec_lo, s6
+        w.extend_from_slice(after);
+        w.push(S_ENDPGM);
+        w
+    }
+
+    #[test]
+    fn a_first_half_overwritten_on_both_sides_of_an_if_still_pairs() {
+        // The f16 pair into v20 (first half in v15), then v15 = 1.0 or 2.0
+        // and both exported.
+        let pair = [0xD742_000F, 0x0002_0081, 0xD75A_0014, 0x043E_0281];
+        let (one, two) = (0x7E1E_02F2, 0x7E1E_02F4); // v_mov_b32 v15, 1.0 / 2.0
+        let exp = [0xF800_180F, 0x0F14_0F14]; // exp mrt0, v20, v15, v20, v15 done vm
+        let native = pixel(
+            vec![PsInput {
+                attr: 1,
+                mask: 0xF,
+                fp16: true,
+                ..TEXCOORD
+            }],
+            2,
+        );
+        let weighted = |w: &[u32]| {
+            let p = program(w);
+            let st = crate::structure::structure(&p).unwrap();
+            let io = raise_structured(&p, &native, Some(&st)).unwrap();
+            io.interps
+                .iter()
+                .any(|(_, i)| matches!(i, Interp::Weighted { .. }))
+        };
+        assert!(!weighted(&if_else(&pair, &[one], &[two], &exp)));
+        // Written on one side only, the other lanes export the first half.
+        assert!(weighted(&if_else(&pair, &[one], &[], &exp)));
+        assert!(weighted(&if_else(&pair, &[], &[two], &exp)));
+    }
+
+    #[test]
+    fn loaded_barycentrics_only_overwritten_are_dead() {
+        let pair = [0xC810_0000, 0xC811_0001]; // v_interp_p1_f32 / p2_f32 v4, v0 / v1, attr0.x
+        let (one, two) = (0x7E00_02F2, 0x7E00_02F4); // v_mov_b32 v0, 1.0 / 2.0
+        // v_add_f32 v5, v0, v4; exp mrt0, v5, v5, v5, v5 done vm
+        let use_v0 = [0x060A_0900, 0xF800_180F, 0x0505_0505];
+        let dead = |w: &[u32]| {
+            let p = program(w);
+            let st = crate::structure::structure(&p).unwrap();
+            let io = raise_structured(&p, &pixel(vec![TEXCOORD], 2), Some(&st)).unwrap();
+            let input = |reg| p.inputs.iter().find(|i| i.0 == Reg::V(reg)).unwrap().1;
+            (io.dead_barycentrics.contains(&input(0)), io.dead_barycentrics.contains(&input(1)))
+        };
+        // The pair reads i and j itself; v0 is overwritten on both sides.
+        assert_eq!(dead(&if_else(&pair, &[one], &[two], &use_v0)), (true, true));
+        // On one side only, the other lanes add i.
+        assert_eq!(dead(&if_else(&pair, &[one], &[], &use_v0)), (false, true));
+        // Through a join: a uniform branch past v0 = 1.0, then v0 = 2.0 in every lane.
+        let mut join = pair.to_vec();
+        join.extend([0xBF06_8000, 0xBF85_0001, one, two]); // s_cmp_eq_u32 s0, 0; s_cbranch_scc1 +1
+        join.extend(use_v0);
+        join.push(S_ENDPGM);
+        assert_eq!(dead(&join), (true, true));
+        // Without the per-lane form nothing is dead.
+        let p = program(&if_else(&pair, &[one], &[two], &use_v0));
+        assert!(raise(&p, &pixel(vec![TEXCOORD], 2)).unwrap().dead_barycentrics.is_empty());
     }
 
     #[test]
