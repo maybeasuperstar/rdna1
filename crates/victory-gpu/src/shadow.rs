@@ -1539,9 +1539,27 @@ fn spin(there: impl Fn() -> bool) {
     }
 }
 
-/// How many threads are kept for [`wide`].
+/// How many threads are kept for [`wide`] (`VICTORY_WIDE_THREADS`, 1 to 16;
+/// unset, a third of the processor's threads, 2 to 6).
+///
+/// A quarter left 3 on a Ryzen 5 5500 (12 threads): the snapshots and the
+/// compare of a submission (~390 MB a frame, 2026-11-29 timeline) went at
+/// ~7 GB/s, a part of what memory gives, while the frame waited for them
+/// and the title's threads waited on their submissions.
 fn wide_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let set = std::env::var("VICTORY_WIDE_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok());
+        threads_for(std::thread::available_parallelism().map_or(8, |n| n.get()), set)
+    })
+}
+
+/// [`wide_threads`] for a processor of `cpus` threads and the switch's `set`.
+fn threads_for(cpus: usize, set: Option<usize>) -> usize {
+    match set {
+        Some(n) if n > 0 => n.min(16),
+        _ => (cpus / 3).clamp(2, 6),
+    }
 }
 
 fn workers() -> &'static Workers {
@@ -1673,6 +1691,74 @@ pub(crate) fn take_snapshots() {
     wide(copy_jobs(snaps));
 }
 
+/// Whether [`copy_streamed`] writes long copies past the caches
+/// (`VICTORY_STREAM_COPY`, on unless `0`).
+fn stream_copy() -> bool {
+    crate::toggled!("VICTORY_STREAM_COPY")
+}
+
+/// Copies `len` bytes from `src` to `dst`. From 64 KiB up, with AVX2 and
+/// [`stream_copy`], the stores go past the caches (`VMOVNTDQ`, PR #1003 of
+/// VIctory-NVIDIA): a submission's snapshots are ~390 MB a frame, far over
+/// any cache, and a plain store first reads each line it writes, a third
+/// more traffic on a copy that only memory's speed bounds.
+///
+/// # Safety
+/// `src` and `dst` valid for `len` bytes, and apart.
+#[inline]
+unsafe fn copy_streamed(src: *const u8, dst: *mut u8, len: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if len >= 64 << 10 && stream_copy() && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2; the caller's ranges.
+        unsafe { copy_streamed_avx2(src, dst, len) };
+        return;
+    }
+    // SAFETY: the caller's ranges.
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+}
+
+/// # Safety
+/// AVX2, and as [`copy_streamed`] with `len >= 32`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn copy_streamed_avx2(src: *const u8, dst: *mut u8, len: usize) {
+    use std::arch::x86_64::{__m256i, _mm_sfence, _mm256_loadu_si256, _mm256_stream_si256};
+    let (mut s, mut d, mut left) = (src, dst, len);
+    let head = (32 - (d as usize & 31)) & 31;
+    if head != 0 {
+        // SAFETY: `head < 32 <= len`, in the caller's ranges.
+        unsafe {
+            std::ptr::copy_nonoverlapping(s, d, head);
+            s = s.add(head);
+            d = d.add(head);
+        }
+        left -= head;
+    }
+    while left >= 128 {
+        // SAFETY: `d` is on 32 bytes and 128 of both are in the ranges.
+        unsafe {
+            let v0 = _mm256_loadu_si256(s as *const __m256i);
+            let v1 = _mm256_loadu_si256(s.add(32) as *const __m256i);
+            let v2 = _mm256_loadu_si256(s.add(64) as *const __m256i);
+            let v3 = _mm256_loadu_si256(s.add(96) as *const __m256i);
+            _mm256_stream_si256(d as *mut __m256i, v0);
+            _mm256_stream_si256(d.add(32) as *mut __m256i, v1);
+            _mm256_stream_si256(d.add(64) as *mut __m256i, v2);
+            _mm256_stream_si256(d.add(96) as *mut __m256i, v3);
+            s = s.add(128);
+            d = d.add(128);
+        }
+        left -= 128;
+    }
+    if left > 0 {
+        // SAFETY: the tail, in the caller's ranges.
+        unsafe { std::ptr::copy_nonoverlapping(s, d, left) };
+    }
+    // The streamed stores are seen by every thread before the job is done
+    // (the job's end is a lock, which orders only ordinary stores).
+    _mm_sfence();
+}
+
 /// `copies` (from, to, bytes) as pieces of work of about [`WIDE_JOB`]
 /// bytes each: long ones cut, short ones together.
 fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
@@ -1686,7 +1772,7 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
                 for (src, dst, len) in group {
                     // SAFETY: the caller's ranges: a host copy's mapping and
                     // its snapshot, which do not overlap.
-                    unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+                    unsafe { copy_streamed(src as *const u8, dst as *mut u8, len) };
                 }
             }));
         }
@@ -1844,9 +1930,36 @@ pub(crate) fn back_line(frames: f64) {
 
 #[cfg(test)]
 mod wide_tests {
-    use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide};
+    use super::{Job, PIECE, WIDE_JOB, copy_jobs, copy_streamed, find_pieces, threads_for, wide};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The streamed copy copies the bytes asked for and none beside them,
+    /// from any alignment and at any length around its steps.
+    #[test]
+    fn streamed_copies_copy_exactly_the_range() {
+        let most = (64 << 10) + 1000;
+        let src: Vec<u8> = (0..most + 64).map(|i| (i * 7 + i / 251) as u8).collect();
+        for len in [0, 31, 4096, (64 << 10) - 1, 64 << 10, (64 << 10) + 1, (64 << 10) + 127, most] {
+            for (from, to) in [(0, 0), (1, 0), (0, 5), (13, 31), (32, 1)] {
+                let mut dst = vec![0xAAu8; most + 64];
+                // SAFETY: both ranges are inside their vectors and apart.
+                unsafe { copy_streamed(src.as_ptr().add(from), dst.as_mut_ptr().add(to), len) };
+                assert!(dst[to..to + len] == src[from..from + len], "len {len} from {from} to {to}");
+                assert!(dst[..to].iter().chain(&dst[to + len..]).all(|&b| b == 0xAA), "len {len} to {to}");
+            }
+        }
+    }
+
+    #[test]
+    fn wide_threads_are_a_third_unless_set() {
+        assert_eq!(threads_for(12, None), 4);
+        assert_eq!(threads_for(4, None), 2);
+        assert_eq!(threads_for(32, None), 6);
+        assert_eq!(threads_for(12, Some(0)), 4);
+        assert_eq!(threads_for(12, Some(3)), 3);
+        assert_eq!(threads_for(12, Some(99)), 16);
+    }
 
     /// Every job runs once, however many there are, and `wide` returns
     /// only when all have.
@@ -2369,7 +2482,8 @@ fn put_changed(at: usize, title: &[u8], merged: &[u8]) -> usize {
         }
         return merged.len();
     }
-    let mut runs = dword_runs(at, title, merged, 0);
+    // (The AVX2 way where it can be, PR #145 of VIctory-NVIDIA: the same runs.)
+    let mut runs = word_runs(at, title, merged);
     if runs.len() > 64 {
         runs = dword_runs(at, title, merged, 32);
         PUT[3].fetch_add(1, Ordering::Relaxed);
@@ -4427,7 +4541,7 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
+                let runs = if whole { vec![(0, n)] } else { word_runs(at, held, title) };
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
                     self.changed(at - start + a, at - start + a + len);
