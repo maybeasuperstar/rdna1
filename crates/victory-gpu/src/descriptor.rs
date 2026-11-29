@@ -852,6 +852,24 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
     heaps.iter().any(|&(_, _, h)| h == heap).then(|| f(unsafe { &*(heap as *const Heap) }))
 }
 
+/// [`crate::draw::forget_stale_ranges`] for the host heap of every title
+/// view heap there is (nothing is waited for).
+#[cfg(windows)]
+pub(crate) fn forget_stale_heap_ranges() {
+    let Ok(heaps) = SHADER_HEAPS.try_read() else {
+        return;
+    };
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(at as *const Heap) };
+        if !heap.samplers()
+            && let Some(Some(host)) = heap.host.get()
+        {
+            crate::draw::forget_stale_ranges(host);
+        }
+    }
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 #[cfg(windows)]

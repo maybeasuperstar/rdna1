@@ -618,11 +618,56 @@ pub(crate) struct BufferSweep {
     ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
+    /// When the pass last ran (`crate::host::moment`; 0: never).
+    last: u64,
 }
 
 impl Default for BufferSweep {
     fn default() -> Self {
-        Self { passes: 0, ranges: HeapRanges(Vec::new()), unwatched: Default::default() }
+        Self { passes: 0, ranges: HeapRanges(Vec::new()), unwatched: Default::default(), last: 0 }
+    }
+}
+
+/// How long the heap pass of a heap has not run before the ranges of the
+/// slots the title wrote since are forgotten ([`forget_stale_ranges`]).
+const STALE_AFTER: (u64, u64) = (2_000, 2);
+
+/// Ranges forgotten by [`forget_stale_ranges`] since the start.
+pub(crate) static RANGES_FORGOTTEN: AtomicU64 = AtomicU64::new(0);
+
+/// Whether [`forget_stale_ranges`] runs (`VICTORY_FORGET_STALE_RANGES=0`:
+/// no, as before).
+fn forget_stale() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FORGET_STALE_RANGES").is_none_or(|v| v != "0"))
+}
+
+/// Forgets what the heap pass of `host` keeps of the slots the title wrote
+/// since the pass last ran, once it has not run for [`STALE_AFTER`]
+/// (Fase B3-M, M4b). The pass runs only for heaps that draws bind: while a
+/// new place loads (a few draws a frame, none binding the heap) the title
+/// writes thousands of slots and the pass keeps the host copies their old
+/// views showed, which nothing else holds or asks for (run m4a: 628 MB of
+/// windows outside buffers in a minute of loading), so the sweep of idle
+/// windows (`crate::shadow::let_go_idle`) cannot let them go, and the new
+/// place's windows came on top of them. Nothing is lost: the pass looks at
+/// every slot written since it last ran again (they stay in the heap's set
+/// of changes), before anything reads its ranges. A pass running now is not
+/// waited for.
+pub(crate) fn forget_stale_ranges(host: &crate::descriptor::host::HostHeap) {
+    if !forget_stale() {
+        return;
+    }
+    let Ok(mut kept) = host.buffer_sweep.try_lock() else {
+        return;
+    };
+    if kept.ranges.0.is_empty() || !crate::host::long_ago(kept.last, STALE_AFTER.0, STALE_AFTER.1) {
+        return;
+    }
+    let forgotten = kept.ranges.forget_slots(&host.buffer_changes_seen());
+    if forgotten > 0 {
+        RANGES_FORGOTTEN.fetch_add(forgotten, Ordering::Relaxed);
+        crate::host::trail(|| format!("the heap pass did not run for a while: {forgotten} ranges of slots written since forgotten"));
     }
 }
 
@@ -647,11 +692,38 @@ impl<T> HeapRanges<T> {
     fn ranges(&self) -> impl Iterator<Item = &(T, u64, u64)> {
         self.0.iter().flatten()
     }
+
+    /// Forgets the ranges of `slots`; returns how many there were.
+    fn forget_slots(&mut self, slots: &[u32]) -> u64 {
+        let mut forgotten = 0;
+        for &slot in slots {
+            if let Some(range) = self.0.get_mut(slot as usize)
+                && range.take().is_some()
+            {
+                forgotten += 1;
+            }
+        }
+        forgotten
+    }
 }
 
 #[cfg(test)]
 mod heap_range_tests {
     use super::{HEAP_ROUND, HeapRanges};
+
+    /// Only the ranges of the slots named go, each counted once, and slots
+    /// past the end or already empty are passed over.
+    #[test]
+    fn stale_ranges_of_written_slots_are_forgotten() {
+        let mut ranges = HeapRanges(Vec::new());
+        for slot in [1, 4, 5, 9] {
+            ranges.set(slot, Some(((), u64::from(slot), u64::from(slot) + 1)));
+        }
+        assert_eq!(ranges.forget_slots(&[4, 2, 9, 9, 500]), 2);
+        let left: Vec<u64> = ranges.ranges().map(|r| r.1).collect();
+        assert_eq!(left, [1, 5]);
+        assert_eq!(ranges.forget_slots(&[]), 0);
+    }
 
     /// Round by round every slot is looked at again once, whatever was
     /// written between, and what a slot holds is what was found last.
@@ -866,7 +938,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
-    let BufferSweep { passes, ranges, unwatched } = &mut *kept;
+    let BufferSweep { passes, ranges, unwatched, last } = &mut *kept;
+    *last = crate::host::moment();
     let changed = host.buffer_changes();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
     let slots = if all {

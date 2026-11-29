@@ -2729,6 +2729,12 @@ impl HostHeap {
         self.changed.take()
     }
 
+    /// [`HostHeap::buffer_changes`] without taking them: they stay for the
+    /// next call.
+    pub(crate) fn buffer_changes_seen(&self) -> Vec<u32> {
+        self.changed.all(u64::MAX)
+    }
+
     /// Records what title slot `index` now holds for shaders that pick
     /// buffers from the heap: its element stride in the table, and whether
     /// it is a buffer view at all.

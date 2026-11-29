@@ -1042,6 +1042,10 @@ fn log_memory() {
             .collect();
         tracing::info!("memory, windows by age ({what}): {}", groups.join("; "));
     }
+    tracing::info!(
+        "memory, heap pass: ranges of slots written while it did not run forgotten so far: {}",
+        crate::draw::RANGES_FORGOTTEN.load(Relaxed)
+    );
     if memory_categories() {
         let fields: &[(&str, u64)] = &[
             ("working set", working),

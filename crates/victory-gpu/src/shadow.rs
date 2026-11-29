@@ -3062,6 +3062,9 @@ static WINDOW_BAND: std::sync::Mutex<crate::host::RamBand> =
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
+    // What the heap pass keeps of slots written while it did not run holds
+    // windows nothing else does (Fase B3-M, M4b).
+    crate::descriptor::forget_stale_heap_ranges();
     let budget = window_budget();
     let (mut idle_ms, idle_frames) = crate::host::shared_pressure::window_idle_limits(
         crate::host::ram_idle_ms(crate::host::available_physical_ram()),
