@@ -3619,6 +3619,32 @@ struct RelayFetch {
     had: crate::land::Had,
 }
 
+/// Whether the host lists of flights the card has run stop counting as in
+/// the air ([`late_most`]) as soon as [`relay_worker`] takes them to land,
+/// not when their landing is done (`VICTORY_LISTS_FREE_AT_RUN`, on unless
+/// `0`).
+///
+/// The landing of a batch (the merge of what shaders wrote, read-backs)
+/// took ~109 ms a frame on a Ryzen 5 5500, and the submitting thread,
+/// stopped at the cap, waited for it as well as for the card: ~4 stops a
+/// frame, 84-113 ms (2026-11-29, `VICTORY_RELAY=2`, cap 32), the card idle
+/// behind it. What flights hold (descriptor slots, upload memory, scratch,
+/// mesh chunks) is given back only after their landing, so with this at
+/// most twice the cap is held: the cap in the air and a batch landing.
+fn lists_free_at_run() -> bool {
+    crate::toggled!("VICTORY_LISTS_FREE_AT_RUN")
+}
+
+/// The host lists in the flights of `line`, as [`Line::lists`] counts them.
+fn lists_in(line: &[Late]) -> usize {
+    line.iter()
+        .map(|item| match item {
+            Late::Run(flight) => flight.order.len().max(1),
+            _ => 0,
+        })
+        .sum()
+}
+
 /// The thread that lands flights ([`relay`]): as soon as the card has run
 /// the first flights of the line it takes them, with what follows them,
 /// and does what they left to do ([`Host::relay_land`]); else it waits for
@@ -3669,6 +3695,10 @@ fn relay_worker() {
                     .collect();
                 if card_steps::stage() > 0 {
                     line.landing = card_steps::writers(&items);
+                }
+                if lists_free_at_run() {
+                    line.lists = lists_in(&line.line);
+                    LINE_LANDED.notify_all();
                 }
                 break Ok(items);
             }
@@ -5295,11 +5325,10 @@ impl Host {
             landing.clear();
             // What is still in the air, from the flights that are.
             written.clear();
-            *lists = 0;
+            *lists = lists_in(items);
             let mut ranges = Vec::new();
             for item in items.iter() {
                 if let Late::Run(flight) = item {
-                    *lists += flight.order.len().max(1);
                     ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
                     ranges.extend(flight.texture_back_ranges.iter().copied());
                 }
