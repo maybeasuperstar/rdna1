@@ -75,6 +75,10 @@ pub(crate) struct Shadow {
     /// outside buffers nothing asked for in a while, and nothing holds, is
     /// let go ([`let_go_idle`]).
     used: AtomicU64,
+    /// When the copy was made (`crate::host::moment`), for the memory line's
+    /// windows by age ([`window_ages`]).
+    #[cfg(feature = "diagnostics")]
+    made: u64,
     /// The lowest and highest title address asked for in the copy (a
     /// window is 4 MiB whatever was asked: measured for the memory line).
     asked: [AtomicU64; 2],
@@ -2946,6 +2950,60 @@ pub(crate) fn window_use() -> [u64; 8] {
     out
 }
 
+/// Limits, in seconds, of the age groups of [`window_ages`]: under 2, 2 to
+/// 10, 10 to 60, 60 to 300, and 300 or more.
+#[cfg(feature = "diagnostics")]
+const AGE_LIMITS: [u64; 4] = [2, 10, 60, 300];
+
+/// The group of [`AGE_LIMITS`] an age of `tenths` of a second falls in.
+#[cfg(any(feature = "diagnostics", test))]
+fn age_group(tenths: u64, limits: &[u64; 4]) -> usize {
+    limits.iter().position(|&s| tenths < s * 10).unwrap_or(limits.len())
+}
+
+/// For the memory line (Fase B3-M, M4a): the windows outside buffers alive,
+/// each copy once, in five groups by how long ago anything last asked for
+/// them ([`AGE_LIMITS`]: a draw's root view asks each time it binds one; a
+/// descriptor slot asks once, when its view is made, and holds it from then
+/// on), and the same by how long ago they were made. Per group: `[windows,
+/// bytes, shown by a descriptor slot, their bytes, held by a list or the pass
+/// over the heap with no slot showing them, their bytes, held by nothing but
+/// the table, their bytes]`. A window a slot shows that nothing asked for in
+/// a minute is one only the heap pass keeps; whether a shader still reads it
+/// through the heap is what the line cannot say.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn window_ages() -> [[[u64; 8]; 5]; 2] {
+    let now = crate::host::moment() & 0xffff_ffff;
+    let mut out = [[[0u64; 8]; 5]; 2];
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    let mut seen = std::collections::HashSet::new();
+    for s in loose.values() {
+        if !seen.insert(Arc::as_ptr(s) as usize) {
+            continue;
+        }
+        let shown = crate::host::references(&s.buffer) > 1;
+        // Beyond the table's own `Arc` (`seen` keeps only its address).
+        let held = Arc::strong_count(s) > 1;
+        let asked = now.saturating_sub(s.used.load(Ordering::Relaxed) & 0xffff_ffff);
+        let made = now.saturating_sub(s.made & 0xffff_ffff);
+        for (by, tenths) in [(0, asked), (1, made)] {
+            let cell = &mut out[by][age_group(tenths, &AGE_LIMITS)];
+            cell[0] += 1;
+            cell[1] += s.len;
+            let at = if shown {
+                2
+            } else if held {
+                4
+            } else {
+                6
+            };
+            cell[at] += 1;
+            cell[at + 1] += s.len;
+        }
+    }
+    out
+}
+
 /// Optional byte cap for loose title-window copies, in MiB. Unset or `0`
 /// keeps today's sweep. A positive value caps the copies only in the Watch
 /// and High RAM bands; Calm is unchanged.
@@ -3210,6 +3268,8 @@ impl Shadow {
             merging: RwLock::default(),
             kept: Mutex::default(),
             used: AtomicU64::new(crate::host::moment()),
+            #[cfg(feature = "diagnostics")]
+            made: crate::host::moment(),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
             written: Default::default(),
@@ -5941,4 +6001,25 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod window_age_tests {
+    use super::age_group;
+
+    #[test]
+    fn window_ages_fall_in_their_groups() {
+        let limits = [2, 10, 60, 300];
+        // Ages in tenths of a second.
+        assert_eq!(age_group(0, &limits), 0);
+        assert_eq!(age_group(19, &limits), 0);
+        assert_eq!(age_group(20, &limits), 1);
+        assert_eq!(age_group(99, &limits), 1);
+        assert_eq!(age_group(100, &limits), 2);
+        assert_eq!(age_group(599, &limits), 2);
+        assert_eq!(age_group(600, &limits), 3);
+        assert_eq!(age_group(2_999, &limits), 3);
+        assert_eq!(age_group(3_000, &limits), 4);
+        assert_eq!(age_group(u64::MAX, &limits), 4);
+    }
 }

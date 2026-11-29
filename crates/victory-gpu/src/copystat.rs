@@ -1018,6 +1018,30 @@ fn log_memory() {
         mb(crate::shadow::window_cover()),
         lists[3],
     );
+    // Fase B3-M, M4a: the windows by how long ago they were last asked for
+    // and by how long ago they were made, and what holds them.
+    let ages = crate::shadow::window_ages();
+    for (by, what) in [(0, "last asked for"), (1, "made")] {
+        let groups: Vec<String> = ["under 2 s", "2-10 s", "10-60 s", "1-5 min", "5 min or more"]
+            .iter()
+            .zip(ages[by].iter())
+            .map(|(name, g)| {
+                format!(
+                    "{name}: {} {:.0} MB (slot shows {} {:.0} MB, held with no slot {} {:.0} MB, \
+                     nothing holds {} {:.0} MB)",
+                    g[0],
+                    mb(g[1]),
+                    g[2],
+                    mb(g[3]),
+                    g[4],
+                    mb(g[5]),
+                    g[6],
+                    mb(g[7]),
+                )
+            })
+            .collect();
+        tracing::info!("memory, windows by age ({what}): {}", groups.join("; "));
+    }
     if memory_categories() {
         let fields: &[(&str, u64)] = &[
             ("working set", working),
