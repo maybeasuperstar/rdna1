@@ -3937,6 +3937,9 @@ pub(super) fn retired_pending() -> usize {
 }
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
+#[cfg(any(feature = "diagnostics", test))]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) mod sysmem;
 mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
@@ -9246,6 +9249,12 @@ impl Host {
                 &mut buffer,
             )
         };
+        #[cfg(feature = "diagnostics")]
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            sysmem::made(b, sysmem::Kind::ReadBack);
+        }
         match made {
             Ok(()) => buffer,
             Err(e) => {
@@ -9299,6 +9308,7 @@ impl Host {
             && let Some(b) = &buffer
         {
             crate::book::made(b, || "an upload buffer".into());
+            sysmem::made(b, sysmem::Kind::Upload);
         }
         match made {
             Ok(()) => Some((buffer?, data.cast())),
@@ -10297,6 +10307,7 @@ impl Host {
             && let Some(b) = &buffer
         {
             crate::book::made(b, || "a shared buffer".into());
+            sysmem::made(b, sysmem::Kind::Shared);
         }
         match made {
             Ok(()) => Some((buffer?, data.cast())),

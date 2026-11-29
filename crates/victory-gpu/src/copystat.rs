@@ -1046,6 +1046,32 @@ fn log_memory() {
         "memory, heap pass: ranges of slots written while it did not run forgotten so far: {}",
         crate::draw::RANGES_FORGOTTEN.load(Relaxed)
     );
+    // Fase B3-M, M4c: our buffers in the PC's memory the card sees against
+    // the system's count of it; the rest is the driver's or the card's
+    // memory moved out.
+    {
+        let ours = crate::host::sysmem::alive();
+        let named: u64 = ours.iter().map(|k| k[1]).sum();
+        let (idle, idle_bytes) = crate::list::idle_lists();
+        tracing::info!(
+            "memory, the PC's memory the card sees: the system counts {:.0} MB in use; ours: {} upload \
+             buffers {:.0} MB, {} shared buffers {:.0} MB, {} read-back buffers {:.0} MB, {:.0} MB in \
+             all; the rest (the driver's own, or the card's memory moved out): {:.0} MB; host lists \
+             alive {} ({} idle in the pool, keeping {:.0} MB of scratch)",
+            mb(card[3]),
+            ours[0][0],
+            mb(ours[0][1]),
+            ours[1][0],
+            mb(ours[1][1]),
+            ours[2][0],
+            mb(ours[2][1]),
+            mb(named),
+            (card[3] as f64 - named as f64) / (1 << 20) as f64,
+            alive[0],
+            idle,
+            mb(idle_bytes),
+        );
+    }
     if memory_categories() {
         let fields: &[(&str, u64)] = &[
             ("working set", working),
