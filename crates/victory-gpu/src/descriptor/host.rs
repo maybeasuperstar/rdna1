@@ -476,6 +476,24 @@ fn neutral() -> Option<&'static ID3D12Resource> {
         .as_ref()
 }
 
+/// Whether a texture slot that has nothing to show yet, or no more, shows the
+/// neutral texture instead of a null view (`VICTORY_GONE_NEUTRAL`; on unless
+/// `0`): one whose texture waits in the queue for room on the card, and one
+/// whose memory the title streamed out (`HostHeap::texture_slot_gone`). A
+/// null view reads (0, 0, 0, 0): black faces, hands, shirts and floors that
+/// came and went with the streaming (run c-texbudget, 2026-11-28: 1,269 slots
+/// made null, 11,000-15,000 textures waiting on a 6 GB card). The neutral
+/// one is mid grey, mid normal. After trustno1-coder/VIctory-NVIDIA PR #1551
+/// (gone slots) and PR #1179 (waiting slots).
+fn gone_neutral() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_GONE_NEUTRAL").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "texture slots with nothing to show: the neutral texture (VICTORY_GONE_NEUTRAL; 0: null, black)");
+        on
+    })
+}
+
 /// Makes the descriptor of [`neutral`] for a slot of `view` at `at`, if the
 /// view is a 2D texture's or an array's; else a null one of its kind.
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
@@ -2287,7 +2305,13 @@ impl HostHeap {
                 }
             }
         }
-        self.unmake(index);
+        // A texture the title streamed out shows the neutral texture until it
+        // is back and uploaded again (`gone_neutral`); a buffer goes null.
+        if !clear_buffer_note && gone_neutral() {
+            self.unmake_neutral(index);
+        } else {
+            self.unmake(index);
+        }
         if clear_buffer_note {
             let _ = self.note_buffer(index, None, false);
         }
@@ -2559,6 +2583,31 @@ impl HostHeap {
         self.put(index);
         self.clear_twin(index);
         self.keep(index, None);
+    }
+
+    /// As [`HostHeap::unmake`], but a 2D texture's or array's slot shows the
+    /// neutral texture ([`neutral_for`]) instead of a null view, which reads
+    /// black. For slots whose memory the title streamed out
+    /// ([`HostHeap::texture_slot_gone`]): the host copy can still be let go.
+    fn unmake_neutral(&self, index: u32) {
+        self.quick_is(index, 0);
+        let Some(key) = self.made.get(index) else {
+            return;
+        };
+        self.made.set(index, 0);
+        if key == 0 {
+            return;
+        }
+        let kept = match view_at(key as u32, (key >> 32) as u32) {
+            Some(view) => neutral_for(&view, self.at(index)),
+            None => {
+                null_view(self.at(index));
+                None
+            }
+        };
+        self.put(index);
+        self.clear_twin(index);
+        self.keep(index, kept);
     }
 
     /// The slots [`HostHeap::note_buffer`] found stale for slot `index`, with
@@ -3435,14 +3484,21 @@ impl HostHeap {
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
+            // A texture that waits for the queue shows the neutral texture,
+            // not a null view, which reads black (`gone_neutral`).
+            let mut neutral = None;
             if kept.is_none() && !self.sampler {
-                null_for(&view, self.at(index));
+                if later && gone_neutral() {
+                    neutral = neutral_for(&view, self.at(index));
+                } else {
+                    null_for(&view, self.at(index));
+                }
             }
             if kept.is_some() || !self.sampler {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
-            self.keep(index, kept.flatten());
+            self.keep(index, kept.flatten().or(neutral));
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
