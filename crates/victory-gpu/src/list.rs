@@ -243,6 +243,38 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+/// The most times a host list goes back to the pool before it is let go
+/// instead (Fase B3-M, M4d; `VICTORY_LIST_REUSE_MOST`, 16 by default, 0:
+/// no limit, as before). A command allocator keeps the memory of the most
+/// it ever recorded, and a pooled list records for one title list after
+/// another: the driver's share of the PC's memory the card sees grew by
+/// some 80 MB a minute in the world while the lists alive stayed the same
+/// (run m4c: 1,168 to 1,650 MB in six minutes), and stayed at 750-900 MB
+/// with the pool off (`VICTORY_LIST_POOL=0`), which cost a fifth of the
+/// frame rate. One list made anew in so many uses costs next to nothing.
+/// Measured: with 64 lists took minutes to reach their most, and the
+/// driver's share peaked at 1,448 MB before it fell to some 1,350; with 16
+/// it stayed at 1,090-1,150 MB for a quarter of an hour, some 800 lists let
+/// go a minute, with no frame rate lost.
+#[cfg(windows)]
+fn reuse_most() -> u32 {
+    static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_LIST_REUSE_MOST").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16)
+    })
+}
+
+/// Whether a list put back for the `reuses`-th time is let go instead,
+/// with at most `most` uses (0: none is).
+#[cfg(any(windows, test))]
+fn retires(reuses: u32, most: u32) -> bool {
+    most != 0 && reuses >= most
+}
+
+/// Host lists let go after [`reuse_most`] uses, since the start.
+#[cfg(windows)]
+pub(crate) static LISTS_RETIRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Host lists idle in the pool and the upload memory they keep
 /// (diagnostics: the memory line).
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -291,6 +323,13 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         drop(_state);
         drop(_uploads);
         if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+            continue;
+        }
+        // Its command allocators keep what it ever recorded at its largest:
+        // after enough uses it goes, and they with it ([`reuse_most`]).
+        let reuses = host.reuses.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if retires(reuses, reuse_most()) {
+            LISTS_RETIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -2468,5 +2507,21 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod reuse_tests {
+    use super::retires;
+
+    #[test]
+    fn pooled_lists_go_after_their_most_uses() {
+        assert!(!retires(1, 64));
+        assert!(!retires(63, 64));
+        assert!(retires(64, 64));
+        assert!(retires(65, 64));
+        assert!(retires(1, 1));
+        // 0: no limit, as before.
+        assert!(!retires(u32::MAX, 0));
     }
 }

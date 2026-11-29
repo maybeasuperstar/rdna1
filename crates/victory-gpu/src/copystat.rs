@@ -1057,7 +1057,8 @@ fn log_memory() {
             "memory, the PC's memory the card sees: the system counts {:.0} MB in use; ours: {} upload \
              buffers {:.0} MB, {} shared buffers {:.0} MB, {} read-back buffers {:.0} MB, {:.0} MB in \
              all; the rest (the driver's own, or the card's memory moved out): {:.0} MB; host lists \
-             alive {} ({} idle in the pool, keeping {:.0} MB of scratch)",
+             alive {} ({} idle in the pool, keeping {:.0} MB of scratch; {} let go after their \
+             most uses so far)",
             mb(card[3]),
             ours[0][0],
             mb(ours[0][1]),
@@ -1070,6 +1071,7 @@ fn log_memory() {
             alive[0],
             idle,
             mb(idle_bytes),
+            crate::list::LISTS_RETIRED.load(Relaxed),
         );
     }
     if memory_categories() {
