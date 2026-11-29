@@ -239,7 +239,9 @@ fn card_limits() -> (u64, u64) {
             min_bytes = kib << 10;
         }
         if card_all() {
-            min_bytes = 0;
+            // The card's memory is tried first for every copy that gets two
+            // sides (`card_for`): with a floor, from the floor up.
+            min_bytes = min_bytes.min(card_all_least());
         }
         tracing::info!(
             vram_budget_mb = vram_budget.map(|b| b >> 20),
@@ -368,7 +370,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
     let there = card_room_for(size);
-    if there.is_some() || !card_all() || size >= 1 << 30 {
+    if there.is_some() || !card_all_for(size) || size >= 1 << 30 {
         return there;
     }
     // Two sides all the same, the card's in the PC's memory.
@@ -393,6 +395,35 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 fn card_all() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ALL").is_some_and(|v| v == "1"))
+}
+
+/// With [`card_all`]: the least size in KiB of a copy that gets two sides
+/// (`VICTORY_CARD_ALL_MIN_KB`; 0 unless set, every copy as before).
+///
+/// On a card of 6 GB the copies below [`card_limits`]' 16 MiB had one side,
+/// and their shader writes were found on the CPU: about 390 MB a frame
+/// snapshotted and compared, 120-145 ms of the frame's chain (timeline of
+/// 2026-11-29). Their card sides cannot go to the card's memory, which is
+/// full; in the PC's memory they double the copy's bytes there, and a copy
+/// of a few KiB costs a compare pass on the card for nearly nothing. With
+/// a floor (1024: 350 of those 390 MB) the big ones get two sides and the
+/// small ones stay as they were.
+fn card_all_least() -> u64 {
+    static LEAST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LEAST.get_or_init(|| {
+        std::env::var("VICTORY_CARD_ALL_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 10
+    })
+}
+
+/// Whether a copy of `size` bytes has two sides with [`card_all`]:
+/// `all` is the switch, `least` [`card_all_least`].
+fn two_sides_all(all: bool, least: u64, size: u64) -> bool {
+    all && size >= least
+}
+
+/// [`two_sides_all`] with the switches.
+fn card_all_for(size: u64) -> bool {
+    two_sides_all(card_all(), card_all_least(), size)
 }
 
 /// [`card_for`] in the card's own memory.
@@ -5326,7 +5357,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // (`crate::inplace::place_for`): the buffer is the title's own
         // memory. Not the big ones `cards` puts in the card's memory: those
         // are read too often to stay in the PC's.
-        let big = cards() && (size >= card_limits().0 || card_all());
+        let big = cards() && (size >= card_limits().0 || card_all_for(size));
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
@@ -5792,8 +5823,22 @@ pub(crate) fn exact_line(frames: f64) {
 mod window_tests {
     use super::{
         WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
-        tail_of, window_of, window_victims,
+        tail_of, two_sides_all, window_of, window_victims,
     };
+
+    #[test]
+    fn a_floor_keeps_small_copies_with_one_side() {
+        const KIB: u64 = 1 << 10;
+        // Without the switch nothing gets two sides this way.
+        assert!(!two_sides_all(false, 0, 64 * KIB));
+        assert!(!two_sides_all(false, 1024 * KIB, 4096 * KIB));
+        // The switch alone: every copy, as before the floor.
+        assert!(two_sides_all(true, 0, 64 * KIB));
+        // A floor of 1 MiB: from 1 MiB up, and not under it.
+        assert!(!two_sides_all(true, 1024 * KIB, 1023 * KIB));
+        assert!(two_sides_all(true, 1024 * KIB, 1024 * KIB));
+        assert!(two_sides_all(true, 1024 * KIB, 16 * 1024 * KIB));
+    }
 
     #[test]
     fn window_budget_evicts_oldest_only_until_it_fits() {
