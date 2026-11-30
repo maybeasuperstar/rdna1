@@ -5841,7 +5841,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             return Some(shadow.clone());
         }
     }
-    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     let (start, len) = if unsized_ask && tails() {
         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
         longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
@@ -5858,13 +5858,48 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         note(shadow);
         return Some(shadow.clone());
     }
+    // Made outside the lock: a buffer of the card's memory takes 10 to 65 ms
+    // (a committed resource, a map, a wait for residency), and every thread
+    // that only wants a window that is there already waits on the lock for
+    // it (timeline-lc: 40 to 62 ms on the title's render workers and the
+    // views threads). One thread makes each window (`LOOSE_MAKING`); the
+    // others of the same key wait for it and take what it made.
+    drop(map);
+    let making = LOOSE_MAKING.lock().unwrap_or_else(|e| e.into_inner()).entry((start, len)).or_default().clone();
+    let one = making.lock().unwrap_or_else(|e| e.into_inner());
+    let made = {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        map.get(&(start, len)).map(|shadow| {
+            note(shadow);
+            shadow.clone()
+        })
+    };
+    let made = match made {
+        Some(shadow) => Some(shadow),
+        None => make_loose(start, len).map(|shadow| {
+            // Noted and handed out under the lock (`let_go_idle`).
+            let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+            let shadow = map.entry((start, len)).or_insert(shadow).clone();
+            note(&shadow);
+            shadow
+        }),
+    };
+    drop(one);
+    LOOSE_MAKING.lock().unwrap_or_else(|e| e.into_inner()).remove(&(start, len));
+    made
+}
+
+/// The windows being made, by (start, length): one thread makes a window,
+/// the others asking for it wait on its mutex (see [`loose`]).
+#[allow(clippy::type_complexity)]
+static LOOSE_MAKING: Mutex<BTreeMap<(u64, u64), Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+
+/// A new copy of the window `(start, len)`, not yet in [`LOOSE`].
+fn make_loose(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
     if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
-        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        return Some(shadow);
+        return Some(Arc::new(Shadow::placed(placed, start, len, true)));
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
     if let Some((buffer, data)) = window_mapped_for(len) {
@@ -5874,10 +5909,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.window = true;
         shadow.mapped = true;
-        let shadow = Arc::new(shadow);
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
-        return Some(shadow);
+        return Some(Arc::new(shadow));
     }
     let (buffer, data) = host()?.shared_buffer(len)?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
@@ -5912,8 +5944,6 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     if shadow.card.is_some() {
         CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
     }
-    note(&shadow);
-    map.insert((start, len), shadow.clone());
     Some(shadow)
 }
 
@@ -6250,5 +6280,41 @@ mod window_age_tests {
         assert_eq!(age_group(2_999, &limits), 3);
         assert_eq!(age_group(3_000, &limits), 4);
         assert_eq!(age_group(u64::MAX, &limits), 4);
+    }
+}
+
+#[cfg(test)]
+mod loose_tests {
+    use std::sync::Arc;
+
+    /// Threads asking for the same window at once get the one copy, and a
+    /// window that is there is handed out while another is being made (the
+    /// lock is not held for the making).
+    #[test]
+    fn one_thread_makes_a_loose_window_and_the_others_share_it() {
+        if crate::host::host().is_none() {
+            return;
+        }
+        // Far from what other tests use; the copy is left in the map and
+        // let go by key below.
+        let address = 0x5A5A_0000_0000u64;
+        let end = address + 4096;
+        let asks: Vec<_> = (0..6)
+            .map(|_| std::thread::spawn(move || super::loose(address, end, false, false)))
+            .collect();
+        let got: Vec<Arc<super::Shadow>> = asks.into_iter().filter_map(|t| t.join().unwrap()).collect();
+        if got.is_empty() {
+            return;
+        }
+        assert_eq!(got.len(), 6, "every asker got a copy");
+        assert!(got.iter().all(|s| Arc::ptr_eq(s, &got[0])), "one copy for one window");
+        assert!(
+            super::LOOSE_MAKING.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+            "nothing left marked as being made"
+        );
+        super::LOOSE
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, s| !Arc::ptr_eq(s, &got[0]));
     }
 }
