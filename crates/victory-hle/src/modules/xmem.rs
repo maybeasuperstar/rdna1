@@ -186,6 +186,10 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
+    // Write-combined (0x400): memory the title's CPU writes and does not read.
+    if !at.is_null() {
+        victory_gpu::title_memory_kind(at as usize, size, asked & 0x400 != 0);
+    }
     note_protection(asked, kind, flags, at as usize, size);
     at
 }
