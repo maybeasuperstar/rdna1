@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const THRESHOLD_PCT: u64 = 80;
 const CRITICAL_PCT: u64 = 90;
-/// Card memory (DXGI local) use, in percent of its budget, from which the
-/// mesh fallback's idle chunks go back and objects let go are dropped sooner
+/// Card memory (DXGI local) use, in percent of its budget, from which objects
+/// let go (retired mesh chunks among them) are dropped sooner
 /// (room for the buffers copied into the card, before the budget is full).
 const VRAM_HIGH_PCT: u64 = 90;
 const LOG_INTERVAL_MS: u64 = 10_000;

@@ -163,18 +163,46 @@ fn free_chunks_max() -> u64 {
 /// Retires idle chunks held in [`FREE_CHUNKS`] when VRAM or shared memory is
 /// tight, freeing up to `VICTORY_MESH_FREE_MB` through [`RetiredMeshChunk`].
 pub(crate) fn trim_free() {
+    trim_free_to(0);
+}
+
+/// [`trim_free`] keeping `keep` bytes of free chunks (the biggest ones go
+/// first): a floor, so that lists drawing indirect mesh find chunks to take
+/// while the card's budget is full, where none left every list making its
+/// own (35,780 chunks made in a run against 5,905).
+pub(crate) fn trim_free_to(keep: u64) {
     let drained: Vec<(ID3D12Resource, u64)> = {
         let mut free = FREE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
         if free.is_empty() {
             return;
         }
-        std::mem::take(&mut *free)
+        if keep == 0 {
+            std::mem::take(&mut *free)
+        } else {
+            // Biggest last, so that popping them takes those first.
+            free.sort_by_key(|&(_, size)| size);
+            let mut held: u64 = free.iter().map(|(_, s)| s).sum();
+            let mut out = Vec::new();
+            while held > keep
+                && let Some((buffer, size)) = free.pop()
+            {
+                held -= size;
+                out.push((buffer, size));
+            }
+            out
+        }
     };
     let freed_bytes: u64 = drained.iter().map(|(_, s)| *s).sum();
     MESH_FREE_BYTES.fetch_sub(freed_bytes, Ordering::Relaxed);
     for (buffer, size) in drained {
         RetiredMeshChunk::retire(buffer, size);
     }
+}
+
+/// Card budget full without shared-memory pressure: the free chunks past
+/// half of `VICTORY_MESH_FREE_MB` go back, the rest stay ([`trim_free_to`]).
+pub(crate) fn trim_free_floor() {
+    trim_free_to(free_chunks_max() / 2);
 }
 
 /// A mesh fallback chunk let go of: [`retire`]d, so that it is released
@@ -446,6 +474,40 @@ mod tests {
         assert_eq!(made, [256 << 10, 512 << 10]);
     }
 
+
+    #[test]
+    fn trim_free_to_keeps_a_floor_of_the_smallest_chunks() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a plain device creation with a valid out pointer.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            eprintln!("no D3D12 device; skipped");
+            return;
+        }
+        let device = device.unwrap();
+        super::trim_free();
+        const MIB: u64 = 1 << 20;
+        let free_before = super::MESH_FREE_BYTES.load(SeqCst);
+        {
+            let mut free = super::FREE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
+            for size in [8 * MIB, MIB, 4 * MIB, 2 * MIB] {
+                free.push((buffer(&device), size));
+                super::MESH_FREE_BYTES.fetch_add(size, SeqCst);
+                MESH_CHUNK_BYTES.fetch_add(size, SeqCst);
+            }
+        }
+        // 15 MiB held; keeping 4 MiB drops the 8, then the 4 (3 left: 1 + 2).
+        super::trim_free_to(4 * MIB);
+        let mut left: Vec<u64> =
+            super::FREE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|c| c.1).collect();
+        left.sort_unstable();
+        assert_eq!(left, [MIB, 2 * MIB]);
+        assert_eq!(super::MESH_FREE_BYTES.load(SeqCst), free_before + 3 * MIB);
+        // A floor above what is held changes nothing.
+        super::trim_free_to(64 * MIB);
+        assert_eq!(super::FREE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner()).len(), 2);
+        super::trim_free();
+        assert!(super::FREE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    }
     #[test]
     fn trim_free_retires_all_idle_chunks_and_clears_free_bytes() {
         let mut device: Option<ID3D12Device> = None;

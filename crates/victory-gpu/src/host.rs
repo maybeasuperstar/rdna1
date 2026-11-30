@@ -563,10 +563,16 @@ fn sweep() {
         trim_spare_chunks();
         send::trim();
     }
-    // The mesh fallback's idle chunks go back at 90% of the card's budget,
-    // not 100%: the room is wanted for the buffers copied into the card.
-    if shared_high || shared_pressure::vram_active() || shared_pressure::vram_high() {
+    // The mesh fallback's free chunks (at most `VICTORY_MESH_FREE_MB`) all go
+    // back only at shared-memory pressure. With the card's budget full half
+    // of them stay, and at 90% of it all: letting them go every second made
+    // every list that draws indirect mesh make chunks again (35,780 made in
+    // a run against 5,905, and the card's memory it waited for). The 90% line
+    // shortens only the wait before retired chunks are dropped ([`bury_lag`]).
+    if shared_high {
         crate::mesh_scratch::trim_free();
+    } else if shared_pressure::vram_active() {
+        crate::mesh_scratch::trim_free_floor();
     }
     crate::pool::room(video);
     crate::pipeline::trim_library();
