@@ -14,7 +14,7 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::{Clamp, uav_barrier};
+use super::{ARGUMENTS, Clamp, uav_barrier};
 use crate::host::transition;
 
 /// The jobs of one pass.
@@ -272,7 +272,7 @@ pub(super) fn record(
     let after = transition(
         dst,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+        ARGUMENTS,
     );
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).

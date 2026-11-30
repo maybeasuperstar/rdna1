@@ -1529,6 +1529,21 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool, allow_fallback: bool) -> bool {
+        self.prepare_from(list, indexed, mesh, allow_fallback, 0)
+    }
+
+    /// [`State::prepare_for`] binding the pipeline's stages from `first` on:
+    /// the draw of a mesh program run as compute skips the mesh stage (its
+    /// vertex shader reads only the scratch buffers, `t0`-`t2`, which the
+    /// caller sets).
+    fn prepare_from(
+        &mut self,
+        list: &HostList,
+        indexed: bool,
+        mesh: bool,
+        allow_fallback: bool,
+        first: usize,
+    ) -> bool {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
@@ -1544,7 +1559,13 @@ impl State {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("a rectangle pipeline drawn with another topology");
         }
-        if !self.bind(list, p, false) {
+        let bound = if first == 0 {
+            self.bind(list, p, false)
+        } else {
+            let stages = &p.stages[first.min(p.stages.len())..];
+            self.bind_as(list, p, &p.pso, stages, false, false)
+        };
+        if !bound {
             return false;
         }
         let l = &list.list;
@@ -3432,7 +3453,7 @@ impl State {
             l.ResourceBarrier(&[transition(buffer, uav, read)]);
         }
         // Then the draw, as any draw (it sets the graphics pipeline again).
-        let drawn = self.prepare_for(list, false, true, true);
+        let drawn = self.prepare_from(list, false, true, true, 1);
         if drawn {
             self.mesh_scissor(list, true);
             #[cfg(feature = "diagnostics")]
@@ -3563,7 +3584,9 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let mut drawn = false;
+        let mut data_read = false;
         if self.bind_as(list, p, &f.compute, &p.stages[..1], false, true) {
+            data_read = true;
             // SAFETY: an open list with the compute pass bound and the
             // commands in INDIRECT_ARGUMENT.
             unsafe {
@@ -3579,18 +3602,20 @@ impl State {
                 );
                 l.ResourceBarrier(&[transition(data_buffer, uav, read)]);
             }
-            drawn = self.prepare_for(list, false, true, true);
+            drawn = self.prepare_from(list, false, true, true, 1);
             if drawn {
                 self.mesh_scissor(list, true);
                 #[cfg(feature = "diagnostics")]
                 list.ran_indirect(p.pso.as_raw() as usize, &p.name, 10, records, &self.user);
                 // SAFETY: an open list with the draw bound.
                 unsafe {
-                    // t0 changes per command; t1 and t2 are the regions'.
+                    // t0 changes per command (the draw signature sets it);
+                    // t1 and t2 are the regions'.
                     for (param, at) in f
                         .inputs
                         .into_iter()
                         .zip([0, regions.indices, regions.prims])
+                        .skip(1)
                     {
                         l.SetGraphicsRootShaderResourceView(param, base + at);
                     }
@@ -3619,12 +3644,16 @@ impl State {
                     self.set_topology(list, self.topology);
                 }
             }
-            // SAFETY: an open list and a live buffer.
-            unsafe { l.ResourceBarrier(&[transition(data_buffer, read, uav)]) };
         }
-        // Both chunks back in UNORDERED_ACCESS for the list's next draws.
-        // SAFETY: an open list and a live buffer.
-        unsafe { l.ResourceBarrier(&[transition(commands_buffer, argument, uav)]) };
+        // Both chunks back in UNORDERED_ACCESS for the list's next draws:
+        // one barrier call, one wait.
+        let mut back = Vec::with_capacity(2);
+        if data_read {
+            back.push(transition(data_buffer, read, uav));
+        }
+        back.push(transition(commands_buffer, argument, uav));
+        // SAFETY: an open list and live buffers.
+        unsafe { l.ResourceBarrier(&back) };
         list.mesh_scratch_recycle();
         drawn
     }
@@ -4523,31 +4552,18 @@ impl State {
             }
         };
         // A mesh pipeline drawn without mesh shaders: its own pass and two
-        // executions instead (moving `bounded` from INDIRECT_ARGUMENT to
-        // NON_PIXEL_SHADER_RESOURCE for `mesh_indirect::record`, then back).
+        // executions instead. `bounded` rests in `indirect::ARGUMENTS`
+        // (indirect arguments and shader-readable together), so the pass
+        // reads it with no state change on either side.
         if kind == MESH
             && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
             && let Some(f) = &p.fallback
         {
             list.keep(&bounded);
-            let (argument, read) = (
-                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            );
-            // SAFETY: an open list and `bounded` in INDIRECT_ARGUMENT from `bound`/window.
-            let bounded_gpu = unsafe {
-                list.list
-                    .ResourceBarrier(&[transition(&bounded, argument, read)]);
-                bounded.GetGPUVirtualAddress() + at
-            };
+            // SAFETY: a live buffer.
+            let bounded_gpu = unsafe { bounded.GetGPUVirtualAddress() + at };
             let count = counter.as_ref().map(|(s, at)| s.gpu(*at));
             let ran = self.indirect_mesh_fallback(list, p, f, (bounded_gpu, stride, max), count);
-            // SAFETY: an open list; return `bounded` to INDIRECT_ARGUMENT for
-            // subsequent window hits and list state consistency.
-            unsafe {
-                list.list
-                    .ResourceBarrier(&[transition(&bounded, read, argument)]);
-            }
             if ran {
                 DRAWN.fetch_add(1, Ordering::Relaxed);
             } else {

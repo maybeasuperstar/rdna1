@@ -147,7 +147,7 @@ fn run(
         list.ResourceBarrier(&[transition(
             &data,
             D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            crate::indirect::ARGUMENTS, // where a clamp leaves its records
         )]);
         let base = data.GetGPUVirtualAddress();
         let commands = out.GetGPUVirtualAddress();

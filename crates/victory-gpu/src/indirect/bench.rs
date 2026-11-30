@@ -409,14 +409,14 @@ fn bench_indirect_draw_barriers() {
                     (0, STEP, records),
                     window > 1,
                 ));
-                state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+                state = ARGUMENTS;
                 list.SetPipelineState(&pso);
                 for k in 0..records {
                     list.ExecuteIndirect(&signature, 1, &scratch, u64::from(k * STEP), None, 0);
                     if barriers == Barriers::Old {
                         list.ResourceBarrier(&[transition(
                             &scratch,
-                            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                            ARGUMENTS,
                             D3D12_RESOURCE_STATE_COMMON,
                         )]);
                         state = D3D12_RESOURCE_STATE_COMMON;

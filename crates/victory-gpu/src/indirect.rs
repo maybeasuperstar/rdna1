@@ -42,6 +42,14 @@ use crate::host::{HostList, host, transition};
 
 pub(crate) mod batch;
 
+/// What a clamp leaves its scratch buffer in: readable as indirect arguments
+/// and, together, by shaders (the mesh fallback's argument pass reads the
+/// clamped records), so that a mesh dispatch needs no state change on either
+/// side of it. Both are read states: they combine.
+pub(crate) const ARGUMENTS: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
+    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0,
+);
+
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
 cbuffer Record : register(b0) {
@@ -529,7 +537,7 @@ fn record_clamp_as(
         transition(
             dst,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            ARGUMENTS,
         ),
     ];
     let skip = usize::from(!waits);
@@ -2201,7 +2209,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         unsafe {
             warp.list.ResourceBarrier(&[transition(
                 &dst_buf,
-                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                ARGUMENTS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             warp.list
@@ -2209,7 +2217,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             warp.list.ResourceBarrier(&[transition(
                 &dst_buf,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                ARGUMENTS,
             )]);
         }
 
@@ -2220,7 +2228,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         assert!(record_clamp_as(
             &warp.clamp,
             &warp.list,
-            (&dst_buf, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+            (&dst_buf, ARGUMENTS),
             budget_gpu,
             (&src_buf, ARGS_OFFSET as u64),
             Some((&count_buf, COUNT_OFFSET_2 as u64)),
@@ -2349,7 +2357,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             unsafe {
                 warp.list.ResourceBarrier(&[transition(
                     &dst_buf,
-                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    ARGUMENTS,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                 )]);
                 warp.list.CopyBufferRegion(&readback_buf, 0, &dst_buf, 0, total as u64);
@@ -2434,7 +2442,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         unsafe {
             warp.list.ResourceBarrier(&[transition(
                 &dst_buf,
-                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                ARGUMENTS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             warp.list
@@ -2503,7 +2511,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             (count_ptr as *mut u32).write_volatile(2);
         }
 
-        let args = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+        let args = ARGUMENTS;
         // First two calls fit inside the initial 64 KiB scratch buffer and
         // must reuse the exact same `ID3D12Resource`, which stays readable
         // as arguments between them.
@@ -2643,7 +2651,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         unsafe {
             warp.list.ResourceBarrier(&[transition(
                 &dst_buf,
-                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                ARGUMENTS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             warp.list.CopyBufferRegion(&readback_buf, 0, &dst_buf, 0, total as u64);
@@ -2818,7 +2826,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                 (KIND_DISPATCH, STEP, groups.len() as u32),
                 true,
             ));
-            state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+            state = ARGUMENTS;
             // SAFETY: an open list; the worker's root signature and
             // pipeline; the scratch buffer is readable as arguments.
             unsafe {
@@ -2913,7 +2921,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             for (groups, src) in windows.iter().zip(&sources) {
                 let spec = (KIND_DISPATCH, STEP, groups.len() as u32);
                 let scratch = bound_ahead(&list, (src, 0), spec).unwrap();
-                assert_eq!(list.indirect_state(&scratch), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+                assert_eq!(list.indirect_state(&scratch), ARGUMENTS);
                 // SAFETY: an open list; the worker's root signature and
                 // pipeline; buffers the test holds until the list has run.
                 unsafe {
@@ -3131,7 +3139,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 }
                 // SAFETY: an open list; the records are readable as arguments.
                 unsafe {
-                    warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    warp.list.ResourceBarrier(&[transition(&dst, ARGUMENTS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                     warp.list.CopyBufferRegion(&back, 0, &dst, 0, u64::from(stride));
                     warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
                 }
@@ -3179,7 +3187,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             }
             // SAFETY: an open list; the records are readable as arguments.
             unsafe {
-                warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                warp.list.ResourceBarrier(&[transition(&dst, ARGUMENTS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 warp.list.CopyBufferRegion(&back, 0, &dst, 0, 256);
             }
             warp.submit_and_wait();
@@ -3298,7 +3306,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                         // SAFETY: the mapped table; the list has not run.
                         table = unsafe { batch::Table::new(tables_ptr.add(k as usize), 0, [1, 0, 0, 0]) };
                     }
-                    state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+                    state = ARGUMENTS;
                     let at = if run == 0 { 0 } else { table.place(1, u64::from(i % 2048) * 32, 2).unwrap() };
                     // SAFETY: an open list; live buffers.
                     unsafe {
