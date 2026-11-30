@@ -1,10 +1,10 @@
 //! The console's integer dot products of four signed bytes,
-//! `v_dot4_i32_i8` (VOP3P) and `v_dot4c_i32_i8` (VOP2), as shifts,
-//! multiplies and adds: the host card has no such instruction either.
+//! `v_dot4_i32_i8` (VOP3P) and `v_dot4c_i32_i8` (VOP2), as byte extracts and
+//! float multiply-adds: the host card has no such instruction either.
 //!
 //! The tests are in `valu_tests.rs`.
 
-use super::{Bin, Fields, Inst, Lower, Operand, Reg, V, Why};
+use super::{Bin, Cast, Fields, Inst, Lower, Operand, Reg, V, Why};
 
 impl<'a> Lower<'a> {
     /// The four signed byte products of src0 and src1 added to src2
@@ -41,18 +41,32 @@ impl<'a> Lower<'a> {
             let acc = self.i32_of(acc)?;
             (self.src(inst, 0)?, self.src(inst, 1)?, acc)
         };
+        // The four products and their sum in floats: a byte product is at most
+        // 2^14 and the sum of four at most 2^16 (both exact in a float), and
+        // the card does it at full rate (`v_cvt_f32_i32` reading the byte
+        // through SDWA, then multiply-adds) where 32-bit integer multiplies
+        // run at a quarter of it (the integer form took 1.7x as long in a
+        // benchmark on the RX 5600 XT).
+        // The AMD driver's own `dot4add_i8packed` lowering is no way out: it
+        // gives wrong sums for constant weights (their bytes lose the sign).
         let k24 = self.s.m.i32(24);
-        let mut r = acc;
+        let f32t = self.s.t.f32;
+        let mut sum: Option<V> = None;
         for i in 0..4u32 {
             let byte = |l: &mut Self, x: V| {
                 let up = l.s.m.i32(24 - 8 * i);
                 let t = l.s.m.bin(c, Bin::Shl, x, up);
-                l.s.m.bin(c, Bin::AShr, t, k24)
+                let s = l.s.m.bin(c, Bin::AShr, t, k24);
+                l.s.m.cast(c, Cast::SiToFp, s, f32t)
             };
             let (x, y) = (byte(self, a), byte(self, b));
-            let p = self.s.m.bin(c, Bin::Mul, x, y);
-            r = self.s.m.bin(c, Bin::Add, r, p);
+            sum = Some(match sum {
+                None => self.s.m.bin(c, Bin::Mul, x, y),
+                Some(s) => self.fmad(x, y, s),
+            });
         }
+        let sum = self.s.m.cast(c, Cast::FpToSi, sum.expect("four products"), self.s.t.i32);
+        let r = self.s.m.bin(c, Bin::Add, acc, sum);
         self.write_i(inst, r, guard)
     }
 }

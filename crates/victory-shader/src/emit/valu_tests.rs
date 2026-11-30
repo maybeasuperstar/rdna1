@@ -2271,6 +2271,10 @@ fn integer_dot4_adds_signed_byte_products_with_wraparound() {
         [0x7F7F_7F7F, 0x7F7F_7F7F, 0x7FFF_FFFF, 0],
         [0x8080_8080, 0x7F7F_7F7F, 5, 0],
         [0x12F3_C47A, 0xE5D6_0B91, 0xFFFF_FF00, 0],
+        // the largest sum, 4 x (-128 x -128) = 2^16, the exactness limit of the float path
+        [0x8080_8080, 0x8080_8080, 0, 0],
+        [0x8080_8080, 0x8080_8080, 0x7FFF_FFFF, 0],
+        [0x8000_0080, 0x80FF_8001, 0xFFFF_0000, 0],
     ];
     let shaders: [(&str, &HostShader, fn(u32) -> u32); 4] = [
         ("v_dot4c_i32_i8", &dot4c, |b| b),
