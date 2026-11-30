@@ -29,9 +29,54 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// The write-combined regions the title holds now, `[from, to)`.
 static REGIONS: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
 
-/// Since the last frame-rate line: bytes declared written by shaders that
-/// were left on the card.
-pub(crate) static LEFT: AtomicU64 = AtomicU64::new(0);
+/// Since the last frame-rate line, bytes declared written by shaders into
+/// write-combined copies of at least the minimum size: left on the card (a
+/// copy with a side in the card's memory), left in a copy in the PC's memory
+/// ([`host`]), copied back because the copy is in the PC's memory and
+/// [`host`] is off, copied back because that copy's memory is not known to
+/// be write-watched. Declared bytes, which overlap: for comparing the four.
+pub(crate) static LEFT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// What [`decide`] did with a write-combined copy's declared range.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Fate {
+    /// Left on the card: a side of the copy is in the card's memory.
+    Card = 0,
+    /// Left in the copy, in the PC's memory ([`host`]).
+    Host = 1,
+    /// Copied back: in the PC's memory, [`host`] off.
+    HostOff = 2,
+    /// Copied back: in the PC's memory, not known to be write-watched.
+    Unwatched = 3,
+}
+
+/// `VICTORY_WC_NO_BACK_HOST=1` (with `VICTORY_WC_NO_BACK=1`; off by
+/// default): a copy of write-combined title memory with no side in the
+/// card's memory keeps what shaders write in it too, when its memory is
+/// write-watched. A refresh of a watched copy takes only the pages the
+/// title's CPU wrote (the same risk as for copies on the card: such a page
+/// goes over shader writes in it). One not watched is copied whole at every
+/// refresh, which would put the title's older bytes over every shader
+/// write: those are copied back as before (victory-amd's `skip_back` keeps
+/// all of these back; this goes further for the watched ones).
+pub(crate) fn host() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on() && std::env::var_os("VICTORY_WC_NO_BACK_HOST").is_some_and(|v| v == "1"))
+}
+
+/// Whether shaders' writes of `len` declared bytes into a write-combined copy
+/// (already known to be at least the minimum size) stay where they are
+/// (true) or are copied back (false), counted by [`Fate`].
+pub(crate) fn decide(carded: bool, watched: bool, len: u64) -> bool {
+    let fate = match (carded, host(), watched) {
+        (true, _, _) => Fate::Card,
+        (false, false, _) => Fate::HostOff,
+        (false, true, true) => Fate::Host,
+        (false, true, false) => Fate::Unwatched,
+    };
+    LEFT[fate as usize].fetch_add(len, Ordering::Relaxed);
+    matches!(fate, Fate::Card | Fate::Host)
+}
 
 /// `VICTORY_WC_NO_BACK=1`: shaders' writes into copies of write-combined
 /// title memory are not copied back.
@@ -104,21 +149,36 @@ pub(crate) fn holds(start: u64, len: u64) -> bool {
 /// With the frame line: MB a frame declared written and left on the card.
 /// Nothing while the switch is off.
 pub(crate) fn line(frames: f64) {
-    let left = LEFT.swap(0, Ordering::Relaxed);
+    let [card, host_left, host_off, unwatched] = [0, 1, 2, 3].map(|i| LEFT[i].swap(0, Ordering::Relaxed) as f64 / 1e6);
     if !on() || frames <= 0.0 {
         return;
     }
     tracing::info!(
-        "write-combined title memory: {:.1} MB a frame declared written by shaders left on the card, not copied back \
-         (VICTORY_WC_NO_BACK, copies of at least {} KiB)",
-        left as f64 / 1e6 / frames,
-        min_bytes() / 1024
+        "write-combined title memory, MB a frame declared written by shaders (declared ranges overlap; copies of at least {} KiB): \
+         {:.1} left on the card, {:.1} left in copies in the PC's memory (VICTORY_WC_NO_BACK_HOST={}), copied back as before: \
+         {:.1} in the PC's memory with the switch off, {:.1} in the PC's memory not write-watched",
+        min_bytes() / 1024,
+        card / frames,
+        host_left / frames,
+        if host() { "on" } else { "off" },
+        host_off / frames,
+        unwatched / frames
     );
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{forget, holds, note};
+    use super::{decide, forget, holds, note};
+
+    /// With `VICTORY_WC_NO_BACK_HOST` unset (as in tests), only copies on the
+    /// card keep their writes; copies in the PC's memory are copied back.
+    #[test]
+    fn host_copies_go_back_with_the_switch_off() {
+        assert!(decide(true, false, 1));
+        assert!(decide(true, true, 1));
+        assert!(!decide(false, true, 1));
+        assert!(!decide(false, false, 1));
+    }
 
     /// A copy counts as write-combined only inside one region, and not after
     /// the region is let go (part of it or the whole allocation).

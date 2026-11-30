@@ -3492,9 +3492,17 @@ impl Shadow {
         // Write-combined title memory (`VICTORY_WC_NO_BACK=1`): the title's
         // CPU does not read it, so what shaders write in a copy with a side
         // in the card's memory stays there (no snapshot, compare, fetch or
-        // merge). See [`crate::wc`] for the risks.
-        if self.card.is_some() && crate::wc::on() && self.len >= crate::wc::min_bytes() && self.write_combined() {
-            crate::wc::LEFT.fetch_add(len, Ordering::Relaxed);
+        // merge). With `VICTORY_WC_NO_BACK_HOST=1` a write-watched copy in
+        // the PC's memory keeps them too. See [`crate::wc`] for the risks.
+        if crate::wc::on()
+            && self.len >= crate::wc::min_bytes()
+            && self.write_combined()
+            && crate::wc::decide(
+                self.card.is_some(),
+                matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED),
+                len,
+            )
+        {
             return;
         }
         list.defer_gpu_write(self, address as usize, len as usize);
