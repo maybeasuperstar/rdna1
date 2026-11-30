@@ -80,8 +80,32 @@ use crate::shadow::Shadow;
 const COPIES: u32 = (1 << 12) - 1;
 /// A directory page.
 const PAGE: u64 = 1 << 16;
-/// An arena's bytes.
-const ARENA: u64 = 64 << 20;
+/// Whether the structure builder may run (`VICTORY_BVH_BUILDER=1`): the only
+/// use that wants many pages of title memory at hand.
+fn builder_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+}
+
+/// An arena's bytes: 64 MiB with the builder, else 4 MiB (without it the
+/// title reads a handful of pages by address, and a 64 MiB arena held
+/// that much card memory for 5 pages). `VICTORY_MEMORY_ARENA_MB` (1 to 64)
+/// sets it.
+fn arena() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let set = std::env::var("VICTORY_MEMORY_ARENA_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let mb = set.map_or(if builder_on() { 64 } else { 4 }, |mb| mb.clamp(1, 64));
+        tracing::info!(mb, "title memory by address: arena size");
+        mb << 20
+    })
+}
+
+/// Free pages there are, at least, when a list is recorded: 1024 with the
+/// builder (64 MiB), else one arena's.
+fn spare() -> usize {
+    if builder_on() { 1024 } else { (arena() / PAGE) as usize }
+}
 /// What is compared at a time.
 const PIECE: usize = 4096;
 /// Pages held, at most (3 GiB).
@@ -92,8 +116,6 @@ const WINDOWS: usize = 512;
 const PACKED: u64 = 64 << 20;
 /// For so many frames what a page holds may still be on its way.
 const YOUNG: u64 = 4;
-/// Free pages there are, at least, when a list is recorded.
-const SPARE: usize = 1024;
 /// A packed structure not named for so many frames is another one.
 const AGAIN: u64 = 8;
 /// From a root view; from one that is written (a structure being built).
@@ -390,15 +412,15 @@ impl Memory {
 
     /// Another arena's pages.
     fn another(&mut self) -> bool {
-        let Some(at) = crate::upload::reserve(ARENA as usize) else {
+        let Some(at) = crate::upload::reserve(arena() as usize) else {
             return false;
         };
-        let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
+        let Some(n) = crate::shadow::by_address(at as u64, arena()).and_then(|s| self.number(s)) else {
             return false;
         };
         self.arenas.push((n, at));
         // The lowest first.
-        self.free.extend((0..(ARENA / PAGE) as usize).rev().map(|i| (n, at + i * PAGE as usize)));
+        self.free.extend((0..(arena() / PAGE) as usize).rev().map(|i| (n, at + i * PAGE as usize)));
         true
     }
 
@@ -926,7 +948,7 @@ pub(crate) fn ready(
     if builds && sizes_wait() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
     }
-    while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
+    while builds && m.free.len() < spare() && m.pages.len() + m.free.len() < MOST && m.another() {}
     m.stats.uses[usize::from(builds)] += 1;
     // Once per list and page named: the builder dispatches hundreds of times
     // a frame with the same arguments.
@@ -1243,7 +1265,7 @@ mod dump {
                 for (n, (_, data)) in copies.iter().enumerate() {
                     // SAFETY: a mapping of an arena's bytes; the copies ran
                     // frames ago.
-                    let bytes = unsafe { std::slice::from_raw_parts(*data as *const u8, ARENA as usize) };
+                    let bytes = unsafe { std::slice::from_raw_parts(*data as *const u8, arena() as usize) };
                     let _ = std::fs::write(folder.join(format!("arena-{n}.bin")), bytes);
                 }
                 tracing::info!(arenas = copies.len(), "title memory by address: the arenas are written out");
@@ -1257,12 +1279,12 @@ mod dump {
             let mut copies = Vec::new();
             for &(n, _) in &self.arenas {
                 let buffer = &self.copies[n].buffer;
-                let Some((to, data)) = host.shared_buffer(ARENA) else { break };
+                let Some((to, data)) = host.shared_buffer(arena()) else { break };
                 // SAFETY: an open list; live buffers of those sizes. The list
                 // has not used the arena yet.
                 unsafe {
                     list.list.ResourceBarrier(&[turn(buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                    list.list.CopyBufferRegion(&to, 0, buffer, 0, ARENA);
+                    list.list.CopyBufferRegion(&to, 0, buffer, 0, arena());
                     list.list.ResourceBarrier(&[turn(buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
                 }
                 list.keep(&to);
@@ -1276,6 +1298,15 @@ mod dump {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_arena_is_small_without_the_builder() {
+        if std::env::var_os("VICTORY_BVH_BUILDER").is_none() && std::env::var_os("VICTORY_MEMORY_ARENA_MB").is_none() {
+            assert_eq!((arena(), spare()), (4 << 20, 64));
+        }
+        assert_eq!(arena() % PAGE, 0);
+        assert!(spare() as u64 * PAGE >= arena().min(64 << 20));
+    }
 
     #[test]
     fn a_piece_takes_what_changed() {

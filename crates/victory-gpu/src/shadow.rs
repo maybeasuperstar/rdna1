@@ -310,6 +310,13 @@ fn card_room_kept_on() -> bool {
 /// buffers, so no room is kept for them any more.
 static CARD_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Title buffers turned down because the copies already made hold
+/// `VICTORY_CARD_BUFFERS_MB` (the cap, not the card's room): their number and
+/// bytes since the start, and when the last was said (`crate::host::now_us`,
+/// in ms): said at most every 10 s, as this cap turned down 5 buffers of 137
+/// MiB in a run and no line told.
+static CARD_CAPPED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 /// The bytes of the card's memory the texture queue leaves free for card
 /// copies of title buffers not made yet ([`card_room_kept_on`]): 0 with
 /// the switch off or without card copies.
@@ -474,7 +481,25 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        let held = CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed) - size;
+        let n = CARD_CAPPED[0].fetch_add(1, Ordering::Relaxed) + 1;
+        let bytes = CARD_CAPPED[1].fetch_add(size, Ordering::Relaxed) + size;
+        let now = crate::host::now_us() / 1000;
+        let last = CARD_CAPPED[2].load(Ordering::Relaxed);
+        if (last == 0 || now.saturating_sub(last) >= 10_000)
+            && CARD_CAPPED[2].compare_exchange(last, now.max(1), Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        {
+            tracing::info!(
+                "no card copy for a title buffer of {} KiB: the copies made hold {} MB, at most {} MB (VICTORY_CARD_BUFFERS_MB); \
+                 {} buffers turned down by the cap so far ({} MB), frame {}",
+                size >> 10,
+                held >> 20,
+                most >> 20,
+                n,
+                bytes >> 20,
+                crate::frame::current()
+            );
+        }
         return None;
     }
     let buffer = host.uav_buffer(size);

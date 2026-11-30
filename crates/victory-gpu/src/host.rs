@@ -563,7 +563,9 @@ fn sweep() {
         trim_spare_chunks();
         send::trim();
     }
-    if shared_high || shared_pressure::vram_active() {
+    // The mesh fallback's idle chunks go back at 90% of the card's budget,
+    // not 100%: the room is wanted for the buffers copied into the card.
+    if shared_high || shared_pressure::vram_active() || shared_pressure::vram_high() {
         crate::mesh_scratch::trim_free();
     }
     crate::pool::room(video);
@@ -621,7 +623,9 @@ fn bury_lag() -> u64 {
     shared_pressure::effective_bury_lag(
         env_override,
         crate::residency::limited_host_ram(),
-        shared_pressure::active(),
+        // Card memory at 90% of its budget lets chunks go as fast as
+        // shared memory at 80% does (mesh fallback chunks waited 340 MiB).
+        shared_pressure::active() || shared_pressure::vram_high(),
     )
 }
 
