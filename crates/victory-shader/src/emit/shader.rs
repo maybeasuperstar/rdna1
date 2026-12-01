@@ -996,7 +996,7 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
-        let bitcode = self.m.write();
+        let (bitcode, cfg_stats) = self.m.write_with_stats();
         super::bitcode::census::note(&self.m, &bitcode);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
@@ -1072,7 +1072,12 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        container::build(&parts)
+        let container = container::build(&parts);
+        if super::dxc_opt::should_optimize(cfg_stats) {
+            super::dxc_opt::optimize(&container, self.flags).unwrap_or(container)
+        } else {
+            container
+        }
     }
 
     /// The user-data buffer's annotation carries its size, known only now.

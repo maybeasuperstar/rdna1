@@ -211,6 +211,15 @@ enum MdDef {
     Node(Vec<Option<Md>>),
 }
 
+/// Post-layout CFG metrics of a written module, used to decide whether to
+/// run DXC's LLVM optimizer (`dxc_opt`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CfgStats {
+    pub blocks: usize,
+    pub phis: usize,
+    pub back_edges: usize,
+}
+
 #[derive(Default)]
 pub(crate) struct Module {
     types: Vec<TypeDef>,
@@ -549,7 +558,12 @@ impl Module {
         live
     }
 
+    #[cfg(test)]
     pub fn write(&self) -> Vec<u8> {
+        self.write_with_stats().0
+    }
+
+    pub(crate) fn write_with_stats(&self) -> (Vec<u8>, CfgStats) {
         let mut w = Writer::default();
         w.bytes(b"BC\xC0\xDE");
         w.enter(MODULE_BLOCK, 3);
@@ -743,6 +757,23 @@ impl Module {
         // Branch targets and phi blocks through folded latches.
         let target = |t: usize| fold[t].map_or(pos[t], |(_, h)| pos[h]);
         let from = |b: usize| fold[b].map_or(pos[b], |(p, _)| pos[p]);
+        let phis = layout
+            .iter()
+            .map(|&b| self.blocks[b].phis.iter().filter(|&&i| live[i as usize]).count())
+            .sum();
+        let mut back_edges = 0usize;
+        for (src_pos, &b) in layout.iter().enumerate() {
+            for &s in succs(b).iter() {
+                if target(s) <= src_pos as u64 {
+                    back_edges += 1;
+                }
+            }
+        }
+        let cfg_stats = CfgStats {
+            blocks: layout.len(),
+            phis,
+            back_edges,
+        };
 
         // Instruction value ids, in layout order.
         let base = funcs + self.consts.len() as u32;
@@ -893,7 +924,7 @@ impl Module {
         }
         w.exit();
         w.exit();
-        w.finish()
+        (w.finish(), cfg_stats)
     }
 }
 
