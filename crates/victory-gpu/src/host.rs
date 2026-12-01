@@ -9860,7 +9860,7 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        let text = window_caption_suffix(fps, ms, draws, crate::pipeline::making());
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -9888,9 +9888,17 @@ impl Meter {
     }
 }
 
+fn window_caption_suffix(fps: f64, ms: f64, draws: f64, making: u64) -> String {
+    if making > 0 {
+        format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame | compiling: {making}")
+    } else {
+        format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame")
+    }
+}
+
 #[cfg(test)]
 mod present_status_tests {
-    use super::{HWND, Meter};
+    use super::{HWND, Meter, window_caption_suffix};
     use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, E_FAIL, S_OK};
 
     #[test]
@@ -9904,6 +9912,18 @@ mod present_status_tests {
         assert!(meter.record_present(hwnd, S_OK));
         assert_eq!(meter.frames, 2);
         assert_eq!(meter.last_present, S_OK);
+    }
+
+    #[test]
+    fn caption_suffix_shows_compiling_only_when_nonzero() {
+        assert_eq!(
+            window_caption_suffix(7.4, 139.9, 4200.0, 0),
+            " | VIctory 7 fps 139.9 ms/frame 4200 draws/frame"
+        );
+        assert_eq!(
+            window_caption_suffix(7.4, 139.9, 4200.0, 12),
+            " | VIctory 7 fps 139.9 ms/frame 4200 draws/frame | compiling: 12"
+        );
     }
 }
 
