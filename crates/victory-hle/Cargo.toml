@@ -52,6 +52,8 @@ diagnostics = [
     "windows/Win32_Media_Audio", "windows/Win32_System_Com",
     "windows/Win32_System_Com_StructuredStorage", "windows/Win32_System_Threading", "windows/Win32_System_Variant",
 ]
+# `VICTORY_AB` alone (victory-gpu).
+ab = ["victory-gpu/ab"]
 
 [lints]
 workspace = true

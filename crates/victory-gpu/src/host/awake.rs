@@ -47,7 +47,18 @@ static LAST: AtomicU64 = AtomicU64::new(0);
 
 fn wanted() -> bool {
     let (last, now) = (LAST.load(Ordering::Relaxed), now_ms());
-    last != 0 && now + 1 < last + QUIET_MS && (mode() != Mode::ByTurns || now / TURN_MS % 2 == 1)
+    last != 0 && now + 1 < last + QUIET_MS && on_now(mode(), now)
+}
+
+/// Whether `mode` keeps the card awake at `now` (ms), the title sending.
+fn on_now(mode: Mode, now: u64) -> bool {
+    match mode {
+        Mode::Off => false,
+        Mode::On => true,
+        Mode::ByTurns => now / TURN_MS % 2 == 1,
+        #[cfg(any(feature = "diagnostics", feature = "ab"))]
+        Mode::ByPhase(bit) => crate::ab::on(bit),
+    }
 }
 
 /// With `VICTORY_CARD_AWAKE=turns`: this long on, this long off.
@@ -59,14 +70,24 @@ enum Mode {
     On,
     /// On and off by turns, to compare the two in one run (the log says when).
     ByTurns,
+    /// Named in `VICTORY_AB`: on in the phases whose switch of this number
+    /// is on (`crate::ab`; the log says each phase's frame times).
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    ByPhase(u32),
 }
 
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_CARD_AWAKE").as_deref() {
-        Ok("1") => Mode::On,
-        Ok("turns") => Mode::ByTurns,
-        _ => Mode::Off,
+    *MODE.get_or_init(|| {
+        #[cfg(any(feature = "diagnostics", feature = "ab"))]
+        if let Some(bit) = crate::ab::bit("VICTORY_CARD_AWAKE") {
+            return Mode::ByPhase(bit);
+        }
+        match std::env::var("VICTORY_CARD_AWAKE").as_deref() {
+            Ok("1") => Mode::On,
+            Ok("turns") => Mode::ByTurns,
+            _ => Mode::Off,
+        }
     })
 }
 
@@ -207,6 +228,18 @@ fn run(device: &ID3D12Device, wanted: &dyn Fn() -> bool, stop: &AtomicBool) -> w
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_mode_says_when_the_card_is_kept_awake() {
+        for now in [0, TURN_MS - 1, TURN_MS, 3 * TURN_MS + 5] {
+            assert!(!on_now(Mode::Off, now));
+            assert!(on_now(Mode::On, now));
+            assert_eq!(on_now(Mode::ByTurns, now), now / TURN_MS % 2 == 1);
+        }
+        // No `VICTORY_AB` in tests: no switch is on.
+        #[cfg(any(feature = "diagnostics", feature = "ab"))]
+        assert!(!on_now(Mode::ByPhase(0), TURN_MS));
+    }
 
     /// Card memory the CPU maps holds what the CPU wrote, with the card kept
     /// awake meanwhile; the thread ends when it is let go.

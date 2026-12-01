@@ -1064,6 +1064,9 @@ extern "system" fn present(
     called.end();
     #[cfg(all(windows, feature = "diagnostics"))]
     frame_ends();
+    // `VICTORY_AB` in a release build: only the phases, none of the rest.
+    #[cfg(all(windows, feature = "ab", not(feature = "diagnostics")))]
+    crate::ab::presented(|_, _, _| {});
     S_OK
 }
 

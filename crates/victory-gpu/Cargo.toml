@@ -26,6 +26,9 @@ tempfile.workspace = true
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = []
+# `VICTORY_AB` (switches on and off while the title runs, frame times per
+# phase) without the rest of the diagnostics.
+ab = []
 
 [lints]
 workspace = true

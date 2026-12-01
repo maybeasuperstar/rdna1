@@ -336,13 +336,28 @@ fn windows() -> bool {
 /// dispatches the title runs side by side (its tile classes, up to 92 at a
 /// time) are not held up by waits of ours. Off: whether the title has ways
 /// to wait that do not pass through its lists' methods is not known.
+///
+/// Named in `VICTORY_AB` (`crate::ab`), the switch is 2 in the phases it is
+/// on and 1 in the others; a list keeps the one it began with
+/// ([`State::batch_mode`]).
 fn batches() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("VICTORY_INDIRECT_BATCH").as_deref() {
+    let asked = *ON.get_or_init(|| match std::env::var("VICTORY_INDIRECT_BATCH").as_deref() {
         Ok("0") => 0,
         Ok("2") => 2,
         _ => 1,
-    })
+    });
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    let picked = crate::ab::pick("VICTORY_INDIRECT_BATCH");
+    #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
+    let picked = None;
+    batch_mode_of(picked, asked)
+}
+
+/// The batch mode with the phase's switch `picked` (`VICTORY_AB`: on 2,
+/// off 1) or, not named there, the one `asked` by the variable.
+fn batch_mode_of(picked: Option<bool>, asked: u8) -> u8 {
+    picked.map_or(asked, |on| if on { 2 } else { 1 })
 }
 
 /// The records clamped by the pass opened last ([`batches`]).
@@ -410,6 +425,9 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    /// The batch mode of this list, read at its first indirect execution
+    /// ([`State::batch_mode`]).
+    batch_mode: Option<u8>,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -4369,11 +4387,19 @@ impl State {
 }
 
 impl State {
+    /// The batch mode of this list ([`batches`]): read once, so that a list
+    /// a phase change of `VICTORY_AB` comes in the middle of keeps the one
+    /// it began with (a host list taken over starts a new state).
+    fn batch_mode(&mut self) -> u8 {
+        *self.batch_mode.get_or_insert_with(batches)
+    }
+
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self) {
+        let two = self.batch_mode() == 2;
         match &mut self.batch {
-            Some(batch) if batches() == 2 => batch.wrote = true,
+            Some(batch) if two => batch.wrote = true,
             batch => *batch = None,
         }
     }
@@ -4524,7 +4550,7 @@ impl State {
             return false;
         }
         // One record without a count: clamped in a batch (`batches`).
-        let batch = if batches() > 0 && max == 1 && count.is_none() {
+        let batch = if self.batch_mode() > 0 && max == 1 && count.is_none() {
             phase!("xi: refresh", args.refresh(list, arguments, len));
             phase!("xi: batched", self.batched(list, &args, arguments, kind))
         } else {
@@ -5255,8 +5281,28 @@ fn pipeline_matches_prepare(
 #[cfg(test)]
 mod tests {
     use super::{
-        MeshDispatchRoute, mesh_dispatch_route, pipeline_matches_prepare, staging_budget_per_frame,
+        MeshDispatchRoute, State, batch_mode_of, mesh_dispatch_route, pipeline_matches_prepare,
+        staging_budget_per_frame,
     };
+
+    #[test]
+    fn the_batch_mode_follows_the_phase_and_a_list_keeps_its_own() {
+        // Not named in `VICTORY_AB`: the variable's mode, whatever it is.
+        for asked in [0, 1, 2] {
+            assert_eq!(batch_mode_of(None, asked), asked);
+        }
+        // Named: 2 in the phases it is on, 1 (the default) in the others,
+        // even with the variable at 0.
+        assert_eq!(batch_mode_of(Some(true), 0), 2);
+        assert_eq!(batch_mode_of(Some(false), 2), 1);
+        // A list reads it once.
+        let mut state = State::default();
+        state.batch_mode = Some(2);
+        assert_eq!(state.batch_mode(), 2);
+        state.batch_mode = None;
+        let first = state.batch_mode();
+        assert_eq!(state.batch_mode, Some(first));
+    }
 
     #[test]
     fn mesh_dispatch_route_never_falls_back_to_native_when_missing_or_fallback() {
