@@ -15,6 +15,16 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+/// Diagnostics: the time of the expression is added to the row `$name` of
+/// `methodstat`; nothing otherwise. (Before the modules, so they all see it.)
+macro_rules! phase {
+    ($name:literal, $e:expr) => {{
+        #[cfg(all(windows, feature = "diagnostics"))]
+        let _phase = crate::methodstat::time($name);
+        $e
+    }};
+}
+
 #[cfg(windows)]
 mod ambient;
 #[cfg(windows)]
@@ -30,6 +40,8 @@ mod compose;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod methodstat;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]

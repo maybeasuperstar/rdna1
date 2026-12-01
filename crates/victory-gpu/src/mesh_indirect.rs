@@ -143,14 +143,20 @@ pub(crate) fn convert() -> Option<&'static Convert> {
 }
 
 fn make(device: &ID3D12Device) -> windows::core::Result<Convert> {
+    make_from(device, SOURCE, s!("mesh_indirect"))
+}
+
+/// A pass of ours compiled from `source` (root signature inside), named
+/// `name` in the compiler's messages.
+fn make_from(device: &ID3D12Device, source: &str, name: windows::core::PCSTR) -> windows::core::Result<Convert> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
     let compiled = unsafe {
         D3DCompile(
-            SOURCE.as_ptr().cast(),
-            SOURCE.len(),
-            s!("mesh_indirect"),
+            source.as_ptr().cast(),
+            source.len(),
+            name,
             None,
             None,
             s!("main"),
@@ -359,6 +365,124 @@ pub(crate) fn record(
         list.SetComputeRootShaderResourceView(2, count.unwrap_or(args));
         list.SetComputeRootUnorderedAccessView(3, commands);
         list.SetComputeRootUnorderedAccessView(4, notes.unwrap_or(commands));
+        list.Dispatch(1, 1, 1);
+    }
+}
+
+/// `VICTORY_MESH_STAGES=1` (diagnostics, with `VICTORY_GPU_TIMING`): every
+/// stage of an indirect mesh pass gets a note of its own (`meshstage ...`:
+/// the clamp, the argument pass, the barriers, the binds), so the timing
+/// report says where a pass's time goes; the `as compute` and `drawn` notes
+/// then hold their `ExecuteIndirect` alone.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn stages_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MESH_STAGES").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `VICTORY_MESH_LIVE=1` (diagnostics): after each indirect mesh program
+/// run as compute, a pass of ours counts the primitives it left live (any
+/// index not 0) of the slots the draw runs through the vertex stage
+/// (`max_primitives` a group, the culled ones as 0, 0, 0): words 7 and 8 of
+/// the list's budget, summed on the frame line. It costs a dispatch and a
+/// barrier a pass (noted `meshstage live` with the stages).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn live_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_MESH_LIVE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The counting pass of [`live_on`]: the root signature and plan of the
+/// argument pass (`SOURCE`), with `u0` the dispatch's index region.
+#[cfg(feature = "diagnostics")]
+const LIVE_SOURCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=16, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+cbuffer Plan : register(b0) {
+    uint records; uint stride; uint counted; uint capacity;
+    uint vertex_bytes; uint primitives; uint prim_bytes; uint expanded;
+    uint2 vertices; uint2 indices; uint2 prims; uint draws; uint noted;
+};
+ByteAddressBuffer args : register(t0);
+ByteAddressBuffer count : register(t1);
+// Three indices a primitive slot, `primitives` slots a group, the groups of
+// the records one after the other (as the argument pass placed them).
+RWByteAddressBuffer slots : register(u0);
+// The list's budget words: at 28 (word 7) the live primitives, at 32
+// (word 8) the slots drawn.
+RWByteAddressBuffer notes : register(u1);
+groupshared uint live_sum;
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint t : SV_GroupIndex) {
+    uint n = counted != 0 ? min(count.Load(0), records) : records;
+    // The groups the argument pass gave output to (the others run empty).
+    uint used = 0;
+    for (uint i = 0; i < n; i++) {
+        uint g = args.Load(i * stride);
+        if (g <= capacity - used) {
+            used += g;
+        }
+    }
+    if (t == 0) {
+        live_sum = 0;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint all = used * primitives;
+    uint mine = 0;
+    for (uint j = t; j < all; j += 64) {
+        uint3 v = slots.Load3(j * 12);
+        if ((v.x | v.y | v.z) != 0) {
+            mine++;
+        }
+    }
+    uint was;
+    InterlockedAdd(live_sum, mine, was);
+    GroupMemoryBarrierWithGroupSync();
+    if (t == 0) {
+        notes.InterlockedAdd(28, live_sum, was);
+        notes.InterlockedAdd(32, all, was);
+    }
+}
+"#;
+
+/// The counting pass on the host device, made once ([`live_on`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn live() -> Option<&'static Convert> {
+    static LIVE: std::sync::OnceLock<Option<Convert>> = std::sync::OnceLock::new();
+    LIVE.get_or_init(|| {
+        let device = &crate::host::host()?.device;
+        make_from(device, LIVE_SOURCE, s!("mesh_live"))
+            .inspect_err(|e| tracing::warn!(error = %e, "no indirect mesh live-primitive pass (VICTORY_MESH_LIVE)"))
+            .ok()
+    })
+    .as_ref()
+}
+
+/// Records the counting pass for a dispatch recorded with `plan` (as
+/// [`record`] was): `slots` the GPU address of its index region, in
+/// UNORDERED_ACCESS, with the program's writes done (a UAV barrier before);
+/// `notes` the list's budget words. Replaces the list's compute root
+/// signature and pipeline.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn record_live(
+    list: &ID3D12GraphicsCommandList,
+    c: &Convert,
+    plan: &[u32; 16],
+    args: u64,
+    count: Option<u64>,
+    slots: u64,
+    notes: u64,
+) {
+    // SAFETY: an open list; our root signature and pipeline, and buffers
+    // the caller's list keeps alive.
+    unsafe {
+        list.SetComputeRootSignature(&c.root);
+        list.SetPipelineState(&c.pso);
+        list.SetComputeRoot32BitConstants(0, 16, plan.as_ptr().cast(), 0);
+        list.SetComputeRootShaderResourceView(1, args);
+        list.SetComputeRootShaderResourceView(2, count.unwrap_or(args));
+        list.SetComputeRootUnorderedAccessView(3, slots);
+        list.SetComputeRootUnorderedAccessView(4, notes);
         list.Dispatch(1, 1, 1);
     }
 }

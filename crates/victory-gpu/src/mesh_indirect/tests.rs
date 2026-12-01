@@ -301,6 +301,101 @@ fn groups_past_the_buffer_run_empty_and_are_counted() {
     check_in(true, None, Some(4));
 }
 
+/// The counting pass (`VICTORY_MESH_LIVE`) over records of 2, 0 and 5
+/// groups of 32 primitive slots, with `count` as for [`check`] and room for
+/// `capacity` groups: the live slots (any index not 0) and the slots drawn,
+/// in budget words 7 and 8.
+#[cfg(feature = "diagnostics")]
+fn check_live(count: Option<u32>, capacity: Option<u64>) {
+    let Some(device) = device() else {
+        eprintln!("no D3D12 device; skipped");
+        return;
+    };
+    let c = make_from(&device, LIVE_SOURCE, s!("mesh_live")).expect("the counting pass compiles");
+    let layout = layout(0);
+    let regions = match capacity {
+        Some(groups) => regions_in(&layout, 1024 + groups * layout.bytes(1).iter().sum::<u64>()),
+        None => regions(&layout),
+    };
+    let records = 3u32;
+    let groups = [2u64, 0, 5];
+    let n = count.unwrap_or(records) as usize;
+    let mut used = 0u64;
+    for &g in &groups[..n] {
+        if g <= u64::from(regions.capacity) - used {
+            used += g;
+        }
+    }
+    // Every 3rd slot culled (0, 0, 0), the others with one index not 0 (as
+    // the first triangle of group 0 may be 0, 0, 1), and slots past the
+    // ones drawn live, to be left out.
+    let all = (groups.iter().sum::<u64>() * 32) as usize;
+    let slots: Vec<u32> = (0..all).flat_map(|j| if j % 3 == 0 { [0, 0, 0] } else { [0, 0, j as u32 + 1] }).collect();
+    let live = (0..(used * 32) as usize).filter(|j| j % 3 != 0).count() as u32;
+    let mut input = vec![2, 1, 1, 0, 0, 1, 1, 0, 5, 1, 1, 0];
+    let count_at = input.len() * 4;
+    input.push(count.unwrap_or(0));
+    let in_bytes = (input.len() * 4) as u64;
+    let notes_at = ((slots.len() * 4) as u64).next_multiple_of(256);
+    let out_bytes = notes_at + 64;
+    let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let upload = buffer(&device, D3D12_HEAP_TYPE_UPLOAD, in_bytes + out_bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+    let data = buffer(&device, D3D12_HEAP_TYPE_DEFAULT, in_bytes, uav, D3D12_RESOURCE_STATE_COPY_DEST);
+    let out = buffer(&device, D3D12_HEAP_TYPE_DEFAULT, out_bytes, uav, D3D12_RESOURCE_STATE_COPY_DEST);
+    let readback = buffer(&device, D3D12_HEAP_TYPE_READBACK, out_bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+    // SAFETY: D3D12 calls on live objects; the fence wait ends the GPU's
+    // use of them before they drop.
+    let words = unsafe {
+        let mut p = std::ptr::null_mut();
+        upload.Map(0, None, Some(&mut p)).unwrap();
+        let p = p.cast::<u32>();
+        std::ptr::copy_nonoverlapping(input.as_ptr(), p, input.len());
+        std::ptr::write_bytes(p.add(input.len()), 0, (out_bytes / 4) as usize);
+        std::ptr::copy_nonoverlapping(slots.as_ptr(), p.add(input.len()), slots.len());
+        upload.Unmap(0, None);
+        let queue: ID3D12CommandQueue = device
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+            .unwrap();
+        let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+        list.CopyBufferRegion(&data, 0, &upload, 0, in_bytes);
+        list.CopyBufferRegion(&out, 0, &upload, in_bytes, out_bytes);
+        list.ResourceBarrier(&[
+            transition(&data, D3D12_RESOURCE_STATE_COPY_DEST, crate::indirect::ARGUMENTS),
+            transition(&out, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        ]);
+        let base = data.GetGPUVirtualAddress();
+        let at = out.GetGPUVirtualAddress();
+        let constants = plan((records, 16, count.is_some()), &layout, &regions, false, 0x1_0000_0000, records * COMPUTE_STRIDE);
+        record_live(&list, &c, &constants, base, count.map(|_| base + count_at as u64), at, at + notes_at);
+        list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        list.CopyResource(&readback, &out);
+        list.Close().unwrap();
+        queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        queue.Signal(&fence, 1).unwrap();
+        while fence.GetCompletedValue() < 1 {
+            device.GetDeviceRemovedReason().unwrap();
+            std::thread::yield_now();
+        }
+        let mut p = std::ptr::null_mut();
+        readback.Map(0, None, Some(&mut p)).unwrap();
+        let w = std::slice::from_raw_parts(p.cast::<u32>().add(notes_at as usize / 4), 9).to_vec();
+        readback.Unmap(0, None);
+        w
+    };
+    assert_eq!(words, [0, 0, 0, 0, 0, 0, 0, live, (used * 32) as u32], "budget words");
+}
+
+#[cfg(feature = "diagnostics")]
+#[test]
+fn live_primitives_are_counted_of_the_slots_drawn() {
+    check_live(None, None);
+    check_live(Some(2), None);
+    // Room for 4: the third record's 5 groups run empty.
+    check_live(None, Some(4));
+}
+
 #[test]
 fn the_buffer_fits_its_regions() {
     let mut fewer = 0;

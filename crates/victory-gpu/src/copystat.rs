@@ -271,11 +271,155 @@ pub(crate) fn command_took(op: &str, ms: f64) {
     e.2 = e.2.max(us);
 }
 
+/// With `VICTORY_GPU_TIMING`: the runs of indirect mesh passes that follow
+/// each other in a list with no other noted command between them, since the
+/// last line. Per size bin ([`mesh_run_bin`]): runs, passes in them, and the
+/// distinct pipelines summed; then what ended the runs, by command key.
+#[derive(Default)]
+pub(crate) struct MeshRuns {
+    bins: [[u64; 3]; 6],
+    breakers: HashMap<String, u64>,
+}
+
+static MESH_RUNS: Mutex<Option<MeshRuns>> = Mutex::new(None);
+
+/// Bins of run lengths: 1, 2-3, 4-7, 8-15, 16-31, 32 and more.
+fn mesh_run_bin(passes: u64) -> usize {
+    match passes {
+        0..=1 => 0,
+        2..=3 => 1,
+        4..=7 => 2,
+        8..=15 => 3,
+        16..=31 => 4,
+        _ => 5,
+    }
+}
+
+/// The indirect mesh passes of one list's notes, in order, as runs
+/// (`HostList::mesh_runs`): passes, distinct pipelines, and the command
+/// that ended it (`None` at the end of the list).
+pub(crate) fn mesh_runs_seen(runs: &[(u64, u64, Option<String>)]) {
+    let mut seen = MESH_RUNS.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(MeshRuns::default);
+    for (passes, distinct, breaker) in runs {
+        let b = &mut seen.bins[mesh_run_bin(*passes)];
+        b[0] += 1;
+        b[1] += passes;
+        b[2] += distinct;
+        *seen.breakers.entry(breaker.as_ref().map_or_else(|| "(end of the list)".to_owned(), |op| command_key(op))).or_insert(0) += 1;
+    }
+}
+
+/// The line of [`MeshRuns`], per frame.
+fn mesh_runs_line(frames: f64) -> Option<String> {
+    let seen = MESH_RUNS.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+    let all: u64 = seen.bins.iter().map(|b| b[1]).sum();
+    if all == 0 {
+        return None;
+    }
+    let names = ["1", "2-3", "4-7", "8-15", "16-31", "32+"];
+    let bins: Vec<String> = seen
+        .bins
+        .iter()
+        .zip(names)
+        .filter(|(b, _)| b[0] > 0)
+        .map(|(b, n)| {
+            format!(
+                "{n}: {:.1} runs, {:.0} passes ({:.0}%), {:.1} pipelines a run",
+                b[0] as f64 / frames,
+                b[1] as f64 / frames,
+                100.0 * b[1] as f64 / all as f64,
+                b[2] as f64 / b[0] as f64
+            )
+        })
+        .collect();
+    let mut breakers: Vec<_> = seen.breakers.into_iter().collect();
+    breakers.sort_by_key(|b| std::cmp::Reverse(b.1));
+    let breakers: Vec<String> =
+        breakers.into_iter().take(10).map(|(k, n)| format!("{k} {:.1}", n as f64 / frames)).collect();
+    Some(format!(
+        "  indirect mesh passes in uninterrupted runs per frame ({:.0} passes): {}; what ended the runs: {}",
+        all as f64 / frames,
+        bins.join("; "),
+        breakers.join(", ")
+    ))
+}
+
+/// The stages of an indirect mesh pass, in order (`VICTORY_MESH_STAGES`):
+/// the label, and the prefix of the command keys summed under it.
+const MESH_STAGES: [(&str, &str); 10] = [
+    ("clamp", "meshstage clamp"),
+    ("convert", "meshstage convert"),
+    ("barrier to arguments", "meshstage argbarrier"),
+    ("bind compute", "meshstage bindcompute"),
+    ("as compute", "indirect mesh as compute"),
+    ("live count", "meshstage live"),
+    ("barrier to read", "meshstage databarrier"),
+    ("bind draw", "meshstage binddraw"),
+    ("drawn", "indirect mesh drawn"),
+    ("barrier back", "meshstage backbarrier"),
+];
+
+/// With `VICTORY_MESH_STAGES`: the card's time of the indirect mesh passes
+/// by stage (from `by`, the command keys with their count and microseconds),
+/// per frame and per pass, and the three parts the G2 design decides on:
+/// fixed (clamp, argument pass, barriers), the program as compute, the draw.
+fn mesh_stages_line(by: &[(String, (u64, u64, u64))], frames: f64) -> Option<String> {
+    let sum = |prefix: &str| {
+        by.iter().filter(|(k, _)| k.starts_with(prefix)).fold((0u64, 0u64), |(n, us), (_, (m, t, _))| (n + m, us + t))
+    };
+    if !by.iter().any(|(k, _)| k.starts_with("meshstage ")) {
+        return None;
+    }
+    let passes = sum("indirect mesh as compute").0.max(1) as f64;
+    let ms = |us: u64| us as f64 / 1e3 / frames;
+    let stages: Vec<(&str, u64, u64)> = MESH_STAGES.iter().map(|&(label, prefix)| {
+        let (n, us) = sum(prefix);
+        (label, n, us)
+    }).collect();
+    let of = |labels: &[&str]| stages.iter().filter(|s| labels.contains(&s.0)).map(|s| s.2).sum::<u64>();
+    let fixed = of(&["clamp", "convert", "barrier to arguments", "barrier to read", "barrier back"]);
+    let binds = of(&["bind compute", "bind draw"]);
+    let text: Vec<String> = stages
+        .iter()
+        .map(|&(label, n, us)| format!("{label} {:.2} ms ({:.1} us a pass, {:.0} a frame)", ms(us), us as f64 / passes, n as f64 / frames))
+        .collect();
+    Some(format!(
+        "  indirect mesh passes by stage (VICTORY_MESH_STAGES, timing run), {:.0} passes a frame: {}; fixed (clamp, argument pass, \
+         barriers) {:.2} ms a frame, binds {:.2}, as compute {:.2}, drawn {:.2}, live count {:.2}",
+        passes / frames,
+        text.join(", "),
+        ms(fixed),
+        ms(binds),
+        ms(of(&["as compute"])),
+        ms(of(&["drawn"])),
+        ms(of(&["live count"]))
+    ))
+}
+
 /// What a command's note is summed under: its pipeline (`[compute ...]`,
 /// `[mesh ..., pixel ...]`) with the command's first word, or without a
 /// pipeline its first two words.
 fn command_key(op: &str) -> String {
     let head = op.split(" | ").next().unwrap_or(op);
+    if head == "~end" {
+        return "between commands".to_owned();
+    }
+    // An indirect mesh pass is three commands (the clamp, the compute and the
+    // draw): told apart, with the count of records left out.
+    if let Some(rest) = head.strip_prefix("indirect mesh ") {
+        let kind = if rest.contains("as compute") {
+            "as compute"
+        } else if rest.contains("drawn") {
+            "drawn"
+        } else {
+            "clamp"
+        };
+        return match (head.find('['), head.find(']')) {
+            (Some(a), Some(b)) if a < b => format!("indirect mesh {kind} {}", &head[a..=b]),
+            _ => format!("indirect mesh {kind}"),
+        };
+    }
     let word = head.split(' ').next().unwrap_or("");
     match (head.find('['), head.find(']')) {
         (Some(a), Some(b)) if a < b => format!("{word} {}", &head[a..=b]),
@@ -506,6 +650,58 @@ mod command_tests {
         );
         assert_eq!(command_key("texture upload 0x271b61c28b0 (2048x2048x1 f99 mips 10) sub 0"), "texture upload");
         assert_eq!(command_key("alias copy of 0x26f66aca780 into 0x26fbdc93890"), "alias copy");
+        assert_eq!(command_key("indirect mesh 3 as compute [mesh aa, pixel bb] | t"), "indirect mesh as compute [mesh aa, pixel bb]");
+        assert_eq!(command_key("indirect mesh 12 drawn [mesh aa, pixel bb]"), "indirect mesh drawn [mesh aa, pixel bb]");
+        assert_eq!(command_key("indirect mesh clamp"), "indirect mesh clamp");
+        assert_eq!(command_key("~end"), "between commands");
+        assert_eq!(command_key("meshstage databarrier"), "meshstage databarrier");
+    }
+
+    /// The stages of the indirect mesh passes are summed per frame and per
+    /// pass, and into the parts the G2 design decides on.
+    #[test]
+    fn mesh_stages_are_summed_by_part() {
+        use super::mesh_stages_line;
+        let key = |k: &str, n: u64, us: u64| (k.to_owned(), (n, us, 0));
+        // Two frames of 100 passes each, two pipelines.
+        let by = [
+            key("indirect mesh as compute [mesh aa, pixel bb]", 120, 1200),
+            key("indirect mesh as compute [mesh cc, pixel dd]", 80, 800),
+            key("indirect mesh drawn [mesh aa, pixel bb]", 200, 1000),
+            key("meshstage clamp", 200, 400),
+            key("meshstage convert", 200, 600),
+            key("meshstage argbarrier", 200, 200),
+            key("meshstage databarrier", 200, 200),
+            key("meshstage backbarrier", 200, 200),
+            key("meshstage bindcompute", 200, 100),
+            key("meshstage binddraw", 200, 100),
+            key("dispatch [compute ee]", 50, 9999),
+        ];
+        let line = mesh_stages_line(&by, 2.0).expect("a line with stages");
+        assert!(line.contains("100 passes a frame"), "{line}");
+        assert!(line.contains("as compute 1.00 ms (10.0 us a pass"), "{line}");
+        assert!(line.contains("fixed (clamp, argument pass, barriers) 0.80 ms a frame, binds 0.10, as compute 1.00, drawn 0.50, live count 0.00"), "{line}");
+        assert_eq!(mesh_stages_line(&by[..3], 2.0), None, "no stage notes: no line");
+    }
+
+    /// Runs of indirect mesh passes are binned by length, and what ended
+    /// them is counted by command key.
+    #[test]
+    fn mesh_runs_are_binned_and_their_enders_counted() {
+        use super::{mesh_run_bin, mesh_runs_line, mesh_runs_seen};
+        assert_eq!([1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 900].map(mesh_run_bin), [0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5]);
+        assert!(mesh_runs_line(1.0).is_none());
+        mesh_runs_seen(&[
+            (1, 1, Some("dispatch 1x1x1 [compute aa]".to_owned())),
+            (9, 3, Some("dispatch 2x1x1 [compute aa]".to_owned())),
+            (9, 1, None),
+        ]);
+        let line = mesh_runs_line(1.0).unwrap();
+        assert!(line.contains("(19 passes)"), "{line}");
+        assert!(line.contains("1: 1.0 runs, 1 passes (5%), 1.0 pipelines a run"), "{line}");
+        assert!(line.contains("8-15: 2.0 runs, 18 passes (95%), 2.0 pipelines a run"), "{line}");
+        assert!(line.contains("dispatch [compute aa] 2.0, (end of the list) 1.0"), "{line}");
+        assert!(mesh_runs_line(1.0).is_none());
     }
 }
 
@@ -1546,6 +1742,9 @@ pub(crate) fn log(frames: f64) {
             all as f64 / 1e3 / frames,
             text.join(", ")
         );
+        if let Some(line) = mesh_stages_line(&by, frames) {
+            tracing::info!("{line}");
+        }
     }
     for (what, (n, us, longest)) in by.into_iter().take(40) {
         tracing::info!(
@@ -1554,6 +1753,9 @@ pub(crate) fn log(frames: f64) {
             n as f64 / frames,
             longest as f64 / 1e3
         );
+    }
+    if let Some(line) = mesh_runs_line(frames) {
+        tracing::info!("{line}");
     }
     tracing::info!(
         "  waits for every earlier shader write, per frame: {:.0} for the title's barrier groups, {:.0} \
@@ -1604,6 +1806,7 @@ pub(crate) fn log(frames: f64) {
         .map(|r| format!("thread {} {:.0} ms in {:.0} calls", r.0, r.1 as f64 / 1e6 / frames, r.2 as f64 / frames))
         .collect();
     tracing::info!("  list calls by thread: {} threads; {}", recorders.len(), busiest.join(", "));
+    crate::methodstat::report(frames);
     log_memory();
     #[cfg(feature = "diagnostics")]
     crate::watch::alone_line(frames);

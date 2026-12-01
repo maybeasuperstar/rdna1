@@ -1428,8 +1428,12 @@ fn lazy_prelude() -> bool {
 }
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
+/// Four times as many with `VICTORY_MESH_STAGES` (some ten notes an
+/// indirect mesh pass, a few hundred passes a list).
 #[cfg(feature = "diagnostics")]
-const STAMPS: u32 = 4096;
+fn stamps_most() -> u32 {
+    if crate::mesh_indirect::stages_on() { 16_384 } else { 4096 }
+}
 
 /// A marker's text and the host range its command reads (diagnostics).
 #[cfg(feature = "diagnostics")]
@@ -1932,8 +1936,17 @@ static MESH_GROUPS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atom
 static BUDGET_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// A list's budget words: the budget, the clamp notes (words 1..=4), and the
-/// mesh fallback argument-pass notes (words 5..=6).
+/// mesh fallback argument-pass notes (words 5..=6); in diagnostics builds
+/// also the live-primitive counts (words 7..=8, `VICTORY_MESH_LIVE`).
+#[cfg(not(feature = "diagnostics"))]
 const BUDGET_WORDS: usize = 7;
+#[cfg(feature = "diagnostics")]
+const BUDGET_WORDS: usize = 9;
+
+/// Indirect mesh primitive slots since the last frame line
+/// (`VICTORY_MESH_LIVE`): left live by the programs, and drawn in all.
+#[cfg(feature = "diagnostics")]
+static MESH_LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Whether a list's indirect-work budget lives in the card's own memory
 /// (`VICTORY_INDIRECT_CARD_BUDGET=0` keeps it in memory the CPU maps, as
@@ -6198,6 +6211,7 @@ impl Host {
                         crate::copystat::command_took(&op, ms);
                         noted += ms;
                     }
+                    crate::copystat::mesh_runs_seen(&runs[run].mesh_runs());
                 }
                 crate::copystat::list_took(_kind, wall, (noted * 1e3) as u64);
             }
@@ -6601,7 +6615,7 @@ impl HostList {
                 let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
                 let desc = D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                    Width: u64::from(STAMPS) * 8,
+                    Width: u64::from(stamps_most()) * 8,
                     Height: 1,
                     DepthOrArraySize: 1,
                     MipLevels: 1,
@@ -6613,7 +6627,7 @@ impl HostList {
                 unsafe {
                     device
                         .CreateQueryHeap(
-                            &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: STAMPS, NodeMask: 0 },
+                            &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: stamps_most(), NodeMask: 0 },
                             &mut heap,
                         )
                         .ok()?;
@@ -6638,7 +6652,7 @@ impl HostList {
     #[cfg(feature = "diagnostics")]
     fn slowest(&self, frequency: u64, n: usize) -> Vec<(f64, String)> {
         let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
-        let (Some((_, back)), count) = (self.stamps(), notes.len().min(STAMPS as usize - 1)) else {
+        let (Some((_, back)), count) = (self.stamps(), notes.len().min(stamps_most() as usize - 1)) else {
             return Vec::new();
         };
         let mut data = std::ptr::null_mut();
@@ -6663,6 +6677,39 @@ impl HostList {
         times
     }
 
+    /// The list's indirect mesh passes (the notes `indirect mesh clamp`,
+    /// `... as compute` and `... drawn`) in uninterrupted runs, in order: per
+    /// run the passes, the distinct pipelines among them, and the note that
+    /// ended it (`None` for the end of the list). Diagnostics.
+    #[cfg(feature = "diagnostics")]
+    fn mesh_runs(&self) -> Vec<(u64, u64, Option<String>)> {
+        let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        let mut run: Option<(u64, std::collections::BTreeSet<&str>)> = None;
+        for (text, _) in notes.iter() {
+            // The stage notes of a pass (`VICTORY_MESH_STAGES`) and the stamp
+            // after one are part of it, not what ends a run.
+            if text.starts_with("meshstage ") || text == "~end" {
+                continue;
+            }
+            if text.starts_with("indirect mesh") {
+                let (passes, pipelines) = run.get_or_insert_with(|| (0, std::collections::BTreeSet::new()));
+                if text.contains(" as compute") {
+                    *passes += 1;
+                    if let (Some(a), Some(b)) = (text.find('['), text.find(']')) && a < b {
+                        pipelines.insert(&text[a..=b]);
+                    }
+                }
+            } else if let Some((passes, pipelines)) = run.take() {
+                out.push((passes, pipelines.len() as u64, Some(text.clone())));
+            }
+        }
+        if let Some((passes, pipelines)) = run {
+            out.push((passes, pipelines.len() as u64, None));
+        }
+        out
+    }
+
     pub(crate) fn close(&self) {
         let _closing = crate::timeline::span("closing a host list");
         self.twins_to_depth();
@@ -6676,7 +6723,7 @@ impl HostList {
         self.take_coming();
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
-            let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
+            let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(stamps_most() - 1);
             // SAFETY: an open list, our heap and read-back buffer.
             unsafe {
                 self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
@@ -6734,13 +6781,15 @@ impl HostList {
         self.changed_something();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        let _resetting = crate::timeline::span("resetting a host list");
+        let mut resetting = crate::timeline::span("resetting a host list: what it held");
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
+        resetting.next("resetting a host list: states");
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        resetting.next("resetting a host list: scratch");
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -6754,7 +6803,9 @@ impl HostList {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
+        resetting.next("resetting a host list: mesh chunks");
         self.mesh_scratch.lock().unwrap_or_else(|e| e.into_inner()).reset();
+        resetting.next("resetting a host list: argument buffers");
         {
             let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
             let left = std::mem::take(&mut args.1);
@@ -6764,6 +6815,7 @@ impl HostList {
                 give_batch_buffers(buffers);
             }
         }
+        resetting.next("resetting a host list: the command allocator");
         // SAFETY: the list is not executing.
         let reset = unsafe {
             self.allocator
@@ -7201,6 +7253,18 @@ impl HostList {
         self.note(what, None);
     }
 
+    /// With `VICTORY_GPU_TIMING`: a stamp right after the command just
+    /// recorded, so that its note's interval is the command alone and the
+    /// next interval (`~end`, summed as "between commands") holds what is
+    /// recorded before the next note: the command's bookkeeping and the next
+    /// command's preparation (refreshes of host copies, state changes).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn note_end(&self) {
+        if timing() {
+            self.note(|| "~end".to_owned(), None);
+        }
+    }
+
     /// As [`HostList::note_op`], for a copy that reads the host GPU range
     /// `(address, bytes)`: the report places the faulting address in it.
     #[cfg(feature = "diagnostics")]
@@ -7210,14 +7274,16 @@ impl HostList {
 
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
-        if !dred_on() {
+        // (A timing run notes the commands too: their stamps and the order
+        // of the notes are what it reports.)
+        if !dred_on() && !timing() {
             crate::capture::op(std::ptr::from_ref(self) as usize, what);
             return;
         }
         {
             let started = std::time::Instant::now();
             let at = self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32;
-            if let Some((heap, _)) = self.stamps() && at < STAMPS - 1 {
+            if let Some((heap, _)) = self.stamps() && at < stamps_most() - 1 {
                 // SAFETY: an open list and our query heap.
                 unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
             }
@@ -7527,6 +7593,11 @@ impl HostList {
                 let (dispatch, dropped) = (words.add(5).read_volatile(), words.add(6).read_volatile());
                 MESH_GROUPS[2].fetch_max(u64::from(dispatch), Ordering::Relaxed);
                 MESH_GROUPS[3].fetch_add(u64::from(dropped), Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                {
+                    MESH_LIVE[0].fetch_add(u64::from(words.add(7).read_volatile()), Ordering::Relaxed);
+                    MESH_LIVE[1].fetch_add(u64::from(words.add(8).read_volatile()), Ordering::Relaxed);
+                }
                 for k in 0..BUDGET_WORDS {
                     words.add(k).write_volatile(0);
                 }
@@ -9540,6 +9611,18 @@ impl Meter {
                  ({} MiB, VICTORY_MESH_INDIRECT_MB); {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22)",
                 crate::mesh_indirect::bytes() >> 20
             );
+            #[cfg(feature = "diagnostics")]
+            {
+                let [live, slots] = [0, 1].map(|i| MESH_LIVE[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                if slots > 0.0 {
+                    tracing::info!(
+                        "indirect mesh primitives per frame (VICTORY_MESH_LIVE): {live:.0} left live of {slots:.0} slots drawn \
+                         ({:.1}%); the other {:.0} are culled (0, 0, 0) but still run through the vertex stage",
+                        100.0 * live / slots,
+                        slots - live
+                    );
+                }
+            }
             crate::shadow::exact_line(frames);
             crate::descriptor::sync_line(frames);
             late_line(frames);

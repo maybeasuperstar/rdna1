@@ -492,6 +492,34 @@ fn scissor_test() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_SCISSOR_TEST").as_deref() == Ok("full"))
 }
 
+/// With `VICTORY_MESH_STAGES` (diagnostics, timing run): a note before
+/// stage `name` of an indirect mesh pass (`meshstage <name>`), so its time
+/// on the card is told apart (`crate::mesh_indirect::stages_on`).
+#[inline]
+fn mesh_stage(list: &HostList, name: &'static str) {
+    #[cfg(feature = "diagnostics")]
+    if crate::mesh_indirect::stages_on() {
+        list.note_op(|| format!("meshstage {name}"));
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (list, name);
+}
+
+/// A wait for every earlier write of `resource` by shaders (diagnostics).
+#[cfg(feature = "diagnostics")]
+fn uav_barrier(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: a borrowed pointer; the barrier never releases it.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+            }),
+        },
+    }
+}
+
 /// An experiment on mesh draws (`VICTORY_MESH_TEST`): 1 for `skip` (none
 /// is issued), 2 for `scissor` (each runs its shaders but rasterises one
 /// pixel), 0 otherwise. It tells a card hung by a mesh shader from one hung
@@ -1659,7 +1687,7 @@ impl State {
     ) -> bool {
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
-        self.early_textures(list, p, compute);
+        phase!("bind: early textures", self.early_textures(list, p, compute));
         if crate::host::walls_trace() {
             self.walls_census(p, compute);
         }
@@ -1770,7 +1798,7 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
-            let made = self.tables(list, &t.tables, roots);
+            let made = phase!("bind: tables", self.tables(list, &t.tables, roots));
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -1793,7 +1821,7 @@ impl State {
                 } else {
                     crate::memory::Use::Reads
                 };
-                let Some(ready) = self.memory_ready(list, t, roots, use_) else {
+                let Some(ready) = phase!("bind: memory ready", self.memory_ready(list, t, roots, use_)) else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     return false;
                 };
@@ -2973,7 +3001,7 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
-        if !self.bind(list, p, true) {
+        if !phase!("dispatch: bind", self.bind(list, p, true)) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
@@ -3008,17 +3036,19 @@ impl State {
         }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
-        self.buffers_written();
+        #[cfg(feature = "diagnostics")]
+        list.note_end();
+        phase!("dispatch: buffers written", self.buffers_written());
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
-            && self.ambient(list, p, role)
+            && phase!("dispatch: ambient", self.ambient(list, p, role))
         {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
         }
         if p.stages.first().is_some_and(|s| s.shader.probe.is_some()) {
-            self.light_probe(list, p, true);
+            phase!("dispatch: light probe", self.light_probe(list, p, true));
         }
     }
 
@@ -3532,9 +3562,12 @@ impl State {
             );
             return false;
         };
-        let (Some(data), Some(commands)) = (
-            list.mesh_scratch(regions.bytes, ScratchPool::Data),
-            list.mesh_scratch(commands_len, ScratchPool::Commands),
+        let (Some(data), Some(commands)) = phase!(
+            "mf: scratch",
+            (
+                list.mesh_scratch(regions.bytes, ScratchPool::Data),
+                list.mesh_scratch(commands_len, ScratchPool::Commands),
+            )
         ) else {
             return false;
         };
@@ -3577,7 +3610,12 @@ impl State {
         }
         // The groups past the output buffer are counted in the list's
         // budget words (the frame line says them).
-        crate::mesh_indirect::record(l, convert, &plan, args, count, commands_gpu, list.budget());
+        mesh_stage(list, "convert");
+        phase!(
+            "mf: convert pass",
+            crate::mesh_indirect::record(l, convert, &plan, args, count, commands_gpu, list.budget())
+        );
+        mesh_stage(list, "argbarrier");
         // SAFETY: an open list and a live buffer.
         unsafe { l.ResourceBarrier(&[transition(commands_buffer, uav, argument)]) };
         // The pass replaced the compute root signature and pipeline.
@@ -3585,7 +3623,8 @@ impl State {
         self.host_roots[1] = 0;
         let mut drawn = false;
         let mut data_read = false;
-        if self.bind_as(list, p, &f.compute, &p.stages[..1], false, true) {
+        mesh_stage(list, "bindcompute");
+        if phase!("mf: bind compute", self.bind_as(list, p, &f.compute, &p.stages[..1], false, true)) {
             data_read = true;
             // SAFETY: an open list with the compute pass bound and the
             // commands in INDIRECT_ARGUMENT.
@@ -3600,9 +3639,28 @@ impl State {
                     None,
                     0,
                 );
-                l.ResourceBarrier(&[transition(data_buffer, uav, read)]);
             }
-            drawn = self.prepare_from(list, false, true, true, 1);
+            // Diagnostics: the primitives the programs left live, counted
+            // once their writes are done (`VICTORY_MESH_LIVE`).
+            #[cfg(feature = "diagnostics")]
+            if crate::mesh_indirect::live_on()
+                && let (Some(live), Some(notes)) = (crate::mesh_indirect::live(), list.budget())
+            {
+                mesh_stage(list, "live");
+                // SAFETY: an open list, live buffers, and the list's budget
+                // words writable by shaders (as the argument pass's).
+                unsafe {
+                    l.ResourceBarrier(&[uav_barrier(data_buffer)]);
+                    crate::mesh_indirect::record_live(l, live, &plan, args, count, base + regions.indices, notes);
+                }
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+            }
+            mesh_stage(list, "databarrier");
+            // SAFETY: an open list and a live buffer.
+            unsafe { l.ResourceBarrier(&[transition(data_buffer, uav, read)]) };
+            mesh_stage(list, "binddraw");
+            drawn = phase!("mf: bind draw", self.prepare_from(list, false, true, true, 1));
             if drawn {
                 self.mesh_scissor(list, true);
                 #[cfg(feature = "diagnostics")]
@@ -3652,9 +3710,14 @@ impl State {
             back.push(transition(data_buffer, read, uav));
         }
         back.push(transition(commands_buffer, argument, uav));
+        mesh_stage(list, "backbarrier");
         // SAFETY: an open list and live buffers.
         unsafe { l.ResourceBarrier(&back) };
-        list.mesh_scratch_recycle();
+        #[cfg(feature = "diagnostics")]
+        if crate::mesh_indirect::stages_on() {
+            list.note_end();
+        }
+        phase!("mf: recycle", list.mesh_scratch_recycle());
         drawn
     }
 
@@ -4442,12 +4505,12 @@ impl State {
             return false;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
-        let Some(args) = crate::shadow::find_any(arguments, len) else {
+        let Some(args) = phase!("xi: find buffers", crate::shadow::find_any(arguments, len)) else {
             why("arguments outside title buffers");
             return false;
         };
         let counter = match count {
-            Some(at) => match crate::shadow::find_any(at, 4) {
+            Some(at) => match phase!("xi: find buffers", crate::shadow::find_any(at, 4)) {
                 Some(s) => Some((s, at)),
                 None => {
                     why("count outside title buffers");
@@ -4462,8 +4525,8 @@ impl State {
         }
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && count.is_none() {
-            args.refresh(list, arguments, len);
-            self.batched(list, &args, arguments, kind)
+            phase!("xi: refresh", args.refresh(list, arguments, len));
+            phase!("xi: batched", self.batched(list, &args, arguments, kind))
         } else {
             None
         };
@@ -4517,21 +4580,27 @@ impl State {
                     }
                     _ => (stride, max),
                 };
-                args.refresh(list, arguments, len.max(u64::from(step) * u64::from(records)));
+                phase!("xi: refresh", args.refresh(list, arguments, len.max(u64::from(step) * u64::from(records))));
                 if let Some((s, at)) = &counter {
-                    s.refresh(list, *at, 4);
+                    phase!("xi: refresh", s.refresh(list, *at, 4));
                 }
                 // Bounded first: the clamp binds a compute pipeline of its
                 // own and copies clamped active records into a scratch
                 // buffer at offset 0.
                 let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                if kind == MESH {
+                    mesh_stage(list, "clamp");
+                }
                 // More than the record asked for: a window clamped ahead,
                 // whose unfilled slots must not spend the list's budget.
-                let bounded = if windowed && records > 1 {
-                    crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
-                } else {
-                    crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
-                };
+                let bounded = phase!(
+                    "xi: bound (clamp pass)",
+                    if windowed && records > 1 {
+                        crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
+                    } else {
+                        crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
+                    }
+                );
                 let Some(bounded) = bounded else {
                     self.window = None;
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
@@ -4563,7 +4632,10 @@ impl State {
             // SAFETY: a live buffer.
             let bounded_gpu = unsafe { bounded.GetGPUVirtualAddress() + at };
             let count = counter.as_ref().map(|(s, at)| s.gpu(*at));
-            let ran = self.indirect_mesh_fallback(list, p, f, (bounded_gpu, stride, max), count);
+            let ran = phase!(
+                "xi: mesh fallback",
+                self.indirect_mesh_fallback(list, p, f, (bounded_gpu, stride, max), count)
+            );
             if ran {
                 DRAWN.fetch_add(1, Ordering::Relaxed);
             } else {
@@ -4578,12 +4650,15 @@ impl State {
             why("no host signature");
             return false;
         };
-        let ran = match kind {
-            DRAW | INDEXED => self.prepare(list, kind == INDEXED),
-            MESH => self.prepare_for(list, false, true, false),
-            DISPATCH => self.bind(list, p, true),
-            _ => false,
-        };
+        let ran = phase!(
+            "xi: prepare (bind state)",
+            match kind {
+                DRAW | INDEXED => self.prepare(list, kind == INDEXED),
+                MESH => self.prepare_for(list, false, true, false),
+                DISPATCH => self.bind(list, p, true),
+                _ => false,
+            }
+        );
         if !ran {
             why("prepare failed");
             return false;
@@ -4599,7 +4674,7 @@ impl State {
         }
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
-        unsafe {
+        phase!("xi: D3D ExecuteIndirect", unsafe {
             list.list.ExecuteIndirect(
                 &signature,
                 max,
@@ -4608,15 +4683,19 @@ impl State {
                 counter.as_ref().map(|(s, _)| &s.buffer),
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
-        };
+        });
+        #[cfg(feature = "diagnostics")]
+        list.note_end();
         if kind == MESH {
             self.mesh_scissor(list, false);
         }
-        if kind == DISPATCH {
-            self.buffers_written();
-        } else {
-            self.drew(list, Some(p));
-        }
+        phase!("xi: after the pass", {
+            if kind == DISPATCH {
+                self.buffers_written();
+            } else {
+                self.drew(list, Some(p));
+            }
+        });
         // The scratch buffer stays readable as arguments: the next draw of
         // the window reads it with no barrier, and the next clamp moves it
         // back (`crate::indirect`).
