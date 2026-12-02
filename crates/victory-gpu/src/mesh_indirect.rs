@@ -9,11 +9,14 @@
 //!   per-primitive outputs, an unindexed draw of three vertices per
 //!   primitive).
 //!
-//! Records follow each other in the buffer, so `t1` (indices) and `t2`
-//! (per-primitive records) stay bound at the start of their regions: a
-//! record's draw starts at its first index (`StartIndexLocation`) or its
-//! first primitive's first vertex (`StartVertexLocation`, which
-//! `SV_VertexID` includes).
+//! Each record's output is one stretch of the buffer, its vertices, then
+//! its indices, then its per-primitive records (`V|I|P`), and its draw
+//! command names all three (`t0`-`t2`), so every draw starts at 0, but an
+//! indexed one: it reads the index buffer bound at the start of the
+//! records' output ([`index_view`]) from its record's first index. Where the stretches start is a counter in the
+//! buffer's header ([`HEADER`]), on the GPU: a pass starts at 0 (`reset`)
+//! or where the pass before it in the same buffer ended, so passes can
+//! share a buffer without knowing each other's group counts.
 //!
 //! The pass is HLSL compiled by the system's compiler, like the argument
 //! clamp ([`crate::indirect`]).
@@ -52,26 +55,46 @@ pub(crate) fn bytes() -> u64 {
 /// Bytes per compute command: three root UAV addresses, a dispatch, and
 /// padding to keep addresses 8-byte aligned.
 pub(crate) const COMPUTE_STRIDE: u32 = 40;
-/// Bytes per draw command: a root SRV address and an indexed draw (padded)
-/// or an unindexed one.
+/// Bytes per draw command: the root SRV addresses of `t0`-`t2`, then an
+/// unindexed draw or an indexed one (padded). Indexed draws read the index
+/// buffer bound once at the start of the records' output ([`index_view`]):
+/// an index buffer view in the command costs the card about 0.4 us a draw
+/// (`tests::bench`), root views next to nothing.
 pub(crate) const fn draw_stride(expanded: bool) -> u32 {
-    if expanded { 24 } else { 32 }
+    if expanded { 40 } else { 48 }
 }
 
+/// The index buffer the indexed draws of a buffer at `data` read (each from
+/// its record's first index): the records' output after the header.
+pub(crate) fn index_view(data: u64, regions: &Regions) -> D3D12_INDEX_BUFFER_VIEW {
+    D3D12_INDEX_BUFFER_VIEW {
+        BufferLocation: data + HEADER,
+        SizeInBytes: regions.limit as u32,
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+    }
+}
+/// Bytes at the start of an output buffer before its records' output: the
+/// counter of the bytes passes used after it (word 0) and where the last
+/// pass started (word 1).
+pub(crate) const HEADER: u64 = 256;
+
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+#define RS "RootConstants(num32BitConstants=16, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)"
 cbuffer Plan : register(b0) {
-    uint records; uint stride; uint counted; uint capacity;
+    uint records; uint stride; uint counted; uint limit;
     uint vertex_bytes; uint primitives; uint prim_bytes; uint expanded;
-    uint2 vertices; uint2 indices; uint2 prims; uint draws; uint noted;
+    uint2 area; uint reset; uint pad0; uint pad1; uint pad2; uint draws; uint noted;
 };
 // The title's records (clamped: x groups, then 1, 1) and their count.
 ByteAddressBuffer args : register(t0);
 ByteAddressBuffer count : register(t1);
 RWByteAddressBuffer commands : register(u0);
 // The list's budget words (if `noted`): at 20 (word 5) the most groups one
-// dispatch asked for, at 24 (word 6) the groups past `capacity`, not drawn.
+// dispatch asked for, at 24 (word 6) the groups past `limit`, not drawn.
 RWByteAddressBuffer notes : register(u1);
+// The output buffer's header: at 0 the bytes of `area` used, at 4 where
+// this pass started.
+RWByteAddressBuffer header : register(u2);
 uint2 at(uint2 base, uint offset) {
     uint lo = base.x + offset;
     return uint2(lo, base.y + (lo < base.x ? 1u : 0u));
@@ -80,33 +103,49 @@ uint2 at(uint2 base, uint offset) {
 [numthreads(1, 1, 1)]
 void main() {
     uint n = counted != 0 ? min(count.Load(0), records) : records;
-    // Groups of the records so far: where the next record's output starts.
-    uint used = 0;
+    // Bytes of `area` so far: where the next record's output starts.
+    uint used = reset != 0 ? 0u : header.Load(0);
+    uint start = used;
+    uint per_group = max(vertex_bytes + primitives * 12 + prim_bytes, 1u);
     uint asked = 0;
     uint dropped = 0;
     for (uint i = 0; i < records; i++) {
         uint g = i < n ? args.Load(i * stride) : 0u;
         asked += g;
-        if (g > capacity - used) {
+        uint left = limit > used ? limit - used : 0u;
+        if (g > left / per_group) {
             dropped += g;
             g = 0;
         }
+        uint2 v = at(area, used);
+        uint2 ix = at(area, used + g * vertex_bytes);
+        uint2 pr = at(area, used + g * (vertex_bytes + primitives * 12));
         uint c = i * 40;
-        commands.Store2(c, at(vertices, used * vertex_bytes));
-        commands.Store2(c + 8, at(indices, used * primitives * 12));
-        commands.Store2(c + 16, at(prims, used * prim_bytes));
+        commands.Store2(c, v);
+        commands.Store2(c + 8, ix);
+        commands.Store2(c + 16, pr);
         commands.Store3(c + 24, uint3(g, 1, 1));
-        uint first = used * primitives * 3;
-        uint d = draws + i * (expanded != 0 ? 24 : 32);
-        commands.Store2(d, at(vertices, used * vertex_bytes));
-        // Count, one instance, first index or vertex, then a base vertex
-        // and first instance of 0 (indexed) or a first instance of 0.
-        commands.Store4(d + 8, uint4(primitives * 3 * g, 1, first, 0));
-        if (expanded == 0) {
-            commands.Store(d + 24, 0);
+        if (expanded != 0) {
+            uint d = draws + i * 40;
+            commands.Store2(d, v);
+            commands.Store2(d + 8, ix);
+            commands.Store2(d + 16, pr);
+            // Vertices, one instance, first vertex and instance 0.
+            commands.Store4(d + 24, uint4(primitives * 3 * g, 1, 0, 0));
+        } else {
+            uint d = draws + i * 48;
+            commands.Store2(d, v);
+            commands.Store2(d + 8, ix);
+            commands.Store2(d + 16, pr);
+            // Indices, one instance, the record's first index in the index
+            // buffer bound at `area` (32-bit), then a base vertex and first
+            // instance of 0 (and padding).
+            commands.Store4(d + 24, uint4(primitives * 3 * g, 1, (used + g * vertex_bytes) / 4, 0));
+            commands.Store2(d + 40, uint2(0, 0));
         }
-        used += g;
+        used += g * per_group;
     }
+    header.Store2(0, uint2(used, start));
     if (noted != 0) {
         uint was;
         notes.InterlockedMax(20, asked, was);
@@ -203,7 +242,7 @@ fn make_from(device: &ID3D12Device, source: &str, name: windows::core::PCSTR) ->
 
 /// The command signatures a fallback pipeline's indirect mesh dispatches
 /// execute, under its root signature `root` (`outputs`: the root
-/// parameters of `u0`-`u2`; `vertices`: of `t0`).
+/// parameters of `u0`-`u2`; `inputs`: of `t0`-`t2`).
 pub(crate) struct Signatures {
     pub(crate) compute: ID3D12CommandSignature,
     pub(crate) draw: ID3D12CommandSignature,
@@ -213,7 +252,7 @@ pub(crate) fn signatures(
     device: &ID3D12Device,
     (compute_root, draw_root): (&ID3D12RootSignature, &ID3D12RootSignature),
     outputs: [u32; 3],
-    vertices: u32,
+    inputs: [u32; 3],
     expanded: bool,
 ) -> windows::core::Result<Signatures> {
     let uav = |index| D3D12_INDIRECT_ARGUMENT_DESC {
@@ -234,21 +273,21 @@ pub(crate) fn signatures(
         uav(outputs[2]),
         plain(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH),
     ];
-    let draw = [
-        D3D12_INDIRECT_ARGUMENT_DESC {
-            Type: D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW,
-            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
-                ShaderResourceView: D3D12_INDIRECT_ARGUMENT_DESC_0_3 {
-                    RootParameterIndex: vertices,
-                },
+    let srv = |index| D3D12_INDIRECT_ARGUMENT_DESC {
+        Type: D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW,
+        Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+            ShaderResourceView: D3D12_INDIRECT_ARGUMENT_DESC_0_3 {
+                RootParameterIndex: index,
             },
         },
-        plain(if expanded {
-            D3D12_INDIRECT_ARGUMENT_TYPE_DRAW
-        } else {
-            D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED
-        }),
-    ];
+    };
+    // The layout `SOURCE` writes (see `draw_stride`).
+    let mut draw = vec![srv(inputs[0]), srv(inputs[1]), srv(inputs[2])];
+    draw.push(plain(if expanded {
+        D3D12_INDIRECT_ARGUMENT_TYPE_DRAW
+    } else {
+        D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED
+    }));
     let make = |args: &[D3D12_INDIRECT_ARGUMENT_DESC], stride, root: &ID3D12RootSignature| {
         let desc = D3D12_COMMAND_SIGNATURE_DESC {
             ByteStride: stride,
@@ -267,15 +306,15 @@ pub(crate) fn signatures(
     })
 }
 
-/// Where an indirect mesh dispatch's output goes in its buffer, and how
-/// many groups fit: vertex records at 0, indices at `indices`, per-primitive
-/// records at `prims`; `bytes` in all.
+/// How much output an indirect mesh dispatch may write after its buffer's
+/// [`HEADER`], and how many groups that is: `limit` bytes of records'
+/// stretches (`capacity` groups of `per_group` bytes), `bytes` of buffer in
+/// all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Regions {
     pub(crate) capacity: u32,
-    pub(crate) indices: u64,
-    pub(crate) prims: u64,
-    pub(crate) index_bytes: u64,
+    pub(crate) per_group: u64,
+    pub(crate) limit: u64,
     pub(crate) bytes: u64,
 }
 
@@ -285,23 +324,24 @@ pub(crate) fn regions(layout: &victory_shader::emit::MeshLayout) -> Regions {
 
 /// [`regions`] in `bytes` of output.
 fn regions_in(layout: &victory_shader::emit::MeshLayout, bytes: u64) -> Regions {
-    let per_group: u64 = layout.bytes(1).iter().sum();
-    // Alignment adds at most 2 * 255 bytes, the end 16.
+    let per_group: u64 = layout.bytes(1).iter().sum::<u64>().max(1);
+    // The header and the end's 16 fit in what was the old regions' slack.
     let room = bytes.saturating_sub(1024);
-    let capacity = (room / per_group.max(1)).clamp(1, u64::from(u32::MAX)) as u32;
-    let [v, i, p] = layout.bytes(capacity);
-    let aligned = |n: u64| n.next_multiple_of(256);
+    let capacity = (room / per_group).clamp(1, u64::from(u32::MAX)) as u32;
+    let limit = (u64::from(capacity) * per_group).min(u64::from(u32::MAX));
     Regions {
         capacity,
-        indices: aligned(v),
-        prims: aligned(v) + aligned(i),
-        index_bytes: i,
-        // At least a little past `u2`'s start (see `draw`).
-        bytes: aligned(v) + aligned(i) + p.max(16),
+        per_group,
+        limit,
+        // At least a little past the last stretch's start (a record of no
+        // groups names it).
+        bytes: HEADER + limit + 16,
     }
 }
 
-/// The pass's root constants (see `SOURCE`'s `Plan`).
+/// The pass's root constants (see `SOURCE`'s `Plan`): its output's records
+/// go after the header of the buffer at `data`, from the start (`reset`) or
+/// after the passes before it in that buffer.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan(
     (records, stride, counted): (u32, u32, bool),
@@ -310,27 +350,25 @@ pub(crate) fn plan(
     expanded: bool,
     data: u64,
     draws: u32,
+    reset: bool,
 ) -> [u32; 16] {
-    let split = |a: u64| [a as u32, (a >> 32) as u32];
     let [v, _, p] = layout.bytes(1);
-    let [vl, vh] = split(data);
-    let [il, ih] = split(data + regions.indices);
-    let [pl, ph] = split(data + regions.prims);
+    let area = data + HEADER;
     [
         records,
         stride,
         u32::from(counted),
-        regions.capacity,
+        regions.limit as u32,
         v as u32,
         layout.max_primitives,
         p as u32,
         u32::from(expanded),
-        vl,
-        vh,
-        il,
-        ih,
-        pl,
-        ph,
+        area as u32,
+        (area >> 32) as u32,
+        u32::from(reset),
+        0,
+        0,
+        0,
         draws,
         0,
     ]
@@ -338,11 +376,13 @@ pub(crate) fn plan(
 
 /// Records the pass: `records` title records `stride` bytes apart at
 /// `args` (and their count at `count`, if the title gives one), both in
-/// NON_PIXEL_SHADER_RESOURCE; the commands go to `commands`, in
-/// UNORDERED_ACCESS. With `notes` (the list's budget words, writable): the
-/// most groups the dispatch asked for goes to its word 5 (a maximum), and
-/// the groups past the output buffer, not drawn, to word 6 (a sum).
-/// Replaces the list's compute root signature and pipeline.
+/// NON_PIXEL_SHADER_RESOURCE; the commands go to `commands`, and the
+/// counter to the header at `data` (the output buffer `plan` was made
+/// with), both in UNORDERED_ACCESS. With `notes` (the list's budget words,
+/// writable): the most groups the dispatch asked for goes to its word 5 (a
+/// maximum), and the groups past the output buffer, not drawn, to word 6
+/// (a sum). Replaces the list's compute root signature and pipeline.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn record(
     list: &ID3D12GraphicsCommandList,
     c: &Convert,
@@ -351,6 +391,7 @@ pub(crate) fn record(
     count: Option<u64>,
     commands: u64,
     notes: Option<u64>,
+    data: u64,
 ) {
     let mut plan = *plan;
     plan[15] = u32::from(notes.is_some());
@@ -365,6 +406,7 @@ pub(crate) fn record(
         list.SetComputeRootShaderResourceView(2, count.unwrap_or(args));
         list.SetComputeRootUnorderedAccessView(3, commands);
         list.SetComputeRootUnorderedAccessView(4, notes.unwrap_or(commands));
+        list.SetComputeRootUnorderedAccessView(5, data);
         list.Dispatch(1, 1, 1);
     }
 }
@@ -393,47 +435,56 @@ pub(crate) fn live_on() -> bool {
 }
 
 /// The counting pass of [`live_on`]: the root signature and plan of the
-/// argument pass (`SOURCE`), with `u0` the dispatch's index region.
+/// argument pass (`SOURCE`), with `u0` the output buffer's records (after
+/// its header) and `u2` its header.
 #[cfg(feature = "diagnostics")]
 const LIVE_SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+#define RS "RootConstants(num32BitConstants=16, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)"
 cbuffer Plan : register(b0) {
-    uint records; uint stride; uint counted; uint capacity;
+    uint records; uint stride; uint counted; uint limit;
     uint vertex_bytes; uint primitives; uint prim_bytes; uint expanded;
-    uint2 vertices; uint2 indices; uint2 prims; uint draws; uint noted;
+    uint2 area; uint reset; uint pad0; uint pad1; uint pad2; uint draws; uint noted;
 };
 ByteAddressBuffer args : register(t0);
 ByteAddressBuffer count : register(t1);
-// Three indices a primitive slot, `primitives` slots a group, the groups of
-// the records one after the other (as the argument pass placed them).
+// Each record's stretch as the argument pass placed it: vertices, then
+// three indices a primitive slot, `primitives` slots a group.
 RWByteAddressBuffer slots : register(u0);
 // The list's budget words: at 28 (word 7) the live primitives, at 32
 // (word 8) the slots drawn.
 RWByteAddressBuffer notes : register(u1);
+// At 4: where the argument pass started this dispatch's stretches.
+RWByteAddressBuffer header : register(u2);
 groupshared uint live_sum;
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint t : SV_GroupIndex) {
     uint n = counted != 0 ? min(count.Load(0), records) : records;
-    // The groups the argument pass gave output to (the others run empty).
-    uint used = 0;
-    for (uint i = 0; i < n; i++) {
-        uint g = args.Load(i * stride);
-        if (g <= capacity - used) {
-            used += g;
-        }
-    }
+    uint per_group = max(vertex_bytes + primitives * 12 + prim_bytes, 1u);
+    uint used = header.Load(4);
     if (t == 0) {
         live_sum = 0;
     }
     GroupMemoryBarrierWithGroupSync();
-    uint all = used * primitives;
+    uint all = 0;
     uint mine = 0;
-    for (uint j = t; j < all; j += 64) {
-        uint3 v = slots.Load3(j * 12);
-        if ((v.x | v.y | v.z) != 0) {
-            mine++;
+    // The records the argument pass gave output to (the others run empty).
+    for (uint i = 0; i < n; i++) {
+        uint g = args.Load(i * stride);
+        uint left = limit > used ? limit - used : 0u;
+        if (g > left / per_group) {
+            continue;
         }
+        uint first = used + g * vertex_bytes;
+        uint drawn = g * primitives;
+        for (uint j = t; j < drawn; j += 64) {
+            uint3 v = slots.Load3(first + j * 12);
+            if ((v.x | v.y | v.z) != 0) {
+                mine++;
+            }
+        }
+        all += drawn;
+        used += g * per_group;
     }
     uint was;
     InterlockedAdd(live_sum, mine, was);
@@ -459,10 +510,10 @@ pub(crate) fn live() -> Option<&'static Convert> {
 }
 
 /// Records the counting pass for a dispatch recorded with `plan` (as
-/// [`record`] was): `slots` the GPU address of its index region, in
-/// UNORDERED_ACCESS, with the program's writes done (a UAV barrier before);
-/// `notes` the list's budget words. Replaces the list's compute root
-/// signature and pipeline.
+/// [`record`] was): `data` the GPU address of its output buffer (header
+/// and records), in UNORDERED_ACCESS, with the program's writes done (a
+/// UAV barrier before); `notes` the list's budget words. Replaces the
+/// list's compute root signature and pipeline.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn record_live(
     list: &ID3D12GraphicsCommandList,
@@ -470,7 +521,7 @@ pub(crate) fn record_live(
     plan: &[u32; 16],
     args: u64,
     count: Option<u64>,
-    slots: u64,
+    data: u64,
     notes: u64,
 ) {
     // SAFETY: an open list; our root signature and pipeline, and buffers
@@ -481,8 +532,9 @@ pub(crate) fn record_live(
         list.SetComputeRoot32BitConstants(0, 16, plan.as_ptr().cast(), 0);
         list.SetComputeRootShaderResourceView(1, args);
         list.SetComputeRootShaderResourceView(2, count.unwrap_or(args));
-        list.SetComputeRootUnorderedAccessView(3, slots);
+        list.SetComputeRootUnorderedAccessView(3, data + HEADER);
         list.SetComputeRootUnorderedAccessView(4, notes);
+        list.SetComputeRootUnorderedAccessView(5, data);
         list.Dispatch(1, 1, 1);
     }
 }

@@ -1022,7 +1022,7 @@ impl HostPipeline {
                 &host.device,
                 (&compute_root, &root),
                 outputs,
-                inputs[0],
+                inputs,
                 expanded,
             );
             if let Err(e) = &signatures {

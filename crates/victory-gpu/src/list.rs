@@ -29,7 +29,7 @@ macro_rules! timed {
     };
 }
 
-const ALLOCATOR_IIDS: [Iid; 4] = [
+pub(crate) const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(
         0x6102dee4,
         0xaf59,
@@ -45,7 +45,7 @@ const ALLOCATOR_IIDS: [Iid; 4] = [
 /// all their slots): those whose ids are the same as on PC, the console's
 /// own List5 and List6 (the title asks for List6), then the
 /// device child's.
-const LIST_IIDS: [Iid; 10] = [
+pub(crate) const LIST_IIDS: [Iid; 10] = [
     guid(
         0x7116d91c,
         0xe7e4,
@@ -142,6 +142,11 @@ struct List {
     /// ([`thin`]; then there is no `host`).
     #[cfg(windows)]
     thin: thin::Front,
+    /// A batch of indirect mesh passes is open in `state`
+    /// (`crate::draw::State::mesh_batch_open`): the next call that records
+    /// anything else closes it first ([`flush_mesh`]).
+    #[cfg(windows)]
+    mesh_open: std::sync::atomic::AtomicBool,
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -158,7 +163,23 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 /// is a host GPU.
 #[cfg(windows)]
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
-    let Some(list) = host_list(this) else { return };
+    flush_mesh(this);
+    with_state_keep(this, f);
+}
+
+/// [`with_state`] for a call that only changes what the title set and
+/// records nothing: an open batch of indirect mesh passes stays open.
+#[cfg(windows)]
+pub(crate) fn state_only(this: This, f: impl FnOnce(&mut crate::draw::State)) {
+    with_state_keep(this, |_, state| f(state));
+}
+
+/// [`with_state`] without closing an open batch of indirect mesh passes
+/// ([`flush_mesh`]): for the calls that record nothing, and the indirect
+/// executions that may join it.
+#[cfg(windows)]
+fn with_state_keep(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    let Some(list) = host_list_keep(this) else { return };
     // Named by the closure's type: the method that called.
     #[cfg(feature = "diagnostics")]
     let _timed = crate::methodstat::time(std::any::type_name_of_val(&f));
@@ -188,14 +209,55 @@ pub(crate) fn tables_done(lists: &[This]) {
     }
 }
 
-/// The host list behind a title list, if there is a host GPU.
+/// The host list behind a title list, if there is a host GPU, to record
+/// into: an open batch of indirect mesh passes is closed first
+/// ([`flush_mesh`]), so what is recorded runs after the batch's draws.
 #[cfg(windows)]
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    flush_mesh(this);
+    host_list_keep(this)
+}
+
+/// [`host_list`] without closing an open batch.
+#[cfg(windows)]
+fn host_list_keep<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
     }
     // SAFETY: the title passes one of our lists.
     unsafe { (*this.cast::<List>()).host.as_ref() }
+}
+
+/// Ends the batch of indirect mesh passes open in list `this`, if one is
+/// (`crate::draw::MeshBatch`): its compute and draw executions are recorded
+/// into the list's host list, where its argument passes are. Before
+/// anything else records into the list.
+#[cfg(windows)]
+pub(crate) fn flush_mesh(this: This) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists.
+    let list = unsafe { &*this.cast::<List>() };
+    if !list.mesh_open.load(Relaxed) {
+        return;
+    }
+    let Some(current) = list.host.as_ref() else {
+        list.mesh_open.store(false, Relaxed);
+        return;
+    };
+    match list.state.try_lock() {
+        Ok(mut state) => state.close_mesh_batch(current),
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().close_mesh_batch(current),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            // The state is held up the stack: ended by a later call.
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!("a batch of indirect mesh passes was not ended: its state was held"));
+            return;
+        }
+    }
+    list.mesh_open.store(false, Relaxed);
 }
 
 /// The host side of a submitted list, taken from it: a queue that waits
@@ -377,6 +439,7 @@ fn cut(this: This, wait: ValueWait) {
     if this.is_null() {
         return;
     }
+    flush_mesh(this);
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time and is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -413,8 +476,60 @@ fn cut(this: This, wait: ValueWait) {
     }
 }
 
+/// Splits the recording of list `this` here without a wait: the host list
+/// so far is closed and kept as a part of its own ([`Part`], with the waits
+/// that stood before it), then each of `extra` (closed by the caller) as a
+/// part without waits, in order; the title's calls record into a new host
+/// list from here on, with what the title set so far on it (as at a
+/// [`cut`]). A submission runs the parts in order where it would have run
+/// the list: with the lists around them in one submission of the card
+/// while no part waits ([`detach`], [`detach_parts`]). Used where the
+/// recording runs in another order than the title's calls (lists recorded
+/// beside the title's, run after what it recorded so far), and behind a
+/// value the title writes (`VICTORY_CUT_WRITES=1`). `extra` comes back,
+/// and nothing is split, without a new host list or a host list to split.
+#[cfg(windows)]
+pub(crate) fn part_here(
+    this: This,
+    extra: Vec<crate::host::HostList>,
+) -> Result<(), Vec<crate::host::HostList>> {
+    if this.is_null() {
+        return Err(extra);
+    }
+    flush_mesh(this);
+    // SAFETY: the title passes one of our lists; a list is recorded by one
+    // thread at a time and is not submitted while it records.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let Some(current) = list.host.as_ref() else {
+        return Err(extra);
+    };
+    let Some(fresh) = fresh_list() else {
+        return Err(extra);
+    };
+    current.close();
+    if let Some(done) = list.host.replace(fresh) {
+        // The part so far keeps its waits; nothing stands before the next
+        // ones but the parts before them.
+        let waits = std::mem::take(&mut list.gate);
+        list.earlier.push(Part { waits, host: done });
+    }
+    list.earlier.extend(extra.into_iter().map(|host| Part {
+        waits: Vec::new(),
+        host,
+    }));
+    if let Some(host) = list.host.as_ref() {
+        list.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replay(host);
+    }
+    Ok(())
+}
+
 /// Whether list `this` recorded a wait for a memory value (with waits cut
-/// into lists).
+/// into lists): a submission then gives its queue the list part by part
+/// ([`detach_parts`]). A list split only where nothing waits
+/// ([`part_here`]) is not one: its parts run where the list would have.
 #[cfg(windows)]
 pub(crate) fn cut_list(this: This) -> bool {
     if this.is_null() {
@@ -423,7 +538,18 @@ pub(crate) fn cut_list(this: This) -> bool {
     // SAFETY: one of our lists, closed and submitted: nothing records
     // into it.
     let list = unsafe { &*this.cast::<List>() };
-    !list.earlier.is_empty() || !list.gate.is_empty()
+    !list.gate.is_empty() || list.earlier.iter().any(|p| !p.waits.is_empty())
+}
+
+/// Whether any of `lists` was split into parts ([`part_here`], [`cut`]):
+/// its title list's host list is only its last part, so a submission runs
+/// what [`detach`] takes, not the title lists' host lists.
+#[cfg(windows)]
+pub(crate) fn any_parts(lists: &[This]) -> bool {
+    lists.iter().any(|&this| {
+        // SAFETY: the title passes our lists, closed and submitted.
+        !this.is_null() && !unsafe { &*this.cast::<List>() }.earlier.is_empty()
+    })
 }
 
 /// What a queue is given for submitted lists that were cut at their waits:
@@ -523,17 +649,23 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 
 /// Takes the host sides of submitted lists (each once, however often the
 /// submission names it) and leaves each list a new, closed host list for
-/// its next reset: what was taken, and which of them run in what order.
+/// its next reset: what was taken, and which of them run in what order. A
+/// list split into parts ([`part_here`]) gives them all, in order, its
+/// upload memory and draw state going with its last part.
+/// shortcut: the waits of a list's parts are not kept here (the paths that
+/// honour waits take such lists with [`detach_parts`]; logged once).
 #[cfg(windows)]
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
-    let mut taken: Vec<(This, Detached)> = Vec::new();
+    let mut taken: Vec<Detached> = Vec::new();
+    // Each list taken, and where its parts are in `taken`.
+    let mut seen: Vec<(This, std::ops::Range<usize>)> = Vec::new();
     let mut order = Vec::new();
     for &this in lists {
         if this.is_null() {
             continue;
         }
-        if let Some(i) = taken.iter().position(|(t, _)| *t == this) {
-            order.push(i);
+        if let Some((_, at)) = seen.iter().find(|(t, _)| *t == this) {
+            order.extend(at.clone());
             continue;
         }
         let Some(fresh) = fresh_list() else {
@@ -542,30 +674,37 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         // A new host list is open; the title's next call on its list is a
         // reset, which wants it closed.
         fresh.close();
-        let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
-        let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
-                continue;
-            };
-            let uploads =
-                std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
-            let state =
-                std::mem::take(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()));
-            (host, uploads, state)
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        let Some(host) = list.host.replace(fresh) else {
+            continue;
         };
-        order.push(taken.len());
-        taken.push((
-            this,
-            Detached {
-                host,
-                _uploads: uploads,
-                _state: state,
-            },
-        ));
+        let earlier = std::mem::take(&mut list.earlier);
+        let gate = std::mem::take(&mut list.gate);
+        if !gate.is_empty() || earlier.iter().any(|p| !p.waits.is_empty()) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!("a list's waits for memory values are passed over: its parts run at once")
+            });
+        }
+        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+        let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
+        let first = taken.len();
+        taken.extend(earlier.into_iter().map(|part| Detached {
+            host: part.host,
+            _uploads: Vec::new(),
+            _state: Default::default(),
+        }));
+        taken.push(Detached {
+            host,
+            _uploads: uploads,
+            _state: state,
+        });
+        order.extend(first..taken.len());
+        seen.push((this, first..taken.len()));
     }
-    (taken.into_iter().map(|(_, d)| d).collect(), order)
+    (taken, order)
 }
 
 pub(crate) extern "system" fn create_allocator(
@@ -686,6 +825,8 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         gate: Vec::new(),
         #[cfg(windows)]
         thin: Default::default(),
+        #[cfg(windows)]
+        mesh_open: std::sync::atomic::AtomicBool::new(false),
     });
     #[cfg(not(windows))]
     let _ = pipeline;
@@ -745,6 +886,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        // An open batch of indirect mesh passes goes unrun with it.
+        list.mesh_open.store(false, std::sync::atomic::Ordering::Relaxed);
+        list.state.lock().unwrap_or_else(|e| e.into_inner()).drop_mesh_batch();
         list.earlier.clear();
         list.gate.clear();
     }
@@ -1628,7 +1772,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     crate::pipeline::bound(pipeline);
     #[cfg(windows)]
-    with_state(this, |_, state| state.set_pipeline(pipeline));
+    state_only(this, |state| state.set_pipeline(pipeline));
     #[cfg(not(windows))]
     let _ = this;
 }
@@ -1733,7 +1877,7 @@ extern "system" fn ignored_state(_: This) {}
 /// set on the host list at once. Without a host GPU these do nothing.
 #[cfg(windows)]
 mod state {
-    use super::{This, with_state};
+    use super::{This, state_only, with_state};
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -1775,16 +1919,16 @@ mod state {
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
-        with_state(this, |_, s| s.set_heaps(items(heaps, count)));
+        state_only(this, |s| s.set_heaps(items(heaps, count)));
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
-        with_state(this, |_, s| s.set_table(true, slot, handle));
+        state_only(this, |s| s.set_table(true, slot, handle));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
-        with_state(this, |_, s| s.set_table(false, slot, handle));
+        state_only(this, |s| s.set_table(false, slot, handle));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
-        with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
+        state_only(this, |s| s.set_constants(true, slot, &[value], offset));
     }
     pub(super) extern "system" fn graphics_constant(
         this: This,
@@ -1792,7 +1936,7 @@ mod state {
         value: u32,
         offset: u32,
     ) {
-        with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
+        state_only(this, |s| s.set_constants(false, slot, &[value], offset));
     }
     pub(super) extern "system" fn compute_constants(
         this: This,
@@ -1801,7 +1945,7 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
-        with_state(this, |_, s| {
+        state_only(this, |s| {
             s.set_constants(true, slot, items(values, count), offset)
         });
     }
@@ -1812,20 +1956,20 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
-        with_state(this, |_, s| {
+        state_only(this, |s| {
             s.set_constants(false, slot, items(values, count), offset)
         });
     }
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
-        with_state(this, |_, s| s.set_view(true, slot, address));
+        state_only(this, |s| s.set_view(true, slot, address));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
-        with_state(this, |_, s| s.set_view(false, slot, address));
+        state_only(this, |s| s.set_view(false, slot, address));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         // SAFETY: the title passes a view or null.
-        with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
+        state_only(this, |s| s.set_index_buffer(unsafe { view.as_ref() }));
     }
     pub(super) extern "system" fn vertex_buffers(
         this: This,
@@ -1833,7 +1977,7 @@ mod state {
         count: u32,
         views: *const VertexView,
     ) {
-        with_state(this, |_, s| {
+        state_only(this, |s| {
             if views.is_null() {
                 s.clear_vertex_buffers(start, count);
             } else {
@@ -1993,9 +2137,25 @@ extern "system" fn execute_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        with_state(this, |list, s| {
+        // An open batch of indirect mesh passes takes this one if it may
+        // (`crate::draw::MeshBatch`); else it is closed first.
+        use std::sync::atomic::Ordering::Relaxed;
+        // SAFETY: the title passes one of our lists (the state's lock is let
+        // go before the batch is ended, which takes it).
+        if unsafe { (*this.cast::<List>()).mesh_open.load(Relaxed) }
+            && unsafe { (*this.cast::<List>()).state.lock() }
+                .unwrap_or_else(|e| e.into_inner())
+                .mesh_batch_blocks(kind)
+        {
+            flush_mesh(this);
+        }
+        let mut open = false;
+        with_state_keep(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            open = s.mesh_batch_open();
         });
+        // SAFETY: as above.
+        unsafe { (*this.cast::<List>()).mesh_open.store(open, Relaxed) };
     } else {
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::pipeline::note_why(format!(
@@ -2305,28 +2465,9 @@ fn value_written(this: This, address: u64, value: u64) {
         {
             return;
         }
-        // SAFETY: the title passes one of our lists; a list is recorded by
-        // one thread at a time and is not submitted while it records.
-        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(current) = list.host.as_ref() else {
-            return;
-        };
-        let Some(fresh) = fresh_list() else {
-            return;
-        };
-        current.close();
-        if let Some(done) = list.host.replace(fresh) {
-            // The part so far keeps its waits; nothing stands before the
-            // next one but this part itself.
-            let waits = std::mem::take(&mut list.gate);
-            list.earlier.push(Part { waits, host: done });
-        }
-        if let Some(host) = list.host.as_ref() {
-            list.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .replay(host);
-        }
+        // (Without a new host list the value is stored when the whole list
+        // has run, as without the switch.)
+        let _ = part_here(this, Vec::new());
     }
     #[cfg(not(windows))]
     let _ = (this, address, value);

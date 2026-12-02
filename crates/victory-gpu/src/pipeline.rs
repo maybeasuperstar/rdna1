@@ -622,6 +622,31 @@ pub(crate) fn bound(this: This) {
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
 #[cfg(windows)]
+/// A title pipeline's host pipeline, held: it stays while this does,
+/// whenever the title releases the pipeline (a batch of indirect mesh passes
+/// records their draws later, `crate::draw::MeshBatch`).
+#[cfg(windows)]
+#[derive(Clone)]
+pub(crate) struct HeldPipeline(Arc<make::Pending>);
+
+#[cfg(windows)]
+impl HeldPipeline {
+    pub(crate) fn get(&self) -> Option<&host::HostPipeline> {
+        make::made(&self.0)
+    }
+}
+
+/// [`host_pipeline`], held ([`HeldPipeline`]).
+#[cfg(windows)]
+pub(crate) fn held_pipeline(this: This) -> Option<HeldPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let pending = &pipeline(this).host;
+    make::ready(pending)?;
+    Some(HeldPipeline(pending.clone()))
+}
+
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;

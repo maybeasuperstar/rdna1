@@ -8,7 +8,7 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{ResourceType, RootType, UsedResource};
@@ -460,6 +460,173 @@ pub(crate) struct State {
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
     /// (0: it has none yet).
     recording: u64,
+    /// The indirect mesh passes batched so far, if a batch is open
+    /// ([`MeshBatch`], `VICTORY_MESH_BATCH`).
+    mesh_batch: Option<Box<MeshBatch>>,
+}
+
+/// What the title had set for a batched pass ([`MeshBatch`]): what the calls
+/// that only set state change, and those may come between the pass and the
+/// batch's end, where its binds are recorded.
+struct Bound {
+    pipeline: usize,
+    heaps: [usize; 2],
+    graphics: Vec<Root>,
+    compute: Vec<Root>,
+    vertex: [VertexView; 32],
+    index: IndexView,
+}
+
+/// One pass of a [`MeshBatch`]: what its compute and draw executions need.
+struct BatchedPass {
+    bound: Bound,
+    /// Its host pipeline, held (the title may release the pipeline first).
+    held: crate::pipeline::HeldPipeline,
+    commands: ID3D12Resource,
+    /// The pass's commands at `offset` in `commands`, its draws `draws`
+    /// bytes after them; `records` of each.
+    offset: u64,
+    draws: u32,
+    records: u32,
+    /// The index buffer its indexed draws read (none: expanded).
+    index: Option<D3D12_INDEX_BUFFER_VIEW>,
+}
+
+/// Indirect mesh passes batched (`VICTORY_MESH_BATCH=<K>`, P2 stage 3): the
+/// argument passes of up to K of them are recorded into the title's host
+/// list as they come, one after another, writing one output buffer through
+/// its header (`crate::mesh_indirect`, reset by the first); their compute and
+/// draw executions wait, and at the batch's end (the title's next call that
+/// records anything else, `crate::list::flush_mesh`) go into the same list:
+/// every program run as compute, one barrier, every draw
+/// ([`State::close_mesh_batch`]). So the card waits for the argument passes
+/// once and for the programs once per batch, not per pass (the stalls of RGP
+/// #99), and no host list is added: two of their own a batch, some 300 a
+/// frame, ran the kernel out of memory and the card hung (run #113).
+///
+/// shortcut: what the passes' shaders read through tables and root views is
+/// brought up to date where the batch ends, as the binds there find it; a
+/// title buffer rewritten between two passes of a batch is read as of the
+/// end by the earlier pass.
+struct MeshBatch {
+    data: ID3D12Resource,
+    data_offset: u64,
+    /// The command buffers the passes wrote, each once.
+    commands: Vec<ID3D12Resource>,
+    passes: Vec<BatchedPass>,
+}
+
+/// Indirect mesh passes batched and batches closed since the frame line
+/// ([`take_mesh_batched`]).
+static MESH_BATCHED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Indirect mesh passes batched and batches closed since the last call.
+pub(crate) fn take_mesh_batched() -> [u64; 2] {
+    [0, 1].map(|i| MESH_BATCHED[i].swap(0, Ordering::Relaxed))
+}
+
+/// `VICTORY_MESH_BATCH=<K>`: the most indirect mesh passes in one batch
+/// ([`MeshBatch`]; 8 by default, approved in run p2-batch-ab4: -32 ms a frame
+/// on the card's side; 0 or 1: none is batched; at most 64). With
+/// `VICTORY_AB` naming `VICTORY_MESH_BATCH`, batching is on in the phases
+/// the switch is on (K, or 8 without one) and off in the others.
+pub(crate) fn mesh_batch_most() -> u32 {
+    static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| {
+        let most = std::env::var("VICTORY_MESH_BATCH")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(8)
+            .min(64);
+        if most > 1 {
+            tracing::info!(most, "indirect mesh passes batched (VICTORY_MESH_BATCH)");
+        }
+        most
+    });
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    if let Some(on) = crate::ab::pick("VICTORY_MESH_BATCH") {
+        return if !on {
+            0
+        } else if most > 1 {
+            most
+        } else {
+            8
+        };
+    }
+    most
+}
+
+/// The most passes in one batch now: [`mesh_batch_most`], halved while
+/// batches leave groups out ([`mesh_batch_noted`]). The passes of a batch
+/// share one output buffer of [`crate::mesh_indirect::bytes`], and some
+/// dispatches ask for 1,800 groups, most of it alone: with 8 passes a batch
+/// a fifth of the groups were past the buffer and not drawn (run
+/// p2-batch-ab2), where passes on their own lost none.
+pub(crate) fn mesh_batch_limit() -> u32 {
+    mesh_batch_most().min(MESH_BATCH_CAP.load(Ordering::Relaxed))
+}
+
+/// What [`mesh_batch_limit`] lets through (64: as many as asked).
+static MESH_BATCH_CAP: AtomicU32 = AtomicU32::new(64);
+/// When the cap last changed, in ms since [`mesh_batch_epoch`].
+static MESH_BATCH_CHANGED: AtomicU64 = AtomicU64::new(0);
+
+fn mesh_batch_epoch() -> std::time::Instant {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(std::time::Instant::now)
+}
+
+/// What a host list's last run noted of its indirect mesh dispatches: the
+/// groups asked for, and those past the output buffer. Groups left out
+/// halve the cap on batches (once a quarter second at most: one frame's
+/// lists tell it one after another); three seconds without any double it
+/// again, up to [`mesh_batch_most`]. At 1 nothing is batched, and nothing
+/// left out, so batching comes back and is tried anew.
+pub(crate) fn mesh_batch_noted(asked: u32, dropped: u32) {
+    let most = mesh_batch_most();
+    if most <= 1 || (asked == 0 && dropped == 0) {
+        return;
+    }
+    let now = mesh_batch_epoch().elapsed().as_millis() as u64;
+    let changed = MESH_BATCH_CHANGED.load(Ordering::Relaxed);
+    let cap = MESH_BATCH_CAP.load(Ordering::Relaxed);
+    if let Some(next) = next_mesh_batch_cap(cap, most, (now, changed), dropped > 0)
+        && MESH_BATCH_CHANGED
+            .compare_exchange(changed, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        MESH_BATCH_CAP.store(next, Ordering::Relaxed);
+    }
+}
+
+/// [`mesh_batch_noted`]'s rule: the cap after a list's notes at `now` (ms;
+/// the cap last changed at `changed`), if it changes.
+fn next_mesh_batch_cap(cap: u32, most: u32, (now, changed): (u64, u64), dropped: bool) -> Option<u32> {
+    const HALVE_MS: u64 = 250;
+    const DOUBLE_MS: u64 = 3000;
+    let cap = cap.min(most).max(1);
+    if dropped {
+        (cap > 1 && now >= changed + HALVE_MS).then_some(cap / 2)
+    } else {
+        (cap < most && now >= changed + DOUBLE_MS).then(|| (cap * 2).min(most))
+    }
+}
+
+/// Whether the indirect mesh passes of pipeline `p` (drawn by fallback
+/// `f`) may be batched: none of its stages stores to memory or follows the
+/// light probe (both run work after the draw that later passes' would
+/// pass), and no experiment or count looks at single passes.
+fn mesh_batches(p: &HostPipeline, f: &crate::pipeline::host::MeshFallback) -> bool {
+    #[cfg(feature = "diagnostics")]
+    if crate::mesh_indirect::stages_on() || crate::mesh_indirect::live_on() {
+        return false;
+    }
+    f.signatures.is_some()
+        && mesh_test() == 0
+        && !p
+            .stages
+            .iter()
+            .any(|s| s.translated().stores || s.shader.probe.is_some())
 }
 
 impl Drop for State {
@@ -523,8 +690,7 @@ fn mesh_stage(list: &HostList, name: &'static str) {
     let _ = (list, name);
 }
 
-/// A wait for every earlier write of `resource` by shaders (diagnostics).
-#[cfg(feature = "diagnostics")]
+/// A wait for every earlier write of `resource` by shaders.
 fn uav_barrier(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -1597,6 +1763,20 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
+        self.prepare_with(list, p, indexed, mesh, allow_fallback, first)
+    }
+
+    /// [`State::prepare_from`] with host pipeline `p` (held by the caller:
+    /// a batch's draws, `MeshBatch`).
+    fn prepare_with(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        indexed: bool,
+        mesh: bool,
+        allow_fallback: bool,
+        first: usize,
+    ) -> bool {
         if !pipeline_matches_prepare(p.compute, p.mesh, p.fallback.is_some(), mesh, allow_fallback) {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
             return false;
@@ -3547,6 +3727,244 @@ impl State {
         drawn
     }
 
+    /// What the title has set now that a batched pass binds ([`Bound`]).
+    fn bound_now(&self) -> Bound {
+        Bound {
+            pipeline: self.pipeline,
+            heaps: self.heaps,
+            graphics: self.graphics.clone(),
+            compute: self.compute.clone(),
+            vertex: self.vertex,
+            index: self.index,
+        }
+    }
+
+    /// Puts back what the title had set ([`State::bound_now`]).
+    fn restore(&mut self, bound: &Bound) {
+        self.pipeline = bound.pipeline;
+        self.heaps = bound.heaps;
+        self.graphics.clone_from(&bound.graphics);
+        self.compute.clone_from(&bound.compute);
+        self.vertex = bound.vertex;
+        self.index = bound.index;
+    }
+
+    /// Whether a batch of indirect mesh passes is open ([`MeshBatch`]).
+    pub(crate) fn mesh_batch_open(&self) -> bool {
+        self.mesh_batch.is_some()
+    }
+
+    /// Whether an indirect execution of `kind` must close the open batch
+    /// first (false without one): all but an indirect mesh pass of a
+    /// pipeline that batches, while the batch has room.
+    pub(crate) fn mesh_batch_blocks(&self, kind: u32) -> bool {
+        const MESH: u32 = 10;
+        let Some(batch) = &self.mesh_batch else {
+            return false;
+        };
+        let joins = kind == MESH
+            && batch.passes.len() < mesh_batch_limit() as usize
+            && mesh_kept(self.pipeline)
+            && crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| {
+                !p.compute && p.mesh && p.fallback.as_ref().is_some_and(|f| mesh_batches(p, f))
+            });
+        !joins
+    }
+
+    /// The open batch, given up unrecorded (the title's list is reset).
+    pub(crate) fn drop_mesh_batch(&mut self) {
+        self.mesh_batch = None;
+    }
+
+    /// Ends the open batch ([`MeshBatch`]), if one is, in host list `list`
+    /// (the one its argument passes went into): every pass's program run
+    /// as compute, then every draw, each with what the title had set for its
+    /// pass; then what the title set since is back.
+    pub(crate) fn close_mesh_batch(&mut self, list: &HostList) {
+        let Some(batch) = self.mesh_batch.take() else {
+            return;
+        };
+        let (uav, argument, read) = (
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_INDEX_BUFFER,
+        );
+        let l = &list.list;
+        let to_arguments: Vec<_> = batch.commands.iter().map(|c| transition(c, uav, argument)).collect();
+        // SAFETY: an open list; the argument passes wrote the commands.
+        unsafe { l.ResourceBarrier(&to_arguments) };
+        let now = self.bound_now();
+        let mut ran = vec![false; batch.passes.len()];
+        mesh_stage(list, "batch compute");
+        for (pass, ran) in batch.passes.iter().zip(&mut ran) {
+            let Some(p) = pass.held.get() else { continue };
+            let (Some(f), false) = (&p.fallback, p.compute) else { continue };
+            let Some(signatures) = &f.signatures else { continue };
+            self.restore(&pass.bound);
+            if phase!("mf: bind compute", self.bind_as(list, p, &f.compute, &p.stages[..1], false, true)) {
+                *ran = true;
+                // SAFETY: an open list with the compute pass bound and the
+                // commands in INDIRECT_ARGUMENT.
+                unsafe {
+                    #[cfg(feature = "diagnostics")]
+                    list.note_op(|| self.op_text(format!("indirect mesh {} as compute (batched)", pass.records), false));
+                    l.ExecuteIndirect(&signatures.compute, pass.records, &pass.commands, pass.offset, None, 0);
+                }
+            }
+        }
+        mesh_stage(list, "batch databarrier");
+        // SAFETY: an open list and a live buffer.
+        unsafe { l.ResourceBarrier(&[transition(&batch.data, uav, read)]) };
+        mesh_stage(list, "batch draw");
+        let mut drew_any = false;
+        for (pass, &ran) in batch.passes.iter().zip(&ran) {
+            let Some(p) = pass.held.get().filter(|_| ran) else { continue };
+            let Some(signatures) = p.fallback.as_ref().and_then(|f| f.signatures.as_ref()) else { continue };
+            self.restore(&pass.bound);
+            if !phase!("mf: bind draw", self.prepare_with(list, p, false, true, true, 1)) {
+                continue;
+            }
+            drew_any = true;
+            self.mesh_scissor(list, true);
+            #[cfg(feature = "diagnostics")]
+            list.ran_indirect(p.pso.as_raw() as usize, &p.name, 10, pass.records, &self.user);
+            // SAFETY: an open list with the draw bound.
+            unsafe {
+                l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4)); // triangle list
+                if let Some(index) = &pass.index {
+                    l.IASetIndexBuffer(Some(index));
+                }
+                #[cfg(feature = "diagnostics")]
+                list.note_op(|| self.op_text(format!("indirect mesh {} drawn (batched)", pass.records), false));
+                l.ExecuteIndirect(
+                    &signatures.draw,
+                    pass.records,
+                    &pass.commands,
+                    pass.offset + u64::from(pass.draws),
+                    None,
+                    0,
+                );
+            }
+            self.drew(list, Some(p));
+            self.mesh_scissor(list, false);
+        }
+        self.restore(&now);
+        // Later draws keep the title's topology.
+        if drew_any && self.topology_set {
+            self.set_topology(list, self.topology);
+        }
+        // Back in UNORDERED_ACCESS, where the list's chunks rest.
+        let back: Vec<_> = std::iter::once(transition(&batch.data, read, uav))
+            .chain(batch.commands.iter().map(|c| transition(c, argument, uav)))
+            .collect();
+        mesh_stage(list, "batch backbarrier");
+        // SAFETY: an open list and live buffers.
+        unsafe { l.ResourceBarrier(&back) };
+        #[cfg(feature = "diagnostics")]
+        if crate::mesh_indirect::stages_on() {
+            list.note_end();
+        }
+        list.mesh_scratch_recycle();
+        MESH_BATCHED[1].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// [`State::indirect_mesh_fallback`] in a batch ([`MeshBatch`]), opened
+    /// here if none is: its argument pass into `list` now, its compute and
+    /// draw executions at the batch's end. `None` if no batch can be had
+    /// (the pass then runs on its own).
+    fn batched_mesh(
+        &mut self,
+        list: &HostList,
+        f: &crate::pipeline::host::MeshFallback,
+        convert: &crate::mesh_indirect::Convert,
+        (args, stride, records): (u64, u32, u32),
+        count: Option<u64>,
+        (draws, commands_len): (u32, u64),
+    ) -> Option<bool> {
+        let open = self.mesh_batch.is_some();
+        let Some(held) = crate::pipeline::held_pipeline(self.pipeline as This) else {
+            // (An open batch takes every pass: one it cannot take is dropped.)
+            return open.then_some(false);
+        };
+        let (common, uav) = (D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        let mut batch = match self.mesh_batch.take() {
+            Some(batch) => batch,
+            None => {
+                let data = list.mesh_scratch(crate::mesh_indirect::bytes(), ScratchPool::Data)?;
+                list.keep(&data.buffer);
+                if data.first {
+                    // SAFETY: an open list and a live buffer, in COMMON at
+                    // its first use in the list.
+                    unsafe { list.list.ResourceBarrier(&[transition(&data.buffer, common, uav)]) };
+                }
+                Box::new(MeshBatch {
+                    data: data.buffer,
+                    data_offset: data.offset,
+                    commands: Vec::new(),
+                    passes: Vec::new(),
+                })
+            }
+        };
+        let Some(commands) = list.mesh_scratch(commands_len, ScratchPool::Commands) else {
+            self.mesh_batch = Some(batch);
+            return Some(false);
+        };
+        list.keep(&commands.buffer);
+        if !batch.commands.contains(&commands.buffer) {
+            batch.commands.push(commands.buffer.clone());
+        }
+        let regions = crate::mesh_indirect::regions(&f.layout);
+        // SAFETY: the buffers live until the list is reset.
+        let (base, commands_gpu) = unsafe {
+            (
+                batch.data.GetGPUVirtualAddress() + batch.data_offset,
+                commands.buffer.GetGPUVirtualAddress() + commands.offset,
+            )
+        };
+        // After the earlier passes' writes of the shared header (the first
+        // one resets it).
+        let mut before = Vec::with_capacity(2);
+        if commands.first {
+            before.push(transition(&commands.buffer, common, uav));
+        }
+        if !batch.passes.is_empty() {
+            before.push(uav_barrier(&batch.data));
+        }
+        if !before.is_empty() {
+            // SAFETY: an open list and live buffers.
+            unsafe { list.list.ResourceBarrier(&before) };
+        }
+        let plan = crate::mesh_indirect::plan(
+            (records, stride, count.is_some()),
+            &f.layout,
+            &regions,
+            f.expanded,
+            base,
+            draws,
+            batch.passes.is_empty(),
+        );
+        mesh_stage(list, "convert");
+        phase!(
+            "mf: convert pass",
+            crate::mesh_indirect::record(&list.list, convert, &plan, args, count, commands_gpu, list.budget(), base)
+        );
+        // The pass replaced the compute root signature and pipeline.
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+        batch.passes.push(BatchedPass {
+            bound: self.bound_now(),
+            held,
+            commands: commands.buffer,
+            offset: commands.offset,
+            draws,
+            records,
+            index: (!f.expanded).then(|| crate::mesh_indirect::index_view(base, &regions)),
+        });
+        MESH_BATCHED[0].fetch_add(1, Ordering::Relaxed);
+        self.mesh_batch = Some(batch);
+        Some(true)
+    }
+
     /// An indirect mesh dispatch with a pipeline drawn without mesh shaders
     /// ([`crate::mesh_indirect`]): `records` clamped records `stride` bytes
     /// apart at host address `args` (and their count at `count`), in
@@ -3571,15 +3989,27 @@ impl State {
         let regions = crate::mesh_indirect::regions(&f.layout);
         let draws = (u64::from(records) * u64::from(COMPUTE_STRIDE)).next_multiple_of(256);
         let commands_len = draws + u64::from(records) * u64::from(draw_stride(f.expanded));
-        let (Ok(draws32), Ok(index_bytes)) =
-            (u32::try_from(draws), u32::try_from(regions.index_bytes))
-        else {
+        let Ok(draws32) = u32::try_from(draws) else {
             once!(
                 records,
                 "an indirect mesh dispatch too large for the fallback"
             );
             return false;
         };
+        // In a batch if one is open (the title's list closed it before any
+        // pass that may not join, `crate::list::flush_mesh`), or one can be.
+        if (self.mesh_batch.is_some() || (mesh_batch_limit() > 1 && mesh_batches(p, f)))
+            && let Some(ran) = self.batched_mesh(
+                list,
+                f,
+                convert,
+                (args, stride, records),
+                count,
+                (draws32, commands_len),
+            )
+        {
+            return ran;
+        }
         let (Some(data), Some(commands)) = phase!(
             "mf: scratch",
             (
@@ -3606,6 +4036,8 @@ impl State {
             f.expanded,
             base,
             draws32,
+            // Its own buffer: the stretches start after the header.
+            true,
         );
         let read =
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_INDEX_BUFFER;
@@ -3631,7 +4063,7 @@ impl State {
         mesh_stage(list, "convert");
         phase!(
             "mf: convert pass",
-            crate::mesh_indirect::record(l, convert, &plan, args, count, commands_gpu, list.budget())
+            crate::mesh_indirect::record(l, convert, &plan, args, count, commands_gpu, list.budget(), base)
         );
         mesh_stage(list, "argbarrier");
         // SAFETY: an open list and a live buffer.
@@ -3669,7 +4101,7 @@ impl State {
                 // words writable by shaders (as the argument pass's).
                 unsafe {
                     l.ResourceBarrier(&[uav_barrier(data_buffer)]);
-                    crate::mesh_indirect::record_live(l, live, &plan, args, count, base + regions.indices, notes);
+                    crate::mesh_indirect::record_live(l, live, &plan, args, count, base, notes);
                 }
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
@@ -3685,23 +4117,12 @@ impl State {
                 list.ran_indirect(p.pso.as_raw() as usize, &p.name, 10, records, &self.user);
                 // SAFETY: an open list with the draw bound.
                 unsafe {
-                    // t0 changes per command (the draw signature sets it);
-                    // t1 and t2 are the regions'.
-                    for (param, at) in f
-                        .inputs
-                        .into_iter()
-                        .zip([0, regions.indices, regions.prims])
-                        .skip(1)
-                    {
-                        l.SetGraphicsRootShaderResourceView(param, base + at);
-                    }
+                    // t0-t2 change per command (the draw signature sets
+                    // them: each record's stretch); indexed draws start at
+                    // their record's first index in the buffer's.
                     l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4)); // triangle list
                     if !f.expanded {
-                        l.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
-                            BufferLocation: base + regions.indices,
-                            SizeInBytes: index_bytes,
-                            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
-                        }));
+                        l.IASetIndexBuffer(Some(&crate::mesh_indirect::index_view(base, &regions)));
                     }
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("indirect mesh {records} drawn"), false));
@@ -5281,9 +5702,26 @@ fn pipeline_matches_prepare(
 #[cfg(test)]
 mod tests {
     use super::{
-        MeshDispatchRoute, State, batch_mode_of, mesh_dispatch_route, pipeline_matches_prepare,
-        staging_budget_per_frame,
+        MeshDispatchRoute, State, batch_mode_of, mesh_dispatch_route, next_mesh_batch_cap,
+        pipeline_matches_prepare, staging_budget_per_frame,
     };
+
+    /// Groups left out halve the batches (not twice in a quarter second,
+    /// down to 1: none); three clean seconds double them, up to the most.
+    #[test]
+    fn batches_shrink_where_groups_are_left_out_and_grow_back() {
+        let next = next_mesh_batch_cap;
+        assert_eq!(next(8, 8, (1000, 0), true), Some(4));
+        assert_eq!(next(4, 8, (1100, 1000), true), None, "too soon after the last change");
+        assert_eq!(next(4, 8, (1250, 1000), true), Some(2));
+        assert_eq!(next(1, 8, (9000, 0), true), None, "already off");
+        assert_eq!(next(64, 8, (1000, 0), true), Some(4), "the cap counts up to the most");
+        assert_eq!(next(2, 8, (3999, 1000), false), None, "not three clean seconds yet");
+        assert_eq!(next(2, 8, (4000, 1000), false), Some(4));
+        assert_eq!(next(1, 8, (4000, 1000), false), Some(2), "off comes back");
+        assert_eq!(next(8, 8, (9000, 0), false), None, "already the most");
+        assert_eq!(next(5, 8, (9000, 0), false), Some(8));
+    }
 
     #[test]
     fn the_batch_mode_follows_the_phase_and_a_list_keeps_its_own() {

@@ -7593,6 +7593,8 @@ impl HostList {
                 let (dispatch, dropped) = (words.add(5).read_volatile(), words.add(6).read_volatile());
                 MESH_GROUPS[2].fetch_max(u64::from(dispatch), Ordering::Relaxed);
                 MESH_GROUPS[3].fetch_add(u64::from(dropped), Ordering::Relaxed);
+                // Batches of passes that left groups out batch fewer.
+                crate::draw::mesh_batch_noted(all, dropped);
                 #[cfg(feature = "diagnostics")]
                 {
                     MESH_LIVE[0].fetch_add(u64::from(words.add(7).read_volatile()), Ordering::Relaxed);
@@ -9605,11 +9607,15 @@ impl Meter {
             let mesh_dropped = MESH_GROUPS[3].swap(0, Ordering::Relaxed) as f64 / frames;
             let refused = BUDGET_NOTES[0].swap(0, Ordering::Relaxed) as f64 / frames;
             let biggest = BUDGET_NOTES[1].swap(0, Ordering::Relaxed);
+            let [batched, batches] = crate::draw::take_mesh_batched().map(|n| n as f64 / frames);
             tracing::info!(
                 "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame; \
                  at most {mesh_dispatch} groups in one dispatch, {mesh_dropped:.0} groups per frame past the output buffer and not drawn \
-                 ({} MiB, VICTORY_MESH_INDIRECT_MB); {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22)",
-                crate::mesh_indirect::bytes() >> 20
+                 ({} MiB, VICTORY_MESH_INDIRECT_MB); {refused:.2} indirect records a frame ran empty for want of their list's budget (2^27), the largest cost of one {biggest} (0: under 2^22); \
+                 {batched:.1} passes a frame batched in {batches:.1} batches (VICTORY_MESH_BATCH, at most {}, now {} for groups left out)",
+                crate::mesh_indirect::bytes() >> 20,
+                crate::draw::mesh_batch_most(),
+                crate::draw::mesh_batch_limit()
             );
             #[cfg(feature = "diagnostics")]
             {

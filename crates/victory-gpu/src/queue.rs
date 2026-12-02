@@ -164,17 +164,12 @@ fn submit_cut(this: This, lists: &[This]) {
         let (taken, order) = crate::list::detach(&lists[..first]);
         host.execute_late(taken, order);
     } else if first > 0 {
-        let now: Vec<_> = lists[..first]
-            .iter()
-            .filter_map(|&l| crate::list::host_list(l))
-            .collect();
-        host.execute(&now);
         // They have run: their descriptor tables' slots are free again, as
         // on the path without cuts ([`execute`]). This path replaced that
         // one without the call, so the lists that run at once kept their
         // slots until the title's reset and the ring ran out as before
         // (run 45: 3,143 of 15,942 tables refused in one frame).
-        crate::list::tables_done(&lists[..first]);
+        run_now(host, &lists[..first]);
     }
     if first < lists.len() {
         let parts = crate::list::detach_parts(&lists[first..]);
@@ -204,6 +199,24 @@ fn submit_cut(this: This, lists: &[This]) {
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
     release_held(false);
+}
+
+/// Runs `lists` and waits for them; then their descriptor tables' slots are
+/// free again. A list split into parts ([`crate::list::part_here`]) runs
+/// them all, in order: its title list's host list is only the last.
+#[cfg(windows)]
+fn run_now(host: &crate::host::Host, lists: &[This]) {
+    if crate::list::any_parts(lists) {
+        let (taken, order) = crate::list::detach(lists);
+        let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| taken[i].host()).collect();
+        host.execute(&runs);
+        // Their tables' slots and upload memory go with what was taken.
+        crate::list::recycle(taken, &order);
+        return;
+    }
+    let now: Vec<_> = lists.iter().filter_map(|&l| crate::list::host_list(l)).collect();
+    host.execute(&now);
+    crate::list::tables_done(lists);
 }
 
 /// A submission to a queue that honours waits, list by list ([`split`]).
@@ -239,11 +252,15 @@ fn submit_split(this: This, lists: &[This]) {
         )
     });
     if cut > 0 {
-        let now: Vec<_> = lists[..cut]
-            .iter()
-            .filter_map(|&l| crate::list::host_list(l))
-            .collect();
-        host.execute(&now);
+        if crate::list::any_parts(&lists[..cut]) {
+            run_now(host, &lists[..cut]);
+        } else {
+            let now: Vec<_> = lists[..cut]
+                .iter()
+                .filter_map(|&l| crate::list::host_list(l))
+                .collect();
+            host.execute(&now);
+        }
     }
     if cut < lists.len() {
         static SEEN: AtomicU64 = AtomicU64::new(0);
@@ -626,12 +643,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         if kept {
             return;
         }
-        let host_lists: Vec<_> = lists
-            .iter()
-            .filter_map(|&l| crate::list::host_list(l))
-            .collect();
-        host.execute(&host_lists);
-        crate::list::tables_done(lists);
+        run_now(host, lists);
         // What the lists wrote at the bottom of the pipe may be a fence
         // another queue waits for.
         release_held(false);
@@ -1384,5 +1396,133 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         Written::GpuTimestamp.write(at[1..].as_mut_ptr().cast(), 8);
         assert!(at[1] > first);
+    }
+
+    /// A list split where nothing waits ([`crate::list::part_here`]), with a
+    /// host list recorded beside it run between its two parts, is run whole
+    /// by a plain submission, in that order: the part before the split puts
+    /// 7 in a buffer; the list beside copies it out and puts 9 there; the
+    /// part after copies that out. Out comes 7, 9 (0, 7 or 7, 7 if a part
+    /// were left out or ran out of order). And the list is whole again
+    /// after its reset: a second recording runs as one list.
+    #[cfg(windows)]
+    #[test]
+    fn a_list_split_without_waits_runs_its_parts_in_order() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let Some(host) = crate::host::host() else {
+            eprintln!("no host GPU; skipped");
+            return;
+        };
+        let buffer = |heap, state| {
+            let mut r: Option<ID3D12Resource> = None;
+            // SAFETY: a plain buffer creation.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: heap,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: 256,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: DXGI_FORMAT_UNKNOWN,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            ..Default::default()
+                        },
+                        state,
+                        None,
+                        &mut r,
+                    )
+                    .unwrap();
+            }
+            r.unwrap()
+        };
+        let source = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let middle = buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+        let out = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        // SAFETY: an upload buffer of 256 bytes, mapped while written.
+        unsafe {
+            let mut p = std::ptr::null_mut();
+            source.Map(0, None, Some(&mut p)).unwrap();
+            p.cast::<[u32; 2]>().write([7, 9]);
+            source.Unmap(0, None);
+        }
+        let (dest, read) = (D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(
+            crate::list::create_allocator(null, 0, &crate::list::ALLOCATOR_IIDS[0], &mut allocator),
+            S_OK
+        );
+        let mut list = null;
+        assert_eq!(
+            crate::list::create_list(null, 0, 0, allocator, null, &crate::list::LIST_IIDS[1], &mut list),
+            S_OK
+        );
+        let desc = QueueDesc {
+            kind: 0,
+            priority: 0,
+            flags: 0,
+            nodes: 0,
+        };
+        let mut q = null;
+        assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+        let read_out = || {
+            // SAFETY: a read-back buffer of 256 bytes; the submission was
+            // waited for.
+            unsafe {
+                let mut p = std::ptr::null_mut();
+                out.Map(0, None, Some(&mut p)).unwrap();
+                let v = p.cast::<[u32; 2]>().read();
+                out.Unmap(0, None);
+                v
+            }
+        };
+        let host_of = |l: This| crate::list::host_list(l).expect("a host list");
+        // SAFETY: open lists of ours and live buffers in the states named.
+        unsafe {
+            host_of(list).list.CopyBufferRegion(&middle, 0, &source, 0, 4);
+            let beside = host.new_list().unwrap();
+            beside.list.ResourceBarrier(&[crate::host::transition(&middle, dest, read)]);
+            beside.list.CopyBufferRegion(&out, 0, &middle, 0, 4);
+            beside.list.ResourceBarrier(&[crate::host::transition(&middle, read, dest)]);
+            beside.list.CopyBufferRegion(&middle, 0, &source, 4, 4);
+            beside.close();
+            assert!(crate::list::part_here(list, vec![beside]).is_ok());
+            assert!(!crate::list::cut_list(list), "no part waits");
+            assert!(crate::list::any_parts(&[list]));
+            let after = host_of(list);
+            after.list.ResourceBarrier(&[crate::host::transition(&middle, dest, read)]);
+            after.list.CopyBufferRegion(&out, 4, &middle, 0, 4);
+            after.list.ResourceBarrier(&[crate::host::transition(&middle, read, dest)]);
+            after.close();
+        }
+        execute(q, 1, &list);
+        assert_eq!(read_out(), [7, 9], "the three parts, in order");
+        assert!(!crate::list::any_parts(&[list]), "the submission took the parts");
+        // Recorded again after a reset: one host list, as before.
+        let reset = slot::<extern "system" fn(This, This, This) -> HRESULT>(list, 0x50);
+        assert_eq!(reset(list, allocator, null), S_OK);
+        // SAFETY: as above.
+        unsafe {
+            let again = host_of(list);
+            again.list.ResourceBarrier(&[crate::host::transition(&middle, dest, read)]);
+            again.list.CopyBufferRegion(&out, 0, &middle, 0, 4);
+            again.list.ResourceBarrier(&[crate::host::transition(&middle, read, dest)]);
+            again.close();
+        }
+        execute(q, 1, &list);
+        assert_eq!(read_out(), [9, 9], "the list recorded again runs");
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        for object in [list, allocator, q] {
+            assert_eq!(release(object), 0);
+        }
     }
 }
