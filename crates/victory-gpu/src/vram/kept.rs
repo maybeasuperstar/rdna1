@@ -65,6 +65,19 @@ pub(crate) struct Held {
     pub bytes: u64,
     /// A piece of a block of the pool (else a texture of its own).
     pub pooled: bool,
+    /// The block it is cut from, if it is cut from one (`vram::low` lowers a heap by its pieces).
+    pub block: Option<usize>,
+    /// Made level by level from the pool of tiles (its memory is not its own).
+    pub tiled: bool,
+}
+
+/// What the sweep learnt of one held texture from the flags the shaders store, for
+/// [`super::low`]: whether every slot that views it is cold, and the latest flag of any of them
+/// (tenths of a second; 0: never).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Cold {
+    pub cold: bool,
+    pub last_read: u32,
 }
 
 /// How a draw read the slots that view a texture, through a table, ever (the

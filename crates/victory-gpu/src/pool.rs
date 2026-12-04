@@ -313,11 +313,27 @@ struct Pool<B> {
     /// No new block is asked for before this time after one was refused
     /// ([`Pool::grow`]).
     retry_growth_at: u64,
+    /// Bytes of the blocks there are, kept where the ledger reads them without the pool's
+    /// lock (a gate asked under the lock read the count of the last unlocked look: the
+    /// blocks made since were missing from its quota).
+    mirror: Option<&'static AtomicU64>,
 }
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize, block: u64, cap: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, block, cap, capped: 0, created: 0, peak: 0, returned: 0, retry_growth_at: 0 }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, block, cap, capped: 0, created: 0, peak: 0, returned: 0, retry_growth_at: 0, mirror: None }
+    }
+
+    const fn mirrored(mut self, bytes: &'static AtomicU64) -> Pool<B> {
+        self.mirror = Some(bytes);
+        self
+    }
+
+    /// Says the bytes of the blocks now.
+    fn sync(&self) {
+        if let Some(m) = self.mirror {
+            m.store(self.blocks() as u64 * self.block, Ordering::Relaxed);
+        }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -419,6 +435,7 @@ impl<B: Clone> Pool<B> {
             Some(Block { memory, free: Ranges::new(self.block), used_to: 0, held: 0, draining: false, made, since: crate::host::now_ms() });
         self.created += 1;
         self.peak = self.peak.max(self.blocks());
+        self.sync();
         i
     }
 
@@ -497,6 +514,7 @@ impl<B: Clone> Pool<B> {
                 }
             }
             self.returned += returned;
+            self.sync();
         }
     }
 
@@ -526,7 +544,9 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: std::sync::LazyLock<Mutex<Pool<ID3D12Heap>>> =
-    std::sync::LazyLock::new(|| Mutex::new(Pool::new(TEXTURE_KEPT, texture_block(), usize::MAX)));
+    std::sync::LazyLock::new(|| Mutex::new(Pool::new(TEXTURE_KEPT, texture_block(), usize::MAX).mirrored(&TEXTURE_BLOCKS_BYTES)));
+/// Bytes of the texture blocks made (the free part of them included), by [`Pool::sync`].
+static TEXTURE_BLOCKS_BYTES: AtomicU64 = AtomicU64::new(0);
 static STAGING: std::sync::LazyLock<Mutex<Pool<Upload>>> =
     std::sync::LazyLock::new(|| Mutex::new(Pool::new(STAGING_KEPT, STAGING_BLOCK, staging_most())));
 
@@ -580,17 +600,23 @@ fn room_for_block(bytes: u64) -> bool {
     }
     // A slot the card reads, admitted past the soft cap by `VICTORY_READ_HOT_ADMIT` ([`HotScope`]),
     // may have its block up to the hard cap (the quota below still applies).
-    let past_soft = sample.used.saturating_add(bytes) >= budget::soft_cap(sample.budget);
+    // (The use is the look's plus what the ledger gained since: N blocks asked for between two
+    // looks stop at the cap, and not at the Nth past it.)
+    let used = budget::effective_used(sample);
+    let past_soft = used.saturating_add(bytes) >= budget::soft_cap(sample.budget);
     if past_soft {
-        if !HOT_ADMIT.get() || sample.used.saturating_add(bytes) >= budget::hard_cap(sample.budget) {
+        if !HOT_ADMIT.get() || used.saturating_add(bytes) >= budget::hard_cap(sample.budget) {
+            if sample.used.saturating_add(bytes) < budget::soft_cap(sample.budget) {
+                budget::note_refused_by_pending();
+            }
             return false;
         }
         crate::vram::read_stage::HOT_ADMIT[crate::vram::read_stage::BLOCKS].fetch_add(1, Ordering::Relaxed);
     }
     // And the textures there are (blocks and those made on their own, the
     // zombies among them) with it stay within the quota, which falls as the
-    // targets grow ([`budget::tex_quota`]). (Asked under the pool's lock: the
-    // ledger reads the pool's size by `try_lock` and gets the last one.)
+    // targets grow ([`budget::tex_quota`]). (Asked under the pool's lock: the ledger reads the
+    // pool's size from an atomic the pool keeps up to date, [`blocks_bytes`].)
     ledger::snapshot().textures().saturating_add(bytes) <= budget::tex_quota(sample)
 }
 
@@ -612,21 +638,9 @@ pub(crate) fn held_bytes() -> u64 {
 
 /// Bytes of the texture blocks made (the free part of them included).
 pub(crate) fn blocks_bytes() -> u64 {
-    // The ledger reads this from anywhere (even under other locks): a pool
-    // busy being changed gives the last count rather than a wait.
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    match TEXTURES.try_lock() {
-        Ok(pool) => {
-            let bytes = pool.blocks() as u64 * pool.block;
-            LAST.store(bytes, Ordering::Relaxed);
-            bytes
-        }
-        Err(std::sync::TryLockError::Poisoned(e)) => {
-            let pool = e.into_inner();
-            pool.blocks() as u64 * pool.block
-        }
-        Err(std::sync::TryLockError::WouldBlock) => LAST.load(Ordering::Relaxed),
-    }
+    // The ledger reads this from anywhere (even under the pool's own lock, as a gate for a
+    // new block does): the pool says its size where it changes ([`Pool::sync`]).
+    TEXTURE_BLOCKS_BYTES.load(Ordering::Relaxed)
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
@@ -676,6 +690,23 @@ pub(crate) fn has_free_piece() -> bool {
 /// block let go).
 pub(crate) fn blocks_held() -> Vec<u32> {
     lock(&TEXTURES).blocks.iter().map(|b| b.as_ref().map_or(0, |b| b.held)).collect()
+}
+
+/// The address of each block's heap, by block number (0 for a block let go): `vram::low` knows a
+/// block by it, for a place used again by another block is another heap.
+pub(crate) fn heap_ptrs() -> Vec<usize> {
+    lock(&TEXTURES).blocks.iter().map(|b| b.as_ref().map_or(0, |b| b.memory.as_raw() as usize)).collect()
+}
+
+/// A reference to the heap of block `block`, if there is one: for a priority, which the caller
+/// sets after it let go of every lock (the reference is let go with it).
+pub(crate) fn heap_of(block: usize) -> Option<ID3D12Heap> {
+    lock(&TEXTURES).blocks.get(block)?.as_ref().map(|b| b.memory.clone())
+}
+
+/// Bytes of a block of textures.
+pub(crate) fn block_bytes() -> u64 {
+    lock(&TEXTURES).block
 }
 
 /// The block `texture` is cut from, if it is cut from one.
@@ -1111,6 +1142,22 @@ mod tests {
         pool.give_at(held, REST, 0);
         pool.reclaim(2 * REST, 0, true);
         assert_eq!(pool.blocks(), 0);
+    }
+
+    /// The pool says its bytes where they change, so a gate asked under its lock (the ledger
+    /// cannot take the lock) sees the block made a moment ago, and the one let go.
+    #[test]
+    fn the_mirror_follows_the_blocks_made_and_let_go() {
+        static BYTES: AtomicU64 = AtomicU64::new(0);
+        let mut pool: Pool<u32> = Pool::new(0, 1 << 20, usize::MAX).mirrored(&BYTES);
+        let (a, _, _) = pool.take(1 << 19, 1, 0, || Some(1)).unwrap();
+        assert_eq!(BYTES.load(Ordering::Relaxed), 1 << 20);
+        let (_b, _, _) = pool.take(1 << 19, 1, 0, || Some(2)).unwrap();
+        let (_c, _, _) = pool.take(1 << 19, 1, 0, || Some(3)).unwrap();
+        assert_eq!(BYTES.load(Ordering::Relaxed), 2 << 20, "the third piece made a second block");
+        pool.give_at(a, 0, 0);
+        pool.reclaim(10 * REST, 0, true);
+        assert_eq!(BYTES.load(Ordering::Relaxed), pool.blocks() as u64 * (1 << 20));
     }
 
     #[test]

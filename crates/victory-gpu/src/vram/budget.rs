@@ -83,15 +83,56 @@ pub(crate) struct Sample {
     pub(crate) used: u64,
     pub(crate) shared_budget: u64,
     pub(crate) shared_used: u64,
+    /// What the ledger held when the system was asked (`None`: not known, as in a
+    /// sample made by hand). `used` knows nothing of what was made after.
+    pub(crate) ledger: Option<u64>,
 }
 
 impl Sample {
     fn of(video: [u64; 4]) -> Self {
-        Self { budget: video[0], used: video[1], shared_budget: video[2], shared_used: video[3] }
+        Self { budget: video[0], used: video[1], shared_budget: video[2], shared_used: video[3], ledger: None }
+    }
+
+    /// What the ledger gained since the look (a block of the pool, a texture, a copy
+    /// admitted by a gate after it): the system's `used` has not seen it yet. Never
+    /// negative: what was let go since is not credited until the next look (the
+    /// gates err toward refusing).
+    pub(crate) fn pending(&self) -> u64 {
+        self.pending_at(ledger::snapshot().total())
+    }
+
+    fn pending_at(&self, ledger_now: u64) -> u64 {
+        self.ledger.map_or(0, |at| ledger_now.saturating_sub(at))
     }
 }
 
+/// The card's use as every gate of admission reads it: the system's `used` at the look
+/// plus what the ledger gained since (`pending`). Counts the most `pending` seen.
+pub(crate) fn effective_used(sample: Sample) -> u64 {
+    let pending = sample.pending();
+    PENDING_MAX.fetch_max(pending, Relaxed);
+    sample.used.saturating_add(pending)
+}
+
+/// A gate refused what the sample's own `used` would have admitted.
+pub(crate) fn note_refused_by_pending() {
+    REFUSED_BY_PENDING.fetch_add(1, Relaxed);
+}
+
+/// For the log: gate refusals by what was admitted after the sample, and the most bytes of
+/// that a gate saw.
+pub(crate) fn pending_stats() -> (u64, u64) {
+    (REFUSED_BY_PENDING.load(Relaxed), PENDING_MAX.load(Relaxed))
+}
+
 static SAMPLE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// The ledger's total when `SAMPLE` was taken (`NO_LEDGER`: none yet).
+static SAMPLE_LEDGER: AtomicU64 = AtomicU64::new(NO_LEDGER);
+const NO_LEDGER: u64 = u64::MAX;
+/// Gate refusals that the sample's own `used` would have admitted, and the most bytes
+/// admitted after a sample that a gate counted (`pending`).
+static REFUSED_BY_PENDING: AtomicU64 = AtomicU64::new(0);
+static PENDING_MAX: AtomicU64 = AtomicU64::new(0);
 static STATE: AtomicU8 = AtomicU8::new(0);
 /// Milliseconds ([`crate::host::now_ms`], from 1) of the last sample.
 static LAST_MS: AtomicU64 = AtomicU64::new(0);
@@ -109,6 +150,7 @@ pub(crate) fn sample() -> Sample {
         used: SAMPLE[1].load(Relaxed),
         shared_budget: SAMPLE[2].load(Relaxed),
         shared_used: SAMPLE[3].load(Relaxed),
+        ledger: Some(SAMPLE_LEDGER.load(Relaxed)).filter(|&l| l != NO_LEDGER),
     }
 }
 
@@ -119,16 +161,18 @@ pub(crate) fn observe(video: Option<[u64; 4]>) -> Sample {
     let Some(video) = video else {
         return sample();
     };
-    let now = Sample::of(video);
+    let mut now = Sample::of(video);
+    let snapshot = ledger::snapshot();
+    now.ledger = Some(snapshot.total());
     for (cell, v) in SAMPLE.iter().zip(video) {
         cell.store(v, Relaxed);
     }
+    SAMPLE_LEDGER.store(snapshot.total(), Relaxed);
     LAST_MS.store(crate::host::now_ms().max(1), Relaxed);
     let prev = VramState::from_u8(STATE.load(Relaxed));
     let next = next_state(prev, now.used, now.budget);
     if next != prev && STATE.compare_exchange(prev as u8, next as u8, Relaxed, Relaxed).is_ok() {
         CHANGES.fetch_add(1, Relaxed);
-        let snapshot = ledger::snapshot();
         tracing::info!(
             from = ?prev,
             to = ?next,
@@ -250,7 +294,9 @@ pub(crate) fn floors() -> Option<Floors> {
 /// 512 MiB ceiling hid two thirds of it from [`tex_quota`].)
 pub(crate) fn driver_slack(sample: Sample, l: &ledger::Snapshot) -> u64 {
     const MOST: u64 = 1536 << 20;
-    sample.used.saturating_sub(l.total()).min(MOST)
+    // (Against what the ledger held when the system was asked: with the ledger of now, a
+    // block admitted since would shrink the slack by its size and widen the quota by it.)
+    sample.used.saturating_sub(sample.ledger.unwrap_or_else(|| l.total())).min(MOST)
 }
 
 /// Whether one more host copy of a texture the title fills may be made:
@@ -274,7 +320,24 @@ pub(crate) fn admit_texture(sample: Sample, bytes: u64) -> bool {
     // most, where they differed by 4 GiB with the blocks of 64 MiB.)
     let used = sample.used.saturating_sub(free);
     let held = l.textures().saturating_sub(free);
-    admits(state, sample.budget, used, held, bytes, tex_quota(sample))
+    let pending = sample.pending_at(l.total());
+    PENDING_MAX.fetch_max(pending, Relaxed);
+    gate(state, sample.budget, used, pending, held, bytes, tex_quota(sample))
+}
+
+/// [`admits`] with what was admitted since the look: the card's use is `used` plus `pending`
+/// (the system's number is one look a frame old, and a gate that did not count what the
+/// others let in after it passed N blocks at once: the pool went from 39 to 80 blocks in
+/// 30 s, `Normal` to `Critical` in one frame). The state is the worse of the look's and what
+/// that use makes it. A refusal the look alone would not make is counted.
+fn gate(state: VramState, budget: u64, used: u64, pending: u64, held: u64, bytes: u64, quota: u64) -> bool {
+    let now = used.saturating_add(pending);
+    let state_now = state.max(next_state(state, now, budget));
+    let admitted = admits(state_now, budget, now, held, bytes, quota);
+    if !admitted && admits(state, budget, used, held, bytes, quota) {
+        note_refused_by_pending();
+    }
+    admitted
 }
 
 /// [`admit_texture`]'s rule, by its numbers: `used` the card's use and `held`
@@ -313,7 +376,11 @@ pub(crate) fn admit_hot_texture(sample: Sample, extra: u64, bytes: u64) -> Optio
     let state = VramState::from_u8(STATE.load(Relaxed));
     let l = ledger::snapshot();
     let free = crate::pool::texture_room();
-    let used = sample.used.saturating_sub(free).saturating_add(extra);
+    // (What was admitted since the look, by this pass or by others: the larger of the two,
+    // for what the pass admitted is in the ledger's too.)
+    let pending = sample.pending_at(l.total());
+    PENDING_MAX.fetch_max(pending, Relaxed);
+    let used = sample.used.saturating_sub(free).saturating_add(extra.max(pending));
     let held = l.textures().saturating_sub(free).saturating_add(extra);
     admits_hot(state, sample.budget, used, held, bytes, tex_quota(sample)).then_some(used.saturating_add(bytes))
 }
@@ -328,7 +395,13 @@ pub(crate) fn admit_frame_buffer(sample: Sample, size: u64) -> bool {
     if VramState::from_u8(STATE.load(Relaxed)) == VramState::Critical {
         return false;
     }
-    sample.used.saturating_add(size) < hard_cap(sample.budget)
+    let (used, pending) = (sample.used, sample.pending());
+    PENDING_MAX.fetch_max(pending, Relaxed);
+    let admitted = used.saturating_add(pending).saturating_add(size) < hard_cap(sample.budget);
+    if !admitted && used.saturating_add(size) < hard_cap(sample.budget) {
+        note_refused_by_pending();
+    }
+    admitted
 }
 
 /// How long host copies of textures the title fills must have been idle to be
@@ -560,6 +633,52 @@ mod tests {
         assert!(admit_frame_buffer(none, 1 << 40));
         assert!(admit_texture(none, 1 << 40));
         assert_eq!(tex_quota(none), u64::MAX);
+    }
+
+    /// N admissions one after another with no new look at the card stop at the soft cap (the
+    /// one that crosses it is the last): what each admitted is `pending` to the next.
+    #[test]
+    fn admissions_without_a_new_sample_stop_at_the_soft_cap() {
+        let before = pending_stats().0;
+        let sample = Sample { budget: B, used: 700, ledger: Some(700), ..Sample::default() };
+        let (mut ledger_now, mut admitted) = (700u64, 0u64);
+        for _ in 0..100 {
+            if !gate(VramState::Normal, B, sample.used, sample.pending_at(ledger_now), 300, 10, u64::MAX) {
+                break;
+            }
+            ledger_now += 10;
+            admitted += 1;
+        }
+        // 700 + 10 n: the use reaches 920 with the 22nd and the 23rd is refused (at most one
+        // admission past the cap).
+        assert_eq!(admitted, 22);
+        assert!(sample.used + admitted * 10 >= soft_cap(B) && sample.used + (admitted - 1) * 10 < soft_cap(B));
+        // The look's own number would have admitted every one of the hundred.
+        assert!(admits(VramState::Normal, B, sample.used, 300, 10, u64::MAX));
+        assert!(pending_stats().0 > before, "the refusal is counted");
+        // With a new look (the ledger as it was then) the count starts again.
+        let again = Sample { ledger: Some(ledger_now), used: 930, ..sample };
+        assert_eq!(again.pending_at(ledger_now), 0);
+    }
+
+    /// What the ledger lost since the look is not credited (never a negative `pending`), and a
+    /// sample made by hand knows no ledger.
+    #[test]
+    fn pending_is_what_the_ledger_gained_and_never_less() {
+        let s = Sample { budget: B, used: 500, ledger: Some(400), ..Sample::default() };
+        assert_eq!((s.pending_at(450), s.pending_at(400), s.pending_at(100)), (50, 0, 0));
+        assert_eq!(Sample::default().pending_at(1 << 40), 0);
+    }
+
+    /// The driver's slack is `used` less the ledger *of the look*: with the ledger of now a
+    /// block admitted since would shrink it, and the quota would grow by what the block took.
+    #[test]
+    fn the_slack_is_read_against_the_ledger_of_the_look() {
+        let l = ledger::Snapshot::of([100, 100, 100, 100, 100, 100]); // 600 now
+        let s = Sample { budget: B, used: 700, ledger: Some(500), ..Sample::default() };
+        assert_eq!(driver_slack(s, &l), 200);
+        let by_hand = Sample { ledger: None, ..s };
+        assert_eq!(driver_slack(by_hand, &l), 100);
     }
 
     #[test]

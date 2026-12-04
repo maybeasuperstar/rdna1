@@ -2235,6 +2235,8 @@ pub(crate) fn let_go_idle() {
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let all = textures();
+    // The idle textures only slots hold, as `vram::low` sees them (it plans at the end).
+    let mut low_cands: Vec<crate::vram::low::Cand> = Vec::new();
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     if most != u64::MAX {
@@ -2247,7 +2249,7 @@ pub(crate) fn let_go_idle() {
             }
         }
         by_age.sort_unstable();
-        clean_kept(&by_age, idle_ms);
+        low_cands = clean_kept(&by_age, idle_ms);
     }
     // With a limit and the pool of blocks on (the card is `Tight` or
     // `Critical`): a texture cut from a block lowers the card's use only when
@@ -2430,6 +2432,73 @@ pub(crate) fn let_go_idle() {
             )
         });
     }
+    // The priorities: decided and resolved here (the table's lock is still held, as the
+    // title texture's address is only good under it), told to the system after it is let go.
+    let batch = low_batch(&all, &low_cands);
+    drop(all);
+    crate::vram::residency::set_many(&batch);
+}
+
+/// What [`crate::vram::low`] makes of this look: with `VICTORY_READ_LOW` on and the card
+/// `Tight` or `Critical` the textures no shader read for the cold time are low, and what was
+/// low and no longer is goes back to normal (also when the card is `Normal` again or the
+/// switch is off). Returns the priorities to set, each with the object it is of.
+#[cfg(windows)]
+fn low_batch(
+    all: &std::collections::BTreeSet<usize>,
+    cands: &[crate::vram::low::Cand],
+) -> Vec<(windows::Win32::Graphics::Direct3D12::ID3D12Pageable, crate::vram::residency::Priority)> {
+    use crate::vram::budget::{self, VramState};
+    use crate::vram::residency::Priority;
+    use crate::vram::{kept, low};
+    use windows::Win32::Graphics::Direct3D12::ID3D12Pageable;
+    use windows::core::Interface;
+    let active = low::enabled() && budget::state_now() >= VramState::Tight;
+    if !active && !low::any_low() {
+        return Vec::new();
+    }
+    let heaps = crate::pool::heap_ptrs();
+    let held_in = crate::pool::blocks_held();
+    let plan = low::plan(
+        cands,
+        &low::Inputs {
+            active,
+            ram_critical: crate::host::shared_pressure::critical(),
+            max_bytes: low::max_bytes(),
+            now_tenths: kept::coarse_tenths(),
+            block_bytes: crate::pool::block_bytes(),
+            held_in: &held_in,
+            heaps: &heaps,
+        },
+    );
+    let mut batch: Vec<(ID3D12Pageable, Priority)> = Vec::new();
+    let resource = |at: usize| -> Option<ID3D12Pageable> {
+        if !all.contains(&at) {
+            return None;
+        }
+        // SAFETY: a texture leaves the table before it is freed, under the lock held by the caller.
+        let r = unsafe { &*(at as *const Resource) };
+        let made = r.host.made.try_lock().ok()?;
+        let (host, _) = made.as_ref()?;
+        host.texture.cast::<ID3D12Pageable>().ok()
+    };
+    for (list, priority) in [(&plan.normal_resources, Priority::Normal), (&plan.low_resources, Priority::Cold)] {
+        for &at in list {
+            match resource(at) {
+                Some(p) => batch.push((p, priority)),
+                None if priority == Priority::Cold => low::forget_resource(at),
+                None => {}
+            }
+        }
+    }
+    for (list, priority) in [(&plan.normal_blocks, Priority::Normal), (&plan.low_blocks, Priority::Cold)] {
+        for &block in list {
+            if let Some(heap) = crate::pool::heap_of(block).and_then(|h| h.cast::<ID3D12Pageable>().ok()) {
+                batch.push((heap, priority));
+            }
+        }
+    }
+    batch
 }
 
 /// The idle textures (`by_age`, oldest first) whose host copy only slots hold,
@@ -2439,7 +2508,7 @@ pub(crate) fn let_go_idle() {
 /// ([`crate::descriptor::host::HostHeap::clean_held`]): once nothing else
 /// names the resource, the next look lets the host copy go.
 #[cfg(windows)]
-fn clean_kept(by_age: &[(u64, usize)], idle_ms: u64) {
+fn clean_kept(by_age: &[(u64, usize)], idle_ms: u64) -> Vec<crate::vram::low::Cand> {
     use crate::vram::kept;
     const IDLE_FRAMES: u64 = 4;
     let mut held: Vec<kept::Held> = Vec::new();
@@ -2465,6 +2534,8 @@ fn clean_kept(by_age: &[(u64, usize)], idle_ms: u64) {
                 start: r.data() as u64,
                 bytes: host.bytes,
                 pooled: crate::pool::block_of(&host.texture).is_some(),
+                block: crate::pool::block_of(&host.texture),
+                tiled: host.tiled.is_some(),
             });
         } else {
             // (No index of slots names a texture that is not a placed one.)
@@ -2473,7 +2544,9 @@ fn clean_kept(by_age: &[(u64, usize)], idle_ms: u64) {
     }
     let clean = (kept::on() || crate::vram::read_stage::clean_active())
         && crate::vram::budget::state_now() == crate::vram::budget::VramState::Critical;
-    let mut pass = crate::descriptor::with_view_heap(|heap| heap.clean_held(&held, clean, kept::PASS_TEXTURES)).unwrap_or_default();
+    let mut cold: Vec<kept::Cold> = Vec::with_capacity(held.len());
+    let mut pass =
+        crate::descriptor::with_view_heap(|heap| heap.clean_held(&held, clean, kept::PASS_TEXTURES, &mut cold)).unwrap_or_default();
     pass.unindexed.count += unindexed.count;
     pass.unindexed.bytes += unindexed.bytes;
     // What the detector would have let go, whatever the stage (the simulation).
@@ -2481,6 +2554,18 @@ fn clean_kept(by_age: &[(u64, usize)], idle_ms: u64) {
         crate::vram::read_stage::note_would_clean(pass.would.count, pass.would_slots, pass.would.bytes);
     }
     kept::note_pass(&pass);
+    // (No view heap, or a sampler heap: nothing is known of the flags, none is cold.)
+    held.iter()
+        .zip(&cold)
+        .map(|(h, c)| crate::vram::low::Cand {
+            at: h.at,
+            block: h.block,
+            tiled: h.tiled,
+            bytes: h.bytes,
+            cold: c.cold,
+            last_read: c.last_read,
+        })
+        .collect()
 }
 
 /// Whether the pool's block drain runs in [`let_go_idle`]

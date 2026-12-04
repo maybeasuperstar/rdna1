@@ -2479,6 +2479,7 @@ impl HostHeap {
         held: &[crate::vram::kept::Held],
         clean: bool,
         limit: usize,
+        cold_out: &mut Vec<crate::vram::kept::Cold>,
     ) -> crate::vram::kept::Pass {
         let mut pass = crate::vram::kept::Pass::default();
         if self.sampler {
@@ -2555,6 +2556,11 @@ impl HostHeap {
         let mut changed = false;
         for (i, h) in held.iter().enumerate() {
             let waits = || reads[i].1.is_some_and(|ms| ms < QUIET_MS) || slots_of[i].iter().any(|s| pending.contains(s) || queued.contains(s));
+            // What `vram::low` reads: cold by the card, and the latest flag of any slot.
+            cold_out.push(crate::vram::kept::Cold {
+                cold: by_card(i) && !waits(),
+                last_read: gpu.map_or(0, |t| slots_of[i].iter().map(|&s| t.read_at(s)).max().unwrap_or(0)),
+            });
             // The tally of the old classes, as before.
             if slots_of[i].is_empty() {
                 pass.unindexed.add(h.bytes);

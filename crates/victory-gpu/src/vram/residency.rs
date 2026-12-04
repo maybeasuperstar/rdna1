@@ -23,9 +23,7 @@ use windows::core::Interface;
 /// How much the system should avoid paging a resource out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Priority {
-    /// Textures nothing has used lately (nothing tracks which yet: the
-    /// system's own default, normal, serves until something does).
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Textures the card has not read for the cold time (`low`: the read detector says which).
     Cold,
     /// Frame buffers, scratch, textures in use.
     Normal,
@@ -49,17 +47,19 @@ fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_VRAM_PRIORITY").is_none_or(|v| v != "0"))
 }
 
+/// The device's `ID3D12Device1`, if there is one and the priorities are on.
+fn device() -> Option<&'static ID3D12Device1> {
+    if !on() {
+        return None;
+    }
+    static DEVICE: std::sync::OnceLock<Option<ID3D12Device1>> = std::sync::OnceLock::new();
+    DEVICE.get_or_init(|| crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok())).as_ref()
+}
+
 /// Sets the residency priority of `object` (a resource or a heap). Nothing
 /// happens without `ID3D12Device1` or with the switch off.
 pub(crate) fn set(object: &impl Interface, priority: Priority) {
-    if !on() {
-        return;
-    }
-    static DEVICE: std::sync::OnceLock<Option<ID3D12Device1>> = std::sync::OnceLock::new();
-    let Some(device) = DEVICE
-        .get_or_init(|| crate::host::host().and_then(|h| h.device.cast::<ID3D12Device1>().ok()))
-        .as_ref()
-    else {
+    let Some(device) = device() else {
         return;
     };
     let Ok(pageable) = object.cast::<ID3D12Pageable>() else {
@@ -70,10 +70,35 @@ pub(crate) fn set(object: &impl Interface, priority: Priority) {
     // SAFETY: one live object and one priority, both ours for the call.
     let set = unsafe { device.SetResidencyPriority(1, &raw const pageable, &raw const value) };
     if let Err(e) = set {
-        // (Said once: a driver that refuses refuses every time.)
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| tracing::warn!(error = %e, "residency priorities are refused; the system pages blindly"));
+        said_refused(&e);
     }
+}
+
+/// Sets the priority of each object in one call (a resource or a heap each), and says how
+/// long it took (microseconds, `vram::low`). Not for the relay or under a lock of the host:
+/// the call goes to the driver.
+pub(crate) fn set_many(items: &[(ID3D12Pageable, Priority)]) {
+    if items.is_empty() {
+        return;
+    }
+    let Some(device) = device() else {
+        return;
+    };
+    let objects: Vec<Option<ID3D12Pageable>> = items.iter().map(|(o, _)| Some(o.clone())).collect();
+    let values: Vec<D3D12_RESIDENCY_PRIORITY> = items.iter().map(|(_, p)| p.value()).collect();
+    let began = std::time::Instant::now();
+    // SAFETY: the two arrays have one live object and one priority each, ours for the call.
+    let set = unsafe { device.SetResidencyPriority(objects.len() as u32, objects.as_ptr(), values.as_ptr()) };
+    super::low::note_set(began.elapsed().as_micros() as u64, items.len());
+    if let Err(e) = set {
+        said_refused(&e);
+    }
+}
+
+fn said_refused(e: &windows::core::Error) {
+    // (Said once: a driver that refuses refuses every time.)
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::warn!(error = %e, "residency priorities are refused; the system pages blindly"));
 }
 
 /// The three steps before a resource may be evicted: no host list's

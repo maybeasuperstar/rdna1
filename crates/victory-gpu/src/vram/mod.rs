@@ -26,6 +26,7 @@ pub(crate) mod budget;
 pub(crate) mod data_slots;
 pub(crate) mod frame_ring;
 pub(crate) mod kept;
+pub(crate) mod low;
 pub(crate) mod ledger;
 pub(crate) mod origins;
 pub(crate) mod read_stage;
@@ -85,6 +86,7 @@ pub(crate) fn report(now_ms: u64) {
     let l = ledger::snapshot();
     let mb = |bytes: u64| bytes >> 20;
     let [data, commands, copies, batch] = frame_ring::stats();
+    let pending = budget::pending_stats();
     tracing::info!(
         state = ?budget::state_now(),
         used_mb = mb(sample.used),
@@ -106,6 +108,8 @@ pub(crate) fn report(now_ms: u64) {
         ring_batch = ?batch,
         data_slots = data_slots::on(),
         quota_floors = ?budget::floors().map(|f| (f.targets >> 20, f.frame_buffers >> 20, f.slack >> 20)),
+        admissions_refused_by_pending = pending.0,
+        pending_mb_max = mb(pending.1),
         "card memory ledger (rings: regions given, requests refused, most bytes in use)"
     );
     report_rings();
@@ -161,6 +165,7 @@ fn report_reads(now_ms: u64) {
     let s = sim();
     let k = kept::report();
     let u = crate::pipeline::untracked_report(8);
+    let low = low::report();
     let top: Vec<String> = u.top.iter().map(|(hash, stage, binds, safe)| format!("{hash}.{stage}={binds}/{safe}")).collect();
     let [unknown, variant, hole_safe, hole_unsafe, hole_other] = u.classes;
     tracing::info!(
@@ -206,9 +211,42 @@ fn report_reads(now_ms: u64) {
         hot_admit_blocks_past_soft_cap = read_stage::HOT_ADMIT[read_stage::BLOCKS].load(std::sync::atomic::Ordering::Relaxed),
         hot_admit_used_max_mb = read_stage::HOT_ADMIT[read_stage::USED_MAX_MB].load(std::sync::atomic::Ordering::Relaxed),
         hot_admit_refused_by_hard_cap = read_stage::HOT_ADMIT[read_stage::REFUSED_HARD].load(std::sync::atomic::Ordering::Relaxed),
+        low_on = low.on,
+        low_resources = low.resources,
+        low_mb = low.resource_bytes >> 20,
+        low_blocks = low.blocks,
+        low_blocks_mb = low.block_bytes >> 20,
+        low_made = low.made,
+        low_back_to_normal = low.back_to_normal,
+        low_then_read = low.then_read,
+        low_refused_by_ceiling = low.capped,
+        set_priority_us = low.set_us,
+        set_priority_max_us = low.set_max_us,
+        set_priority_calls = low.set_calls,
+        set_priority_objects = low.set_objects,
+        non_local_used_mb = budget::sample().shared_used >> 20,
+        process_private_mb = process_private_mb(),
         uptime_s = now_ms / 1000,
-        "texture reads (flags by index; sim: what stage 3 would clean, gate closed)"
+        "texture reads (flags by index; sim: what stage 3 would clean, gate closed; low_*: VICTORY_READ_LOW)"
     );
+}
+
+/// The process's private committed bytes, in MiB (the zone of `#126`: over 16 GB the maps and unmaps
+/// slow down by a factor of 100).
+fn process_private_mb() -> u64 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+        // SAFETY: our own process and a sized structure.
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+        (c.PagefileUsage as u64) >> 20
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
 }
 
 /// The pools of blocks of textures (the card's memory) and of their staging
