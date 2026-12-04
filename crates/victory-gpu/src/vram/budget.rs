@@ -1,0 +1,392 @@
+//! The card's budget as the system gives it, and the one state every
+//! regulator reads (replaces `resource::over_cap`'s percent bands,
+//! `host::vram_keep`, `pool::spares` and the VRAM half of
+//! `host::shared_pressure`).
+//!
+//! The system moves this process's budget while the title runs (it fell from
+//! 11,242 MB to some 10,300 MB with the first world frame in runs 179 to
+//! 185), so the number is sampled again whenever the system says it changed
+//! ([`refresh_if_due`] waits on the event
+//! `RegisterVideoMemoryBudgetChangeNotificationEvent` signals) and at least
+//! every [`REFRESH_MS`].
+//!
+//! The state has hysteresis, so a use near a threshold does not toggle the
+//! policy of every reader each sample:
+//!
+//! | state      | enters at           | leaves below   |
+//! |------------|---------------------|----------------|
+//! | `Normal`   | (start)             |                |
+//! | `Tight`    | 92 % of the budget  | 87 %           |
+//! | `Critical` | budget less 3 %     | 92 %           |
+
+use std::sync::atomic::{AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
+
+use super::ledger::{self, Class};
+
+/// How the card's use compares with its budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub(crate) enum VramState {
+    Normal = 0,
+    Tight = 1,
+    Critical = 2,
+}
+
+impl VramState {
+    fn from_u8(n: u8) -> Self {
+        match n {
+            1 => Self::Tight,
+            2 => Self::Critical,
+            _ => Self::Normal,
+        }
+    }
+}
+
+/// The most of the budget the process may use: budget less 3 %. The system
+/// moves what does not fit past the budget into the PC's memory, which ended
+/// runs 20 and 24 and put 12.87 ms a frame into the paging fence.
+pub(crate) const fn hard_cap(budget: u64) -> u64 {
+    budget - budget / 100 * 3
+}
+
+/// Where `Tight` begins: 92 % of the budget.
+pub(crate) const fn soft_cap(budget: u64) -> u64 {
+    budget / 100 * 92
+}
+
+/// Below this `Tight` ends: 87 % of the budget.
+const fn tight_exit(budget: u64) -> u64 {
+    budget / 100 * 87
+}
+
+/// The state after `used` bytes of `budget` while it was `prev`.
+pub(crate) fn next_state(prev: VramState, used: u64, budget: u64) -> VramState {
+    if budget == 0 {
+        return VramState::Normal;
+    }
+    let (soft, hard) = (soft_cap(budget), hard_cap(budget));
+    match prev {
+        _ if used >= hard => VramState::Critical,
+        VramState::Critical if used >= soft => VramState::Critical,
+        VramState::Critical | VramState::Tight if used < tight_exit(budget) => VramState::Normal,
+        VramState::Critical | VramState::Tight => VramState::Tight,
+        VramState::Normal if used >= soft => VramState::Tight,
+        VramState::Normal => VramState::Normal,
+    }
+}
+
+/// What the system said at the last look: `[budget, used, shared_budget,
+/// shared_used]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Sample {
+    pub(crate) budget: u64,
+    pub(crate) used: u64,
+    pub(crate) shared_budget: u64,
+    pub(crate) shared_used: u64,
+}
+
+impl Sample {
+    fn of(video: [u64; 4]) -> Self {
+        Self { budget: video[0], used: video[1], shared_budget: video[2], shared_used: video[3] }
+    }
+}
+
+static SAMPLE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static STATE: AtomicU8 = AtomicU8::new(0);
+/// Milliseconds ([`crate::host::now_ms`], from 1) of the last sample.
+static LAST_MS: AtomicU64 = AtomicU64::new(0);
+/// How often the state changed, for the log line and the tests.
+static CHANGES: AtomicU32 = AtomicU32::new(0);
+
+/// A sample is at most this old (milliseconds) when a reader that has none of
+/// its own asks.
+const REFRESH_MS: u64 = 100;
+
+/// The last sample.
+pub(crate) fn sample() -> Sample {
+    Sample {
+        budget: SAMPLE[0].load(Relaxed),
+        used: SAMPLE[1].load(Relaxed),
+        shared_budget: SAMPLE[2].load(Relaxed),
+        shared_used: SAMPLE[3].load(Relaxed),
+    }
+}
+
+/// Takes `video` (as [`crate::host::Host::video_memory`] says it) as the
+/// newest sample and moves the state by it. `None` (no adapter) leaves
+/// everything as it was. Lock-free: readers on any thread may call it.
+pub(crate) fn observe(video: Option<[u64; 4]>) -> Sample {
+    let Some(video) = video else {
+        return sample();
+    };
+    let now = Sample::of(video);
+    for (cell, v) in SAMPLE.iter().zip(video) {
+        cell.store(v, Relaxed);
+    }
+    LAST_MS.store(crate::host::now_ms().max(1), Relaxed);
+    let prev = VramState::from_u8(STATE.load(Relaxed));
+    let next = next_state(prev, now.used, now.budget);
+    if next != prev && STATE.compare_exchange(prev as u8, next as u8, Relaxed, Relaxed).is_ok() {
+        CHANGES.fetch_add(1, Relaxed);
+        let snapshot = ledger::snapshot();
+        tracing::info!(
+            from = ?prev,
+            to = ?next,
+            used_mb = now.used >> 20,
+            budget_mb = now.budget >> 20,
+            hard_cap_mb = hard_cap(now.budget) >> 20,
+            targets_mb = snapshot.get(Class::Targets) >> 20,
+            frame_buffers_mb = snapshot.get(Class::FrameBuffers) >> 20,
+            scratch_mb = snapshot.get(Class::Scratch) >> 20,
+            textures_mb = snapshot.textures() >> 20,
+            frame = crate::frame::current(),
+            "card memory state"
+        );
+    }
+    now
+}
+
+/// Looks at the system's numbers now ([`observe`]).
+pub(crate) fn refresh() -> Sample {
+    observe(crate::host::host().and_then(|h| h.video_memory()))
+}
+
+/// [`refresh`] if the last sample is [`REFRESH_MS`] old or the system has
+/// said the budget moved. One thread looks; the others keep what they read.
+pub(crate) fn refresh_if_due() -> Sample {
+    let now = crate::host::now_ms().max(1);
+    let last = LAST_MS.load(Relaxed);
+    let moved = notifier::signalled();
+    if !moved && last != 0 && now.saturating_sub(last) < REFRESH_MS {
+        return sample();
+    }
+    // (One thread looks: the one that moves the time on.)
+    if LAST_MS.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return sample();
+    }
+    notifier::ensure();
+    refresh()
+}
+
+/// The state, from a sample at most [`REFRESH_MS`] old.
+pub(crate) fn state() -> VramState {
+    refresh_if_due();
+    VramState::from_u8(STATE.load(Relaxed))
+}
+
+/// The state at the last sample, without looking.
+pub(crate) fn state_now() -> VramState {
+    VramState::from_u8(STATE.load(Relaxed))
+}
+
+/// The most bytes of textures the card can hold with everything else it
+/// holds as it is: the hard cap, less the render targets, the buffer copies
+/// and the scratch, and less what the driver takes that no counter names
+/// ([`driver_slack`]).
+pub(crate) fn tex_quota(sample: Sample) -> u64 {
+    if sample.budget == 0 {
+        return u64::MAX;
+    }
+    let l = ledger::snapshot();
+    let others = l
+        .get(Class::Targets)
+        .saturating_add(l.get(Class::FrameBuffers))
+        .saturating_add(l.get(Class::Scratch));
+    hard_cap(sample.budget).saturating_sub(others.saturating_add(driver_slack(sample, &l)))
+}
+
+/// What the card's use holds that the ledger does not name (pipelines,
+/// command buffers, alignment, the swap chain), at most 512 MiB.
+pub(crate) fn driver_slack(sample: Sample, l: &ledger::Snapshot) -> u64 {
+    const MOST: u64 = 512 << 20;
+    sample.used.saturating_sub(l.total()).min(MOST)
+}
+
+/// Whether one more host copy of a texture the title fills may be made:
+/// the card is not `Critical`, the textures held (less the free blocks of
+/// the pool, which new textures take first) stay within [`tex_quota`], and
+/// the card's use stays under the hard cap. `sample` is the caller's look at
+/// the card (as fresh as it asked for).
+pub(crate) fn admit_texture(sample: Sample, bytes: u64) -> bool {
+    if sample.budget == 0 {
+        return true;
+    }
+    let state = VramState::from_u8(STATE.load(Relaxed));
+    if state == VramState::Critical {
+        return false;
+    }
+    let l = ledger::snapshot();
+    let free = crate::pool::texture_room();
+    // The pool's free blocks are already in the card's use.
+    let used = sample.used.saturating_sub(free);
+    let held = l.textures().saturating_sub(free);
+    held.saturating_add(bytes) <= tex_quota(sample) && used.saturating_add(bytes) < hard_cap(sample.budget)
+}
+
+/// Whether a card copy of a title buffer (or another frame buffer) of `size`
+/// bytes may be made: the card is not `Critical` and its use with the copy
+/// stays under the hard cap.
+pub(crate) fn admit_frame_buffer(sample: Sample, size: u64) -> bool {
+    if sample.budget == 0 {
+        return true;
+    }
+    if VramState::from_u8(STATE.load(Relaxed)) == VramState::Critical {
+        return false;
+    }
+    sample.used.saturating_add(size) < hard_cap(sample.budget)
+}
+
+/// How long host copies of textures the title fills must have been idle to be
+/// let go, in milliseconds, and how many bytes of them go at most (the
+/// longest idle first). `used` is the card's use less the pool's free blocks;
+/// `over_quota` the bytes of textures held past [`tex_quota`].
+///
+/// `Normal`: none but those of ten minutes. `Tight` and `Critical`: those
+/// idle 5 s and 3 s, enough to come down to 80 % and to 84 % of the budget
+/// (by those times everything idle for 2.5 s went from 75 % of the budget on:
+/// 61,000 of them in the first 300 s of session play-1125-0203, of which
+/// 13,000 were made and uploaded again), and at least what is over the quota.
+pub(crate) fn keep_policy(state: VramState, budget: u64, used: u64, over_quota: u64) -> (u64, u64) {
+    const KEPT_MS: u64 = 600_000;
+    const TIGHT_MS: u64 = 5_000;
+    const CRITICAL_MS: u64 = 3_000;
+    if budget == 0 {
+        return (TIGHT_MS, u64::MAX);
+    }
+    let share = |percent: u64| budget / 100 * percent;
+    match state {
+        VramState::Normal => (KEPT_MS, u64::MAX),
+        VramState::Tight => (TIGHT_MS, used.saturating_sub(share(80)).max(over_quota)),
+        VramState::Critical => (CRITICAL_MS, used.saturating_sub(share(84)).max(over_quota)),
+    }
+}
+
+/// The system's event for budget changes: signalled when it moves the
+/// budget, so the state follows at once and not up to [`REFRESH_MS`] later.
+mod notifier {
+    use std::sync::OnceLock;
+
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+    use super::AtomicI64;
+    use super::Relaxed;
+
+    /// The event, or -1: none (no adapter, or the system refused).
+    static EVENT: AtomicI64 = AtomicI64::new(0);
+    static TRIED: OnceLock<()> = OnceLock::new();
+
+    /// Registers the event once, when the host has an adapter.
+    pub(super) fn ensure() {
+        if TRIED.get().is_some() {
+            return;
+        }
+        let Some(adapter) = crate::host::host().and_then(|h| h.adapter()) else {
+            return;
+        };
+        let _ = TRIED.set(());
+        // SAFETY: a plain event of our own; the system signals it for as long
+        // as the process lives (never unregistered).
+        let registered = unsafe {
+            let event = CreateEventW(None, false, false, None);
+            event.and_then(|event| adapter.RegisterVideoMemoryBudgetChangeNotificationEvent(event).map(|_| event))
+        };
+        match registered {
+            Ok(event) => EVENT.store(event.0 as i64, Relaxed),
+            Err(e) => {
+                tracing::warn!(error = %e, "no event for the card's budget changes; it is sampled every 100 ms");
+                EVENT.store(-1, Relaxed);
+            }
+        }
+    }
+
+    /// Whether the system moved the budget since the last call.
+    pub(super) fn signalled() -> bool {
+        let event = EVENT.load(Relaxed);
+        if event <= 0 {
+            return false;
+        }
+        // SAFETY: a live event handle, a plain wait of no time.
+        unsafe { WaitForSingleObject(HANDLE(event as isize as *mut _), 0) == WAIT_OBJECT_0 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const B: u64 = 1000;
+
+    #[test]
+    fn the_caps_are_three_and_eight_percent_below_the_budget() {
+        assert_eq!(hard_cap(B), 970);
+        assert_eq!(soft_cap(B), 920);
+        assert_eq!(hard_cap(0), 0);
+    }
+
+    #[test]
+    fn the_state_enters_late_and_leaves_early() {
+        use VramState::*;
+        assert_eq!(next_state(Normal, 919, B), Normal);
+        assert_eq!(next_state(Normal, 920, B), Tight);
+        // Tight holds until 87 %.
+        assert_eq!(next_state(Tight, 900, B), Tight);
+        assert_eq!(next_state(Tight, 870, B), Tight);
+        assert_eq!(next_state(Tight, 869, B), Normal);
+        // Critical from the hard cap, and until 92 %.
+        assert_eq!(next_state(Normal, 970, B), Critical);
+        assert_eq!(next_state(Tight, 970, B), Critical);
+        assert_eq!(next_state(Critical, 960, B), Critical);
+        assert_eq!(next_state(Critical, 920, B), Critical);
+        assert_eq!(next_state(Critical, 919, B), Tight);
+        // No budget, no pressure.
+        assert_eq!(next_state(Critical, 5, 0), Normal);
+    }
+
+    #[test]
+    fn a_use_that_hovers_does_not_toggle_the_state() {
+        let mut state = VramState::Normal;
+        let mut flips = 0;
+        for used in [915, 921, 918, 925, 905, 921, 899, 915, 880, 872, 921] {
+            let next = next_state(state, used, B);
+            flips += usize::from(next != state);
+            state = next;
+        }
+        // Normal -> Tight once; it never got below 87 %.
+        assert_eq!((flips, state), (1, VramState::Tight));
+    }
+
+    #[test]
+    fn nothing_is_let_go_while_the_card_has_room() {
+        use VramState::*;
+        let gib = 1 << 30;
+        assert_eq!(keep_policy(Normal, 100 * gib, 84 * gib, 0).0, 600_000);
+        assert_eq!(keep_policy(Normal, 100 * gib, 84 * gib, 0).1, u64::MAX);
+        // Tight: idle 5 s, down to 80 %.
+        assert_eq!(keep_policy(Tight, 100 * gib, 92 * gib, 0), (5_000, 12 * gib));
+        // Critical: idle 3 s, down to 84 %.
+        assert_eq!(keep_policy(Critical, 100 * gib, 98 * gib, 0), (3_000, 14 * gib));
+        // What is over the quota goes at least.
+        assert_eq!(keep_policy(Tight, 100 * gib, 80 * gib, 3 * gib), (5_000, 3 * gib));
+        assert_eq!(keep_policy(Normal, 0, 7, 0).0, 5_000);
+    }
+
+    #[test]
+    fn a_card_without_a_budget_admits_everything() {
+        let none = Sample::default();
+        assert!(admit_frame_buffer(none, 1 << 40));
+        assert!(admit_texture(none, 1 << 40));
+        assert_eq!(tex_quota(none), u64::MAX);
+    }
+
+    #[test]
+    fn frame_buffers_stop_at_the_hard_cap() {
+        let s = Sample { budget: B, used: 900, ..Sample::default() };
+        // The state is whatever the other tests left it; these are no
+        // Critical, but the cap is by the sample.
+        if state_now() != VramState::Critical {
+            assert!(admit_frame_buffer(s, 69));
+            assert!(!admit_frame_buffer(s, 70));
+        }
+    }
+}

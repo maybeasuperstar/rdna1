@@ -104,9 +104,10 @@ use):
   holds (2.2 to 3.0 GB of the copies were levels it does not hold). Its test
   runs on the software adapter; it has not run on a card yet.
 - Refused texture slots are held back for a few seconds so that a pass
-  reaches the slots behind them (`VICTORY_FULL_CARD_PASS=0` = as before);
-  room is kept for the card copies of title buffers
-  (`VICTORY_CARD_ROOM_FOR_BUFFERS=0` = as before).
+  reaches the slots behind them (`VICTORY_FULL_CARD_PASS=0` = as before).
+  (Room kept for card copies of title buffers not made yet, once a switch
+  here, is gone: the card's memory has one budget, state and ledger,
+  `crates/victory-gpu/src/vram/`.)
 
 Tools and diagnostics:
 - `victory translate <shader file> --warm all --jobs N` translates every

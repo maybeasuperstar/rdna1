@@ -154,34 +154,6 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     ok.then_some(m.ullAvailPhys)
 }
 
-/// How long host copies of textures the title fills must have been idle to
-/// be let go, in milliseconds, and how many bytes of them go at most (the
-/// longest idle first): none but those of ten minutes while what is in use
-/// of the card (`used`: without what our own blocks have free, with what is
-/// kept free for others) is under 88 % of its budget, else enough to come
-/// down to 85 %. `VICTORY_TEXTURE_KEEP=0`: [`vram_idle_ms`]' older rule,
-/// all that are idle; `=1`: that rule with its two longer times.
-///
-/// (By those times everything idle for 2.5 s went from 75 % of the budget
-/// on: 61,000 of them in the first 300 s of session play-1125-0203, at 78 to
-/// 80 %, of which 13,000 were made and uploaded again.)
-pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
-    const KEPT_MS: u64 = 600_000;
-    const IDLE_MS: u64 = 5_000;
-    const SHORT_MS: u64 = 3_000;
-    if budget == 0 {
-        return (IDLE_MS, u64::MAX);
-    }
-    let share = |percent: u64| budget / 100 * percent;
-    if used < share(85) {
-        (KEPT_MS, u64::MAX)
-    } else if used < share(93) {
-        (IDLE_MS, used - share(80))
-    } else {
-        (SHORT_MS, used - share(84))
-    }
-}
-
 /// Effective idle timeout (in milliseconds) for VRAM-backed host textures,
 /// scaled down under VRAM pressure. Never returns less than 1,000 ms so
 /// handles not yet recorded into a list or slot remain protected.
@@ -557,6 +529,8 @@ fn sweep() {
     crate::book::check();
     crate::residency::refresh();
     let video = host().and_then(|h| h.video_memory());
+    crate::vram::budget::observe(video);
+    crate::vram::report(now);
     let shared_high = shared_pressure::update(video);
     shared_pressure::maybe_log(now, video);
     if crate::residency::pressured() || shared_high {
@@ -571,7 +545,7 @@ fn sweep() {
     // shortens only the wait before retired chunks are dropped ([`bury_lag`]).
     if shared_high {
         crate::mesh_scratch::trim_free();
-    } else if shared_pressure::vram_active() {
+    } else if crate::vram::budget::state_now() == crate::vram::budget::VramState::Critical {
         crate::mesh_scratch::trim_free_floor();
     }
     crate::pool::room(video);
@@ -631,7 +605,7 @@ fn bury_lag() -> u64 {
         crate::residency::limited_host_ram(),
         // Card memory at 90% of its budget lets chunks go as fast as
         // shared memory at 80% does (mesh fallback chunks waited 340 MiB).
-        shared_pressure::active() || shared_pressure::vram_high(),
+        shared_pressure::active() || crate::vram::budget::state_now() != crate::vram::budget::VramState::Normal,
     )
 }
 
@@ -639,6 +613,9 @@ fn bury_lag() -> u64 {
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
+    // The frame rings free regions as soon as their submissions finish, with
+    // no lag: their lists are done with them (`crate::vram::frame_ring`).
+    crate::vram::frame_ring::reclaim(finished);
     let finished = finished.saturating_sub(bury_lag());
     for part in &RETIRED {
         let done: Vec<(u64, Retired)> = {
@@ -1308,6 +1285,28 @@ mod tests {
 /// ([`HostList::batch_place`]).
 const BATCHES: u32 = 32;
 
+/// The memory a list keeps for the batches of clamped records
+/// ([`HostList::batch_place`]): units of [`BATCHES`] batches, each a buffer of
+/// its own or a region of the batch ring (`crate::vram::frame_ring`).
+#[derive(Default)]
+struct BatchArgs {
+    units: Vec<BatchUnit>,
+    /// Batches placed since the list last closed.
+    batches: u32,
+    /// The list moved the ring's buffer out of the common state since it
+    /// last closed.
+    ring_touched: bool,
+    /// The ring regions the units hold.
+    leases: crate::vram::frame_ring::Leases,
+}
+
+enum BatchUnit {
+    /// A buffer of the list's own, in the common state between recordings.
+    Own(ID3D12Resource),
+    /// Where the unit starts in the batch ring's buffer.
+    Ring(u64),
+}
+
 /// Pooled indirect-batch UAV buffer in `D3D12_RESOURCE_STATE_COMMON`, shared
 /// across all `HostList`s so idle lists never retain duplicate VRAM buffers.
 struct BatchBuf(ID3D12Resource);
@@ -1347,11 +1346,15 @@ fn give_batch_buffers(buffers: Vec<ID3D12Resource>) {
     drop(overflow);
 }
 
-/// A host command list and its allocator, always used together.
+/// A host command list and its allocator (in `list`; with the ring of
+/// allocators on, only while it records and until that has run:
+/// `crate::list::allocators`).
 pub(crate) struct HostList {
-    allocator: ID3D12CommandAllocator,
-    /// With barriers held and joined (`rec`).
+    /// With barriers held and joined (`rec`), and its allocator.
     pub(crate) list: rec::Rec,
+    /// With the ring on: the allocators the prelude recorded into for the
+    /// submissions since the list was parked ([`HostList::park`]).
+    prelude_leases: Mutex<Vec<crate::list::allocators::Lease>>,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -1371,7 +1374,7 @@ pub(crate) struct HostList {
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
-    prelude: OnceLock<Option<Prelude>>,
+    prelude: OnceLock<Option<ListPrelude>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -1390,7 +1393,7 @@ pub(crate) struct HostList {
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
     /// Scratch buffers of the batched clamps (`crate::indirect::batch`), and
     /// how many batches of this recording have a place in them.
-    batch_args: Mutex<(Vec<ID3D12Resource>, u32)>,
+    batch_args: Mutex<BatchArgs>,
     /// Refreshes of host copies that a thread of ours is still finding, and
     /// where among the list's steps they belong ([`aside`]).
     coming: Mutex<Option<(usize, std::sync::Arc<aside::Coming>)>>,
@@ -1415,6 +1418,11 @@ pub(crate) struct HostList {
 
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+
+/// A host list's prelude: its allocator (none with the ring of allocators
+/// on: it borrows one per submission, [`HostList::prelude_leases`]) and a
+/// closed list.
+type ListPrelude = (Option<crate::list::allocators::Lease>, ID3D12GraphicsCommandList);
 
 /// Whether a host list's prelude is made when the list first needs one. A
 /// prelude runs the texture transitions and twin copies a list needs before
@@ -2516,6 +2524,14 @@ struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
+    /// The list took a region of the frame ring for bytes copied between
+    /// buffers (`HostList::between`): the ring's buffer is in COPY_SOURCE
+    /// from the first copy out of it, and goes back to COMMON when the list
+    /// closes.
+    between_ring: bool,
+    /// The frame ring regions the list holds, given back when it lands or is
+    /// reset.
+    leases: crate::vram::frame_ring::Leases,
 }
 
 impl Deferred {
@@ -3976,6 +3992,7 @@ mod card_steps;
 mod close_report;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
+pub(crate) mod local;
 mod panel;
 mod place;
 pub(crate) mod rec;
@@ -3993,7 +4010,6 @@ pub(super) fn retired_pending() -> usize {
 }
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
-#[cfg(any(feature = "diagnostics", test))]
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod sysmem;
 mod torn;
@@ -4401,21 +4417,50 @@ impl Host {
         }
     }
 
+    /// A host list's prelude (with the ring of allocators on, the list
+    /// only: the allocator it was made with goes back at once).
+    fn make_list_prelude(&self) -> Option<ListPrelude> {
+        use crate::list::allocators;
+        // SAFETY: plain object creation.
+        let made: windows::core::Result<ListPrelude> = unsafe {
+            (|| {
+                let lease = allocators::lease(&self.device, allocators::Class::Small)?;
+                let list: ID3D12GraphicsCommandList =
+                    self.device
+                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &lease.allocator, None)?;
+                list.Close()?;
+                if allocators::on() {
+                    // Nothing it recorded will run: the list is reset with
+                    // another allocator before each submission.
+                    allocators::give_back(lease, 0);
+                    return Ok((None, list));
+                }
+                Ok((Some(lease), list))
+            })()
+        };
+        LISTS[1].fetch_add(1, Ordering::Relaxed);
+        match made {
+            Ok(prelude) => Some(prelude),
+            Err(e) => {
+                tracing::warn!(error = %e, "no host list for a prelude");
+                None
+            }
+        }
+    }
+
     fn make_list(&self) -> windows::core::Result<HostList> {
         // SAFETY: plain object creation.
         unsafe {
-            let allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let lease = crate::list::allocators::lease(&self.device, crate::list::allocators::Class::Small)?;
             let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
                 0,
                 D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &allocator,
+                &lease.allocator,
                 None,
             )?;
             let prelude = OnceLock::new();
             if !lazy_prelude() {
-                let _ = prelude.set(self.make_prelude());
+                let _ = prelude.set(self.make_list_prelude());
             }
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
@@ -4441,8 +4486,8 @@ impl Host {
                 );
             }
             Ok(HostList {
-                allocator,
-                list: rec::Rec::new(list),
+                list: rec::Rec::new(list, lease),
+                prelude_leases: Mutex::default(),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 mesh_scratch: Mutex::default(),
@@ -6027,7 +6072,8 @@ impl Host {
                     _ => crate::copystat::Timed::Title(_run),
                 },
             ));
-            lists.push(list.list.cast().ok());
+            // (A dormant list, never opened since it was parked, runs empty.)
+            lists.push(list.list.runnable());
         }
         batch.fill();
         stage.next("submit: the last refreshes");
@@ -6719,10 +6765,13 @@ impl HostList {
             self.indirect_common(&scratch);
         }
         self.batches_common();
+        self.rings_common();
         self.card_budget_out();
         self.take_coming();
         #[cfg(feature = "diagnostics")]
-        if let Some((heap, back)) = self.stamps() {
+        if !self.list.dormant()
+            && let Some((heap, back)) = self.stamps()
+        {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(stamps_most() - 1);
             // SAFETY: an open list, our heap and read-back buffer.
             unsafe {
@@ -6730,8 +6779,8 @@ impl HostList {
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
-        // SAFETY: our list.
-        if let Err(e) = unsafe { self.list.Close() } {
+        // (A dormant list stays so: nothing was recorded into it.)
+        if let Err(e) = self.list.close() {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid{}",
                 close_report::report(self)
@@ -6764,7 +6813,13 @@ impl HostList {
     /// Releases private scratch chunks and deferred copy refs as soon as the
     /// submission finishes, without waiting for `bury_lag`.
     pub(crate) fn release_on_landing(&self) {
-        self.deferred().copies.clear();
+        {
+            let mut deferred = self.deferred();
+            deferred.copies.clear();
+            // Nothing of the list runs any more: its regions of the ring are free.
+            deferred.leases.release_done();
+        }
+        self.batch_args.lock().unwrap_or_else(|e| e.into_inner()).leases.release_done();
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
@@ -6776,14 +6831,53 @@ impl HostList {
     }
 
     /// Only after the list's last submission finished (every one is waited
-    /// for).
+    /// for): what it held goes, and it is open again, with its allocator.
     pub(crate) fn reset(&self) {
+        self.reset_as(false);
+    }
+
+    /// As [`HostList::reset`], for a list that will not run what it
+    /// recorded (its submission ran, or the title reset it): with the ring
+    /// of allocators on (`crate::list::allocators`), its allocators go back
+    /// to the ring and the list is left dormant until its next use; off,
+    /// the same as a reset.
+    pub(crate) fn park(&self) {
+        self.reset_as(true);
+    }
+
+    /// With the ring on, the allocators the list holds go back to it
+    /// (`park`'s, without the rest of what a reset does: for a list let go
+    /// after its run).
+    pub(crate) fn give_back_allocators(&self) {
+        if crate::list::allocators::on() {
+            // SAFETY: the caller's: what the list recorded ran.
+            if let Err(e) = unsafe { self.list.park() } {
+                fail(format_args!("a host command list did not park ({e})"));
+            }
+            self.give_back_preludes();
+        }
+    }
+
+    /// The allocators of the preludes' submissions back to the ring.
+    fn give_back_preludes(&self) {
+        let leases = std::mem::take(&mut *self.prelude_leases.lock().unwrap_or_else(|e| e.into_inner()));
+        for lease in leases {
+            // SAFETY: the list's submissions have run (the caller's), and
+            // its preludes with them.
+            unsafe { crate::list::allocators::give_back(lease, 0) };
+        }
+    }
+
+    fn reset_as(&self, park: bool) {
         self.changed_something();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let mut resetting = crate::timeline::span("resetting a host list: what it held");
         self._alive.used();
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // Every submission of the list has run (or it was never sent): its
+        // regions of the ring are free.
+        self.deferred().leases.release_done();
         *self.deferred() = Deferred::default();
         resetting.next("resetting a host list: states");
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -6808,20 +6902,26 @@ impl HostList {
         resetting.next("resetting a host list: argument buffers");
         {
             let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
-            let left = std::mem::take(&mut args.1);
-            let buffers = std::mem::take(&mut args.0);
+            let left = std::mem::take(&mut args.batches);
+            args.ring_touched = false;
+            // (The list's last submission has run: its ring regions are free.)
+            args.leases.release_done();
+            let buffers: Vec<ID3D12Resource> = std::mem::take(&mut args.units)
+                .into_iter()
+                .filter_map(|unit| match unit {
+                    BatchUnit::Own(buffer) => Some(buffer),
+                    BatchUnit::Ring(_) => None,
+                })
+                .collect();
             drop(args);
             if left == 0 {
                 give_batch_buffers(buffers);
             }
         }
         resetting.next("resetting a host list: the command allocator");
-        // SAFETY: the list is not executing.
-        let reset = unsafe {
-            self.allocator
-                .Reset()
-                .and_then(|()| self.list.Reset(&self.allocator, None))
-        };
+        self.give_back_preludes();
+        // SAFETY: the list is not executing (and parked, will not).
+        let reset = unsafe { if park { self.list.park() } else { self.list.reset() } };
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
@@ -6924,7 +7024,8 @@ impl HostList {
     ) -> bool {
         const UNORDERED_ACCESS: u32 = 0x8;
         // Asked for every texture a draw reads: most have no twin.
-        let Some(twin) = crate::resource::twin(resource) else {
+        // (Its twin is made for the unordered access side's first use.)
+        let Some(twin) = crate::resource::twin(resource, colour) else {
             return false;
         };
         let Some(depth) = crate::resource::host_copy(resource) else {
@@ -7208,17 +7309,32 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
-        let Some((allocator, list)) = self
+        let Some((owned, list)) = self
             .prelude
-            .get_or_init(|| host().and_then(|h| h.make_prelude()))
+            .get_or_init(|| host().and_then(|h| h.make_list_prelude()))
             .as_ref()
         else {
             fail(format_args!("no host list for a state prelude"));
         };
+        // With the ring of allocators on, one of the ring's for this
+        // submission (reset when it was given back), kept until the list is
+        // parked after its run.
+        let lent = match owned {
+            Some(_) => None,
+            None => match host().map(|h| crate::list::allocators::lease(&h.device, crate::list::allocators::Class::Small)) {
+                Some(Ok(lease)) => Some(lease),
+                Some(Err(e)) => fail(format_args!("no command allocator for a state prelude ({e})")),
+                None => fail(format_args!("no device for a state prelude")),
+            },
+        };
+        let Some(lease) = owned.as_ref().or(lent.as_ref()) else {
+            fail(format_args!("no command allocator for a state prelude"));
+        };
+        let allocator = &lease.allocator;
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
         let recorded = unsafe {
-            allocator.Reset().and_then(|()| {
+            (if owned.is_some() { allocator.Reset() } else { Ok(()) }).and_then(|()| {
                 list.Reset(allocator, None)?;
                 if !aliasing.is_empty() {
                     list.ResourceBarrier(&aliasing);
@@ -7240,6 +7356,9 @@ impl HostList {
         };
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
+        }
+        if let Some(lease) = lent {
+            self.prelude_leases.lock().unwrap_or_else(|e| e.into_inner()).push(lease);
         }
         list.cast().ok()
     }
@@ -7621,7 +7740,7 @@ impl HostList {
             return None;
         }
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
-        let buffer = host()?.uav_buffer(256)?;
+        let buffer = host()?.uav_buffer_local(256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
     }
@@ -7702,7 +7821,7 @@ impl HostList {
             .saturating_mul(2)
             .max(needed)
             .next_multiple_of(64 << 10);
-        let buffer = host()?.uav_buffer(alloc)?;
+        let buffer = host()?.uav_buffer_local(alloc)?;
         name(&buffer, || format!("indirect arguments {alloc:#x}"));
         let old = slot.replace((buffer.clone(), alloc));
         drop(slot);
@@ -7718,34 +7837,96 @@ impl HostList {
     /// the list keeps from recording to recording, the batch's place in it
     /// and the state the buffer is in. Every batch of a recording has a place
     /// of its own: the executions before it may still read theirs.
+    ///
+    /// The place is an offset in the buffer: a unit is a region of the batch
+    /// ring (`crate::vram::frame_ring`) when it has room, else a buffer of its
+    /// own. The ring is one buffer for every unit of every list, so the first
+    /// batch a list places in it finds it in the common state and the others
+    /// find it readable as indirect arguments.
     pub(crate) fn batch_place(&self) -> Option<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)> {
         use crate::indirect::batch::{JOBS, SLOT};
+        use crate::vram::frame_ring::{self, Class};
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
-        let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
-        if buffer == args.0.len() {
+        let (unit, i) = ((args.batches / BATCHES) as usize, args.batches % BATCHES);
+        if unit == args.units.len() {
             let size = u64::from(BATCHES * JOBS * SLOT);
-            let made = take_batch_buffer(size)?;
-            args.0.push(made);
+            match frame_ring::alloc(Class::Batch, size) {
+                Some(slab) => {
+                    args.leases.push(slab.lease);
+                    args.units.push(BatchUnit::Ring(slab.offset));
+                }
+                None => {
+                    let made = take_batch_buffer(size)?;
+                    args.units.push(BatchUnit::Own(made));
+                }
+            }
         }
-        args.1 += 1;
-        // (Its first batch finds it as the recording before left it:
-        // `batches_common`.)
-        let state = if i == 0 { D3D12_RESOURCE_STATE_COMMON } else { crate::indirect::ARGUMENTS };
-        Some((args.0[buffer].clone(), i * JOBS * SLOT, state))
+        args.batches += 1;
+        let at = i * JOBS * SLOT;
+        match &args.units[unit] {
+            // (Its first batch finds it as the recording before left it:
+            // `batches_common`.)
+            BatchUnit::Own(buffer) => {
+                let state = if i == 0 { D3D12_RESOURCE_STATE_COMMON } else { crate::indirect::ARGUMENTS };
+                Some((buffer.clone(), at, state))
+            }
+            BatchUnit::Ring(base) => {
+                let base = *base;
+                let buffer = frame_ring::buffer(Class::Batch)?;
+                let state = if std::mem::replace(&mut args.ring_touched, true) {
+                    crate::indirect::ARGUMENTS
+                } else {
+                    D3D12_RESOURCE_STATE_COMMON
+                };
+                Some((buffer, base as u32 + at, state))
+            }
+        }
     }
 
     /// Before the list closes: the scratch buffers of the batched clamps go
     /// back to the common state, where the next recording expects them.
     fn batches_common(&self) {
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
-        let used = std::mem::take(&mut args.1).div_ceil(BATCHES) as usize;
-        let barriers: Vec<D3D12_RESOURCE_BARRIER> = args.0[..used]
+        let used = std::mem::take(&mut args.batches).div_ceil(BATCHES) as usize;
+        let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = args.units[..used]
             .iter()
-            .map(|b| transition(b, crate::indirect::ARGUMENTS, D3D12_RESOURCE_STATE_COMMON))
+            .filter_map(|unit| match unit {
+                BatchUnit::Own(b) => Some(transition(b, crate::indirect::ARGUMENTS, D3D12_RESOURCE_STATE_COMMON)),
+                BatchUnit::Ring(_) => None,
+            })
             .collect();
+        // The ring's one buffer, once however many units of it the list used.
+        if std::mem::take(&mut args.ring_touched)
+            && let Some(ring) = crate::vram::frame_ring::buffer(crate::vram::frame_ring::Class::Batch)
+        {
+            barriers.push(transition(&ring, crate::indirect::ARGUMENTS, D3D12_RESOURCE_STATE_COMMON));
+        }
         if !barriers.is_empty() {
             // SAFETY: an open list and live buffers this recording left in
             // `INDIRECT_ARGUMENT`.
+            unsafe { self.list.ResourceBarrier(&barriers) };
+        }
+    }
+
+    /// Before the list closes: the frame rings it moved out of the common
+    /// state (`crate::vram::frame_ring`) go back, where the next list that
+    /// takes a region expects them (a ring is one resource: it rests in
+    /// unordered access between a list's draws).
+    fn rings_common(&self) {
+        let rings = self.mesh_scratch.lock().unwrap_or_else(|e| e.into_inner()).ring_to_common();
+        let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = rings
+            .iter()
+            .map(|ring| transition(ring, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON))
+            .collect();
+        // Every use of the copy ring ends with its bytes readable by copies.
+        if std::mem::take(&mut self.deferred().between_ring)
+            && let Some(ring) = crate::vram::frame_ring::buffer(crate::vram::frame_ring::Class::CopyBetween)
+        {
+            barriers.push(transition(&ring, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON));
+        }
+        if !barriers.is_empty() {
+            // SAFETY: an open list and live buffers this recording left in
+            // `UNORDERED_ACCESS`.
             unsafe { self.list.ResourceBarrier(&barriers) };
         }
     }
@@ -9371,6 +9552,14 @@ impl Host {
         {
             sysmem::made(b, sysmem::Kind::ReadBack);
         }
+        // The scoreboard counts them in release builds too (`crate::placar`).
+        #[cfg(not(feature = "diagnostics"))]
+        if crate::placar::on()
+            && made.is_ok()
+            && let Some(b) = &buffer
+        {
+            sysmem::made(b, sysmem::Kind::ReadBack);
+        }
         match made {
             Ok(()) => buffer,
             Err(e) => {
@@ -9424,6 +9613,14 @@ impl Host {
             && let Some(b) = &buffer
         {
             crate::book::made(b, || "an upload buffer".into());
+            sysmem::made(b, sysmem::Kind::Upload);
+        }
+        // The scoreboard counts them in release builds too (`crate::placar`).
+        #[cfg(not(feature = "diagnostics"))]
+        if crate::placar::on()
+            && made.is_ok()
+            && let Some(b) = &buffer
+        {
             sysmem::made(b, sysmem::Kind::Upload);
         }
         match made {
@@ -9705,12 +9902,15 @@ impl Meter {
                 if mesh.total > 0 || mesh.made > 0 {
                     let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
                     tracing::info!(
-                        "mesh_chunks={:.1}MiB(live={:.1}, free={:.1}, retiring={:.1}, made={})",
+                        "mesh_chunks={:.1}MiB(live={:.1}, free={:.1}, retiring={:.1}, made={}); list-private scratch made without residency waits (VICTORY_SCRATCH_LOCAL): on={} made={} {:.0}MiB since the start",
                         mib(mesh.total),
                         mib(mesh.live),
                         mib(mesh.free),
                         mib(mesh.retiring),
                         mesh.made,
+                        local::on(),
+                        local::LOCAL[0].load(Ordering::Relaxed),
+                        mib(local::LOCAL[1].load(Ordering::Relaxed)),
                     );
                 }
                 tracing::info!(
@@ -9718,6 +9918,18 @@ impl Meter {
                     crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
                 );
                 crate::tiles::status();
+                crate::placar::lines();
+                {
+                    let [refused, refused_bytes] =
+                        [0, 1].map(|i| crate::draw::HEAP_TEXTURES_REFUSED[i].load(Ordering::Relaxed));
+                    tracing::info!(
+                        refused,
+                        refused_mib = refused_bytes >> 20,
+                        full_passes = crate::draw::HEAP_TEXTURES_FULL.load(Ordering::Relaxed),
+                        "textures picked by index refused a host copy for want of the card's room in the last pass \
+                         (the title memory their views show; not those waiting for the title to map theirs)"
+                    );
+                }
                 {
                     let [queued, due, away, partly, oldest] =
                         [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));
@@ -10329,6 +10541,11 @@ pub(crate) fn legal_for(flags: u32, state: u32) -> u32 {
 }
 
 impl Host {
+    /// The adapter, for what only it answers ([`crate::vram::budget`]).
+    pub(crate) fn adapter(&self) -> Option<&IDXGIAdapter3> {
+        self.adapter.as_ref()
+    }
+
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
     /// PC's memory shared with the card (where the system moves what does
@@ -10459,6 +10676,14 @@ impl Host {
             && let Some(b) = &buffer
         {
             crate::book::made(b, || "a shared buffer".into());
+            sysmem::made(b, sysmem::Kind::Shared);
+        }
+        // The scoreboard counts them in release builds too (`crate::placar`).
+        #[cfg(not(feature = "diagnostics"))]
+        if crate::placar::on()
+            && made.is_ok()
+            && let Some(b) = &buffer
+        {
             sysmem::made(b, sysmem::Kind::Shared);
         }
         match made {
@@ -11710,18 +11935,6 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         // Missing or zero budget falls back to normal
         assert_eq!(vram_idle_ms(None), 5_000);
         assert_eq!(vram_idle_ms(Some([0, 100, 0, 0])), 5_000);
-    }
-
-    #[test]
-    fn textures_are_kept_while_the_card_has_room() {
-        use super::vram_keep;
-        let gib = 1 << 30;
-        assert_eq!(vram_keep(100 * gib, 84 * gib).0, 600_000);
-        // Past it: the longest idle ones, enough to come down.
-        assert_eq!(vram_keep(100 * gib, 88 * gib), (5_000, 8 * gib));
-        assert_eq!(vram_keep(100 * gib, 95 * gib), (3_000, 11 * gib));
-        assert_eq!(vram_keep(100 * gib, 120 * gib), (3_000, 36 * gib));
-        assert_eq!(vram_keep(0, 7).0, 5_000);
     }
 
     #[test]

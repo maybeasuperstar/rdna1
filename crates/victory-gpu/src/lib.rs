@@ -40,6 +40,7 @@ mod compose;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+mod placar;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod methodstat;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -108,6 +109,7 @@ mod memory;
 mod shadow;
 #[cfg(windows)]
 mod tiles;
+mod vram;
 pub mod signature;
 mod switch;
 #[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
@@ -127,13 +129,15 @@ mod watch;
 mod wc;
 #[cfg(windows)]
 mod texback;
+#[cfg(windows)]
+mod vmem;
 
 #[cfg(windows)]
 pub use host::on_failure;
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
 pub fn switched(switch: &str) -> Option<bool> {
     ab::pick(switch)
 }
@@ -152,6 +156,8 @@ pub fn frames_begun() -> u64 {
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
 pub use wc::title_memory_kind;
+#[cfg(windows)]
+pub use vmem::title_virtual_reserved;
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,

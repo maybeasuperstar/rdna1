@@ -13,9 +13,14 @@
 
 mod host;
 mod image_watch;
+mod placar;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::frame_phase;
 pub use victory_gpu::frames_begun;
+/// Whether a switch `VICTORY_AB` turns on and off is on now (for the loader's
+/// `VICTORY_LOD_DETAIL`).
+#[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
+pub use victory_gpu::switched;
 
 pub mod modules;
 mod registry;

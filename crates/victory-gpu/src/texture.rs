@@ -365,6 +365,13 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
 /// yet is filled with what is there all the same ([`fill_unlocked`]): a list
 /// has recorded the upload from it by then.
 fn no_wait() -> bool {
+    // A/B-able in one run (`VICTORY_AB=<s>,VICTORY_TEXTURE_NO_WAIT`): the
+    // windows where the runtime remaps slowly come and go with the world,
+    // so two runs do not meet the same ones (ROADMAP #124).
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    if let Some(on) = crate::ab::pick("VICTORY_TEXTURE_NO_WAIT") {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_NO_WAIT").is_some_and(|v| v == "1"))
 }

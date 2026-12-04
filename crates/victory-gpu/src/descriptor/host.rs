@@ -1680,6 +1680,7 @@ impl HostHeap {
         };
         let raw = if sampler { 0 } else { victory_shader::emit::raw_views() };
         let extra = if sampler { 0 } else { dynamic_slots(count, null) };
+        let asked = count;
         let (heap, count, size) = if sampler {
             let fitted = count.min(SAMPLERS - 1);
             match make(SAMPLERS) {
@@ -1800,6 +1801,18 @@ impl HostHeap {
             tracing::warn!(error = %e, "host descriptor heap not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
+        // What the title asked for against what the host made (a view heap
+        // always ends at the null slot, and with raw twins past it).
+        static MADE_HEAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        tracing::info!(
+            sampler,
+            title_count = asked,
+            dynamic = extra,
+            host_size = size,
+            host_mib = (u64::from(size) * u64::from(step)) >> 20,
+            made_so_far = MADE_HEAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+            "host descriptor heap made for a title heap"
+        );
         Some(h)
     }
 
@@ -1878,6 +1891,7 @@ impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
+        crate::placar::dynamic(n);
         if self.sampler || n == 0 || n > self.dynamic {
             return None;
         }
@@ -2945,6 +2959,7 @@ impl HostHeap {
     /// As [`HostHeap::copy_to`], from the slot `from`, which the card does not
     /// see.
     fn copy_from(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        crate::placar::descriptor(crate::placar::Desc::CopyFrom);
         #[cfg(feature = "diagnostics")]
         if let Some(written) = self.written.get(to as usize) {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
@@ -3251,6 +3266,7 @@ impl HostHeap {
     }
 
     fn copy_to(&self, to: u32, which: u32) {
+        crate::placar::descriptor(crate::placar::Desc::CopyTo);
         #[cfg(feature = "diagnostics")]
         if let Some(written) = self.written.get(to as usize) {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
@@ -5571,6 +5587,162 @@ mod tests {
         assert!(copied_as_made(&raw), "copied as it was made");
         heap.null_raw_at(index);
         assert!(copied_as_made(&|| null_buffer_view(heap.cpu(index))), "another view since, copied as it was made");
+        // SAFETY: a plain query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    /// R3-2's ceiling, on this machine's card: the copies of the fresh
+    /// tables of a frame of the city (run #136: ~140,000 slots in ~17,400
+    /// tables, 8 a table) one by one, as now, and one `CopyDescriptors` a
+    /// table; a view made and copied in, for scale. `cargo test --release
+    /// -p victory-gpu --lib -- --ignored --nocapture r3_2`.
+    #[test]
+    #[ignore = "a timing on the card, by hand"]
+    fn r3_2_copies_one_by_one_and_by_table() {
+        let Some(host) = host() else { return };
+        const SOURCES: u32 = 4096;
+        const TABLES: u32 = 17_400;
+        const SLOTS: u32 = 8;
+        let heap = |n: u32, flags| -> ID3D12DescriptorHeap {
+            // SAFETY: plain heap creation.
+            unsafe {
+                host.device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: n, Flags: flags, NodeMask: 0 })
+                    .unwrap()
+            }
+        };
+        let (from, to) = (heap(SOURCES, D3D12_DESCRIPTOR_HEAP_FLAG_NONE), heap(TABLES * SLOTS, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE));
+        // SAFETY: live heaps.
+        let (f0, t0, step) = unsafe {
+            (
+                from.GetCPUDescriptorHandleForHeapStart().ptr,
+                to.GetCPUDescriptorHandleForHeapStart().ptr,
+                host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize,
+            )
+        };
+        let at = |base: usize, i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base + i as usize * step };
+        let (buffer, _) = host.shared_buffer(1 << 20).unwrap();
+        let raw = |i: u32| D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV { FirstElement: u64::from(i % 1024) * 64, NumElements: 64, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+            },
+        };
+        for i in 0..SOURCES {
+            // SAFETY: a slot of ours and a live buffer covering the range.
+            unsafe { host.device.CreateShaderResourceView(&buffer, Some(&raw(i)), at(f0, i)) };
+        }
+        // Sources scattered as a list's cached views are.
+        let source = |t: u32, k: u32| (t.wrapping_mul(2_654_435_761) ^ k.wrapping_mul(40_503)) % SOURCES;
+        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        let time = |f: &dyn Fn()| {
+            f(); // warm
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                f();
+                best = best.min(t.elapsed().as_secs_f64() * 1e3);
+            }
+            best
+        };
+        let one_by_one = time(&|| {
+            for t in 0..TABLES {
+                for k in 0..SLOTS {
+                    // SAFETY: slots of our heaps.
+                    unsafe { host.device.CopyDescriptorsSimple(1, at(t0, t * SLOTS + k), at(f0, source(t, k)), kind) };
+                }
+            }
+        });
+        let by_table = time(&|| {
+            let sizes = [1u32; SLOTS as usize];
+            for t in 0..TABLES {
+                let starts: [D3D12_CPU_DESCRIPTOR_HANDLE; SLOTS as usize] = std::array::from_fn(|k| at(f0, source(t, k as u32)));
+                // SAFETY: slots of our heaps; the ranges and sizes agree.
+                unsafe { host.device.CopyDescriptors(1, &at(t0, t * SLOTS), Some(&SLOTS), SLOTS, starts.as_ptr(), Some(sizes.as_ptr()), kind) };
+            }
+        });
+        let made = time(&|| {
+            for i in 0..TABLES * SLOTS {
+                // SAFETY: a slot of ours and a live buffer covering the range.
+                unsafe { host.device.CreateShaderResourceView(&buffer, Some(&raw(i)), at(t0, i)) };
+            }
+        });
+        let n = f64::from(TABLES * SLOTS);
+        eprintln!(
+            "r3-2 on this card, {} slots in {TABLES} tables: one by one {one_by_one:.2} ms ({:.0} ns a slot); by table {by_table:.2} ms ({:.0} ns a slot); \
+             views made in place {made:.2} ms ({:.0} ns each)",
+            TABLES * SLOTS,
+            one_by_one * 1e6 / n,
+            by_table * 1e6 / n,
+            made * 1e6 / n,
+        );
+    }
+
+    /// R3-1 (`crate::draw`'s `title_tables`): a constant buffer in a title
+    /// slot, in place and on 16 bytes only, is made as port 5 makes a
+    /// dynamic slot's: the slot a null constant buffer view, its raw twin
+    /// (past the title's slots, at `raw + index`) a raw view of the bytes;
+    /// one on 256 bytes is a constant buffer view as well.
+    #[test]
+    fn a_title_slots_constant_buffer_in_place_has_a_raw_twin_of_its_bytes() {
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        probe_view_limit();
+        let Some(heap) = HostHeap::new(false, 8).filter(|h| h.raw > 0) else {
+            eprintln!("no raw twins on this device: not tested");
+            return;
+        };
+        let Some(beside) = staged(false, 1) else {
+            return;
+        };
+        let (buffer, _) = host.shared_buffer(1 << 16).unwrap();
+        // SAFETY: a live buffer.
+        let base = unsafe { buffer.GetGPUVirtualAddress() };
+        let bytes = |at: D3D12_CPU_DESCRIPTOR_HANDLE| {
+            let mut bytes = [0u8; 32];
+            crate::host::read_into(at.ptr as *const u8, &mut bytes).then_some(bytes)
+        };
+        let raw = |first: u64, n: u32, at: D3D12_CPU_DESCRIPTOR_HANDLE| {
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV { FirstElement: first, NumElements: n, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+                },
+            };
+            // SAFETY: a slot of ours and a live buffer covering the range.
+            unsafe { host.device.CreateShaderResourceView(&buffer, Some(&desc), at) };
+        };
+        let title = 3;
+        let twin_slot = heap.cpu(heap.raw + title);
+        assert!(heap.twin(title).is_some(), "title slots have raw twins");
+        // On 16 bytes: 48 bytes of constants at 0x110, read as 256.
+        assert!(constant_twinned(&buffer, base + 0x110, 48, heap.at(title), heap.twin(title)));
+        heap.put(title);
+        heap.twin_made(title, true);
+        let made = bytes(twin_slot);
+        raw(0x110 / 4, 256 / 4, beside);
+        let expected = bytes(beside);
+        raw(0x110 / 4, 256 / 4, twin_slot);
+        assert!(made == expected || made == bytes(twin_slot), "the twin is a raw view of the constants' bytes");
+        // On 256 bytes: the slot is a constant buffer view of them too.
+        assert!(constant_twinned(&buffer, base + 0x200, 48, heap.at(title), heap.twin(title)));
+        heap.put(title);
+        heap.twin_made(title, true);
+        let made = bytes(heap.cpu(title));
+        let cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: base + 0x200, SizeInBytes: 256 };
+        // SAFETY: slots of ours; the range lies in the live buffer.
+        unsafe { host.device.CreateConstantBufferView(Some(&cbv), beside) };
+        let expected = bytes(beside);
+        // SAFETY: as above.
+        unsafe { host.device.CreateConstantBufferView(Some(&cbv), heap.cpu(title)) };
+        assert!(made == expected || made == bytes(heap.cpu(title)), "the slot is a constant buffer view of the bytes");
+        // On 8 bytes: nothing made (the table is not the title's).
+        assert!(!constant_twinned(&buffer, base + 0x108, 48, heap.at(title), heap.twin(title)));
         // SAFETY: a plain query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }

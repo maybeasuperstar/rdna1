@@ -591,6 +591,9 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// One of its shaders is listed in `VICTORY_SKIP_PIPELINES` ([`is_skipped`]).
+    #[cfg(windows)]
+    listed: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -665,11 +668,12 @@ pub(crate) fn making() -> u64 {
 #[cfg(all(windows, feature = "diagnostics"))]
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
-/// Shader hashes as printed in the pipeline diagnostics.
-#[cfg(all(windows, feature = "diagnostics"))]
+/// Shader hashes as printed in the pipeline diagnostics, split by commas,
+/// spaces or lines.
+#[cfg(windows)]
 fn parse_skip_hashes(value: &str) -> Vec<String> {
     value
-        .split(',')
+        .split([',', ' ', '\t', '\r', '\n'])
         .map(str::trim)
         .filter(|hash| !hash.is_empty())
         .filter_map(|hash| {
@@ -686,25 +690,79 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
-fn skipped_shader(p: &Pipeline) -> Option<&str> {
-    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    let hashes = HASHES.get_or_init(|| {
-        let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_hashes(&value)
-    });
+/// The hashes of `VICTORY_SKIP_PIPELINES` (a list) and of the file
+/// `VICTORY_SKIP_PIPELINES_FILE` names (kept outside the repository: they
+/// are the title's), read once.
+#[cfg(windows)]
+fn skip_hashes() -> &'static std::collections::HashSet<String> {
+    static HASHES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    HASHES.get_or_init(|| {
+        let mut text = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
+        if let Some(path) = std::env::var_os("VICTORY_SKIP_PIPELINES_FILE") {
+            match std::fs::read_to_string(&path) {
+                Ok(file) => {
+                    text.push(',');
+                    text.push_str(&file);
+                }
+                Err(error) => tracing::warn!(?path, %error, "VICTORY_SKIP_PIPELINES_FILE not read"),
+            }
+        }
+        let hashes: std::collections::HashSet<String> = parse_skip_hashes(&text).into_iter().collect();
+        if !hashes.is_empty() {
+            tracing::info!(count = hashes.len(), "VICTORY_SKIP_PIPELINES: shaders whose draws and dispatches are left out");
+        }
+        hashes
+    })
+}
+
+/// The first of `shaders` listed in [`skip_hashes`]; said once per pipeline
+/// made, so a run shows which listed shaders the title uses.
+#[cfg(windows)]
+fn listed_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
+    let hashes = skip_hashes();
     if hashes.is_empty() {
         return None;
     }
-    p.shaders
-        .iter()
-        .find(|shader| hashes.contains(&shader.hash))
-        .map(|shader| shader.hash.as_str())
+    let hash = shaders.iter().find(|shader| hashes.contains(&shader.hash))?.hash.as_str();
+    tracing::info!(hash, "pipeline listed in VICTORY_SKIP_PIPELINES");
+    Some(hash)
 }
 
 #[cfg(all(windows, feature = "diagnostics"))]
+fn skipped_shader(p: &Pipeline) -> Option<&str> {
+    if !p.listed {
+        return None;
+    }
+    let hashes = skip_hashes();
+    p.shaders.iter().find(|shader| hashes.contains(&shader.hash)).map(|shader| shader.hash.as_str())
+}
+
+/// Draws and dispatches left out by [`is_skipped`] since the last
+/// [`take_skips`].
+#[cfg(windows)]
+static SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`SKIPS`], zeroed (the `VICTORY_AB` phase lines).
+#[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
+pub(crate) fn take_skips() -> u64 {
+    SKIPS.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a draw or dispatch with `this` is left out: one of its shaders is
+/// listed ([`skip_hashes`]) and the switch is on (always, unless
+/// `VICTORY_AB` names `VICTORY_SKIP_PIPELINES`; ROADMAP #137, the ray-tracing
+/// work list of `VIctory-LITE`).
+#[cfg(windows)]
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(pipeline(this)).is_some()
+    if this.is_null() || !pipeline(this).listed {
+        return false;
+    }
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    if crate::ab::pick("VICTORY_SKIP_PIPELINES") == Some(false) {
+        return false;
+    }
+    SKIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    true
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -776,6 +834,8 @@ fn hand_out(
         b.pipelines.push(host.clone());
         b.whole = false;
     }
+    #[cfg(windows)]
+    let listed = listed_shader(&shaders).is_some();
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -783,6 +843,8 @@ fn hand_out(
         host,
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        listed,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -989,13 +1051,17 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(all(windows, feature = "diagnostics"))]
+    #[cfg(windows)]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
         assert!(super::parse_skip_hashes(" , ").is_empty());
         assert_eq!(
             super::parse_skip_hashes(" 0123456789ABCDEF, 0123456789abcde, xyz, 0011223344556677,"),
             ["0123456789abcdef", "0011223344556677"]
+        );
+        assert_eq!(
+            super::parse_skip_hashes("0123456789abcdef\r\n0011223344556677 8899aabbccddeeff\n"),
+            ["0123456789abcdef", "0011223344556677", "8899aabbccddeeff"]
         );
     }
 

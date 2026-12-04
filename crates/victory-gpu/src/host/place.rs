@@ -262,14 +262,14 @@ impl HostList {
                 from.refresh(self, src as u64, len as u64);
                 let offset = from.offset(src as u64);
                 if from.buffer.as_raw() == to.buffer.as_raw() {
-                    let Some(between) = self.between(host, len as u64) else {
+                    let Some((between, between_at)) = self.between(host, len as u64) else {
                         return false;
                     };
                     unsafe {
-                        self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
+                        self.list.CopyBufferRegion(&between, between_at, &from.buffer, offset, len as u64);
                         self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                         wait_for_all(host, &self.list);
-                        self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
+                        self.list.CopyBufferRegion(&to.buffer, at, &between, between_at, len as u64);
                     }
                 } else {
                     unsafe { self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64) };
@@ -301,31 +301,61 @@ impl HostList {
     /// For a copy of `[src, src + len)` into a texture: a buffer (readable by
     /// copies) that holds what shaders wrote there, at this place of the list.
     /// `None` where shaders do not write it.
-    pub(crate) fn place_source(&self, src: usize, len: usize) -> Option<ID3D12Resource> {
+    pub(crate) fn place_source(&self, src: usize, len: usize) -> Option<(ID3D12Resource, u64)> {
         if !on() {
             return None;
         }
         let host = host()?;
         let from = shaders_own(src, len)?;
-        let between = self.between(host, len as u64)?;
+        let (between, between_at) = self.between(host, len as u64)?;
         from.refresh(self, src as u64, len as u64);
         STATS[3].fetch_add(1, Ordering::Relaxed);
         // SAFETY: an open list; live buffers, ranges inside them.
         unsafe {
             wait_for_all(host, &self.list);
-            self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64);
+            self.list.CopyBufferRegion(&between, between_at, &from.buffer, from.offset(src as u64), len as u64);
             self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             wait_for_all(host, &self.list);
         }
-        Some(between)
+        Some((between, between_at))
     }
 
-    /// A buffer on the card for this recording alone.
-    fn between(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
+    /// Room on the card for this recording alone, for `len` bytes copied
+    /// there and out again: the buffer and where in it. A region of the frame
+    /// ring (`crate::vram::frame_ring`, no buffer is made), at a multiple of
+    /// 512 as a copy into a texture wants; a buffer of its own, at 0, when the
+    /// ring is full or off.
+    ///
+    /// The caller copies into it from the common state (a first use) or from
+    /// COPY_SOURCE, where the list's earlier uses left the ring's buffer: that
+    /// move is made here, so the caller's copy always finds it a destination.
+    /// It leaves it COPY_SOURCE, and the list closes it back to COMMON
+    /// (`HostList::rings_common`).
+    fn between(&self, host: &Host, len: u64) -> Option<(ID3D12Resource, u64)> {
+        use crate::vram::frame_ring::{self, Class};
+        if let Some(slab) = frame_ring::alloc(Class::CopyBetween, len) {
+            let used = {
+                let mut deferred = self.deferred();
+                deferred.leases.push(slab.lease);
+                std::mem::replace(&mut deferred.between_ring, true)
+            };
+            if used {
+                // SAFETY: an open list; the ring's buffer, which this list's
+                // earlier copies left in COPY_SOURCE.
+                unsafe {
+                    self.list.ResourceBarrier(&[transition(
+                        &slab.buffer,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                }
+            }
+            return Some((slab.buffer, slab.offset));
+        }
         let buffer = host.uav_buffer(len.next_multiple_of(1 << 16))?;
         name(&buffer, || "bytes between copies".into());
         self.keep(&buffer);
-        Some(buffer)
+        Some((buffer, 0))
     }
 }
 

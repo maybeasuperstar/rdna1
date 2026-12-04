@@ -32,6 +32,9 @@ use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
 
+/// Módulo B's scoreboard from this side (B0).
+mod census;
+
 const MIB: usize = 1 << 20;
 
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).
@@ -189,6 +192,16 @@ pub extern "system" fn XMemVirtualAlloc(
     // Write-combined (0x400): memory the title's CPU writes and does not read.
     if !at.is_null() {
         victory_gpu::title_memory_kind(at as usize, size, asked & 0x400 != 0);
+    }
+    // Módulo B's scoreboard: the reservations (where the windows of private
+    // memory lie) and the sizes committed.
+    if !at.is_null() && crate::placar::on() {
+        if constrained {
+            victory_gpu::title_virtual_reserved(at as usize, size, flags, asked);
+        }
+        if kind & MEM_COMMIT != 0 {
+            census::committed(size);
+        }
     }
     note_protection(asked, kind, flags, at as usize, size);
     at
@@ -402,6 +415,9 @@ struct Section {
     window: std::sync::OnceLock<usize>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    /// Pages of it the title freed ([`XMemFreePhysicalPages`]): their memory
+    /// goes back to the system only with the whole section.
+    freed: AtomicUsize,
 }
 
 impl Section {
@@ -498,6 +514,9 @@ impl Drop for Section {
                 })
             };
         }
+        PHYSICAL_TALLY[3].fetch_add(1, Ordering::Relaxed);
+        PHYSICAL_TALLY[4].fetch_add((self.pages * PAGE) as u64, Ordering::Relaxed);
+        PHYSICAL_TALLY[5].fetch_add((self.freed.load(Ordering::Relaxed) * PAGE) as u64, Ordering::Relaxed);
         victory_gpu::title_memory_section_gone(self.handle as usize);
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.handle) };
@@ -688,12 +707,20 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
     victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
+    PHYSICAL_TALLY[0].fetch_add(size as u64, Ordering::Relaxed);
+    PHYSICAL_TALLY[1].fetch_add(1, Ordering::Relaxed);
+    say_physical_tally();
     let section = Arc::new(Section {
         handle,
         pages: n,
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        freed: AtomicUsize::new(0),
     });
+    if crate::placar::on() {
+        PLACAR_SECTIONS.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&section));
+        crate::placar::start();
+    }
     let mut table = page_table_mut();
     let first = table.next_page;
     table.next_page += n * FRAMES;
@@ -730,8 +757,43 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     // Dropped without the lock: the last page of a section unmaps its window.
     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
     drop(table);
+    for slice in &gone {
+        slice.section.freed.fetch_add(1, Ordering::Relaxed);
+    }
+    PHYSICAL_TALLY[2].fetch_add((gone.len() * PAGE) as u64, Ordering::Relaxed);
     drop(gone);
+    say_physical_tally();
     1
+}
+
+/// Bytes of physical pages the title allocated (0) in how many calls (1),
+/// freed (2); sections gone (3), their bytes (4), and the bytes of freed
+/// pages among them (5). Freed pages of sections still alive keep their
+/// memory, committed if they were ever touched: (2) less (5).
+static PHYSICAL_TALLY: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// [`PHYSICAL_TALLY`] in the log, at most every ten seconds.
+fn say_physical_tally() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed().as_secs() < 10) {
+            return;
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    let [allocated, calls, freed, sections_gone, gone_bytes, freed_gone] =
+        PHYSICAL_TALLY.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let mib = |b: u64| b >> 20;
+    tracing::info!(
+        allocated_mib = mib(allocated),
+        calls,
+        freed_mib = mib(freed),
+        sections_gone,
+        sections_gone_mib = mib(gone_bytes),
+        freed_still_held_mib = mib(freed.saturating_sub(freed_gone)),
+        "title physical pages since the start (freed pages keep their memory until their whole section goes)"
+    );
 }
 
 /// A view of our own on consecutive slices of one section, committed and
@@ -1225,6 +1287,13 @@ pub extern "system" fn XMemMapPhysicalPages(
         let table = page_table();
         pages.iter().map(|page| table.pages.get(page).cloned()).collect()
     };
+    if crate::placar::on() {
+        for (k, slice) in slices.iter().enumerate() {
+            if let Some(slice) = slice {
+                census::mapped(base + k * PAGE, slice);
+            }
+        }
+    }
     let mut i = 0;
     while i < n {
         let Some(first) = slices[i].clone() else {
@@ -1380,6 +1449,9 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
                     break;
                 }
                 let slice = table.pages.get(&page).cloned();
+                if let Some(slice) = &slice {
+                    census::mapped(to, slice);
+                }
                 if page != 0 && slice.is_none() {
                     tracing::warn!(page, "XMemMapPhysicalPagesScatter: unknown page");
                     ok = false;
@@ -1948,9 +2020,20 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // shortcut: the figure is not yet the title's own memory alone (its
     // heaps and the pages it mapped); count those if this line shows the
     // title asking.
+    // At the first asking and at most every ten seconds after it (every
+    // 1,024th asking showed only the first in a whole run).
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static SAID: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let asked = ASKED.fetch_add(1, Ordering::Relaxed);
-    if asked.is_multiple_of(1024) {
+    let say = {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        let due = said.is_none_or(|t| t.elapsed().as_secs() >= 10);
+        if due {
+            *said = Some(std::time::Instant::now());
+        }
+        due
+    };
+    if say {
         tracing::info!(
             asked = asked + 1,
             which = _which,
@@ -2018,6 +2101,77 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XMemTransferMemory),
         ],
     }
+}
+
+/// The title's sections, for the scoreboard (`VICTORY_PLACAR=1`).
+static PLACAR_SECTIONS: Mutex<Vec<std::sync::Weak<Section>>> = Mutex::new(Vec::new());
+
+/// Pages of a scoreboard chunk: 16 MiB of a section, the unit a section of
+/// its own per chunk would be committed in.
+const PLACAR_CHUNK_PAGES: usize = (16 << 20) / PAGE;
+
+/// The scoreboard's line of the title's physical pages: sections and their
+/// pages; the views mapped now, their bytes and the distinct pages they
+/// show; the 16 MiB chunks of the sections with a page mapped now, by how
+/// full of mapped pages (under a quarter, to three quarters, more), and
+/// what committing those chunks whole would take against the pages mapped.
+pub(crate) fn placar_line() {
+    let sections: Vec<Arc<Section>> = PLACAR_SECTIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .collect();
+    let pages: usize = sections.iter().map(|s| s.pages).sum();
+    let chunks_all: usize = sections.iter().map(|s| s.pages.div_ceil(PLACAR_CHUNK_PAGES)).sum();
+    // Taken under the mapping lock and let go at once: section, first page,
+    // pages, per view.
+    let views: Vec<(usize, usize, usize)> = {
+        let physical = physical();
+        physical
+            .views
+            .values()
+            .map(|(len, slice)| (Arc::as_ptr(&slice.section) as usize, slice.index, len / PAGE))
+            .collect()
+    };
+    let mapped_bytes: usize = views.iter().map(|v| v.2 * PAGE).sum();
+    let mut shown = std::collections::HashSet::new();
+    for &(section, first, n) in &views {
+        for page in first..first + n {
+            shown.insert((section, page));
+        }
+    }
+    let mut per_chunk: HashMap<(usize, usize), usize> = HashMap::new();
+    for &(section, page) in &shown {
+        *per_chunk.entry((section, page / PLACAR_CHUNK_PAGES)).or_default() += 1;
+    }
+    let mut fill = [0usize; 3];
+    for &n in per_chunk.values() {
+        let i = if n * 4 < PLACAR_CHUNK_PAGES {
+            0
+        } else if n * 4 <= PLACAR_CHUNK_PAGES * 3 {
+            1
+        } else {
+            2
+        };
+        fill[i] += 1;
+    }
+    let mib = |pages: usize| (pages * PAGE) >> 20;
+    tracing::info!(
+        sections = sections.len(),
+        pages_mib = mib(pages),
+        views = views.len(),
+        mapped_mib = mapped_bytes >> 20,
+        distinct_pages_mapped_mib = mib(shown.len()),
+        chunks_touched = per_chunk.len(),
+        chunks_all,
+        chunks_under_a_quarter = fill[0],
+        chunks_to_three_quarters = fill[1],
+        chunks_fuller = fill[2],
+        touched_chunks_whole_mib = mib(per_chunk.len() * PLACAR_CHUNK_PAGES),
+        "placar xmem: the title's physical pages by 16 MiB chunk of their sections"
+    );
+    census::line();
 }
 
 #[cfg(test)]

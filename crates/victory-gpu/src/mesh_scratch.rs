@@ -6,6 +6,14 @@
 //! [`MeshScratch::recycle`], returned to [`FREE_CHUNKS`] on list reset up to
 //! `VICTORY_MESH_FREE_MB`, and retired via [`crate::host::retire`] when past
 //! the cap or when a list drops.
+//!
+//! With the frame ring on (`crate::vram::frame_ring`, on by default) a
+//! chunk is first cut from the ring that serves its pool ([`ScratchPool::ring`]):
+//! no buffer is made, no residency waited for. Its region goes back to the ring
+//! when the list's last submission has finished ([`MeshScratch::reset`]) and
+//! the ring buffer goes back to COMMON when the list closes
+//! ([`MeshScratch::ring_to_common`]); a ring that is full or too small for
+//! the chunk leaves it to the old path below.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -13,6 +21,7 @@ use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::{host, name, retire};
+use crate::vram::frame_ring::{self, Leases};
 
 /// Default-heap memory a list's mesh fallback draws write and read: per
 /// [`ScratchPool`], chunks handed out in order, each draw getting a region
@@ -38,22 +47,37 @@ impl MeshScratch {
     /// Allocates a region of at least `len` bytes from `pool`.
     pub(crate) fn alloc(&mut self, len: u64, pool: ScratchPool) -> Option<ScratchRegion> {
         self.pools[pool as usize].region(len, pool.floor(), |size| {
+            // A region of the ring that serves the pool, if it has one.
+            if let Some(slab) = frame_ring::alloc(pool.ring(), size) {
+                return Some(Made { buffer: slab.buffer, base: slab.offset, lease: Some(slab.lease) });
+            }
             // A free chunk of that size (chunk sizes are powers of two from
             // the pools' floors up), else a new one.
             {
                 let mut free = FREE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(i) = free.iter().position(|&(_, s)| s == size) {
                     MESH_FREE_BYTES.fetch_sub(size, Ordering::Relaxed);
-                    return Some(free.swap_remove(i).0);
+                    return Some(Made::own(free.swap_remove(i).0));
                 }
             }
-            let buffer = host()?.uav_buffer(size)?;
+            let buffer = host()?.uav_buffer_local(size)?;
             MESH_CHUNKS_MADE.fetch_add(1, Ordering::Relaxed);
             let total = MESH_CHUNK_BYTES.fetch_add(size, Ordering::Relaxed) + size;
             tracing::debug!(size, total_mib = total >> 20, "mesh fallback chunk made");
             name(&buffer, || format!("mesh fallback {pool:?} {size:#x}"));
-            Some(buffer)
+            Some(Made::own(buffer))
         })
+    }
+
+    /// The ring buffers this list moved out of COMMON, for the barriers that
+    /// return them there before the list closes (a ring buffer is one
+    /// resource, and the next list expects to find it in COMMON). They rest
+    /// in UNORDERED_ACCESS between draws. Each is named once.
+    pub(crate) fn ring_to_common(&mut self) -> Vec<ID3D12Resource> {
+        self.pools
+            .iter_mut()
+            .filter_map(|pool| std::mem::take(&mut pool.ring_touched).then(|| pool.ring_buffer.clone()).flatten())
+            .collect()
     }
 
     /// Reuses already-transitioned chunks for subsequent draws on the same list.
@@ -65,6 +89,10 @@ impl MeshScratch {
     /// retires excess chunks past the cap. Call only after the list's last
     /// submission has finished (chunks have decayed to COMMON).
     pub(crate) fn reset(&mut self) {
+        // The regions of the ring are free: nothing of the list's runs.
+        for pool in &mut self.pools {
+            pool.leases.release_done();
+        }
         let mut excess = Vec::new();
         {
             let mut free = FREE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
@@ -99,6 +127,14 @@ pub(crate) enum ScratchPool {
 }
 
 impl ScratchPool {
+    /// The ring that serves the pool.
+    fn ring(self) -> frame_ring::Class {
+        match self {
+            Self::Data => frame_ring::Class::Data,
+            Self::Commands => frame_ring::Class::Commands,
+        }
+    }
+
     /// The pool's smallest chunk; bigger regions get a chunk of their own
     /// (a power of two, kept for later draws). A list's draws reuse one
     /// chunk ([`MeshScratch::recycle`]), so each list holds about a chunk per
@@ -132,12 +168,45 @@ fn data_chunk() -> u64 {
     })
 }
 
-/// Chunks (buffer, size, bytes used since the reset, used as a UAV since the
-/// reset) and the chunk being filled.
+/// A chunk a pool takes: made for it or taken from the free ones (`base` 0,
+/// no lease), or cut from a ring.
+struct Made {
+    buffer: ID3D12Resource,
+    /// Byte offset of the chunk in `buffer` (a ring's buffer holds many).
+    base: u64,
+    lease: Option<frame_ring::RingLease>,
+}
+
+impl Made {
+    fn own(buffer: ID3D12Resource) -> Self {
+        Self { buffer, base: 0, lease: None }
+    }
+}
+
+/// A chunk of a pool: its buffer, its size, the bytes used since the reset,
+/// whether it was used as a UAV since the reset, where it starts in the
+/// buffer and whether the buffer is a ring's.
+struct Chunk {
+    buffer: ID3D12Resource,
+    size: u64,
+    used: u64,
+    touched: bool,
+    base: u64,
+    ring: bool,
+}
+
+/// Chunks and the chunk being filled. The chunks cut from a ring share its
+/// buffer, so that buffer's first use since the reset is the pool's
+/// (`ring_touched`), not the chunk's.
 #[derive(Default)]
 struct Pool {
-    chunks: Vec<(ID3D12Resource, u64, u64, bool)>,
+    chunks: Vec<Chunk>,
     current: usize,
+    /// The ring's regions the chunks hold.
+    leases: Leases,
+    /// The list used the ring's buffer since the reset, and which.
+    ring_touched: bool,
+    ring_buffer: Option<ID3D12Resource>,
 }
 
 /// Mesh fallback chunks no list holds, in COMMON, by size. A list takes
@@ -277,49 +346,60 @@ impl Pool {
         &mut self,
         len: u64,
         floor: u64,
-        make: impl FnOnce(u64) -> Option<ID3D12Resource>,
+        make: impl FnOnce(u64) -> Option<Made>,
     ) -> Option<ScratchRegion> {
         let len = len.max(16).next_multiple_of(256);
         // The chunk being filled, else the next one big enough (chunks past
         // the current one are unused since the reset), else a new one.
         let mut at = self.current;
         while at < self.chunks.len() {
-            let (_, size, used, _) = &self.chunks[at];
-            if used + len <= *size {
+            let chunk = &self.chunks[at];
+            if chunk.used + len <= chunk.size {
                 break;
             }
             at += 1;
         }
         if at == self.chunks.len() {
             let size = floor.max(len.next_power_of_two());
-            self.chunks.push((make(size)?, size, 0, false));
+            let made = make(size)?;
+            let ring = made.lease.is_some();
+            if let Some(lease) = made.lease {
+                self.leases.push(lease);
+                self.ring_buffer = Some(made.buffer.clone());
+            }
+            self.chunks.push(Chunk { buffer: made.buffer, size, used: 0, touched: false, base: made.base, ring });
         }
         self.current = at;
-        let (buffer, _, used, touched) = &mut self.chunks[at];
-        let region = ScratchRegion {
-            buffer: buffer.clone(),
-            offset: *used,
-            first: !*touched,
-        };
-        *used += len;
-        *touched = true;
+        let chunk = &mut self.chunks[at];
+        // A ring's buffer is one resource for all its chunks: it is out of
+        // COMMON for the whole list after its first use.
+        let first = if chunk.ring { !self.ring_touched } else { !chunk.touched };
+        let region = ScratchRegion { buffer: chunk.buffer.clone(), offset: chunk.base + chunk.used, first };
+        chunk.used += len;
+        chunk.touched = true;
+        self.ring_touched |= chunk.ring;
         Some(region)
     }
 
     #[cfg(test)]
     fn reset(&mut self) {
-        for (_, _, used, touched) in &mut self.chunks {
-            (*used, *touched) = (0, false);
+        for chunk in &mut self.chunks {
+            (chunk.used, chunk.touched) = (0, false);
         }
+        self.ring_touched = false;
         self.current = 0;
     }
 
-    /// Hands every chunk back (after the list's last submission finished:
-    /// they have decayed to COMMON), for any list to take
-    /// ([`FREE_CHUNKS`]).
+    /// Hands every chunk made for the pool back (after the list's last
+    /// submission finished: they have decayed to COMMON), for any list to
+    /// take ([`FREE_CHUNKS`]). The ring's chunks hold nothing of their own:
+    /// their regions go back with [`Leases::release_done`], or when the
+    /// pool is dropped.
     fn release(&mut self) -> impl Iterator<Item = (ID3D12Resource, u64)> + '_ {
         self.current = 0;
-        self.chunks.drain(..).map(|(buffer, size, _, _)| (buffer, size))
+        self.ring_buffer = None;
+        self.ring_touched = false;
+        self.chunks.drain(..).filter(|chunk| !chunk.ring).map(|chunk| (chunk.buffer, chunk.size))
     }
 
     /// Every region free again within the list: the draw that used them
@@ -327,8 +407,8 @@ impl Pool {
     /// waits for its reads, so later draws may write the same bytes.
     /// Chunks keep their state (`touched`).
     fn recycle(&mut self) {
-        for (_, _, used, _) in &mut self.chunks {
-            *used = 0;
+        for chunk in &mut self.chunks {
+            chunk.used = 0;
         }
         self.current = 0;
     }
@@ -394,7 +474,7 @@ mod tests {
         let mut region = |pool: &mut Pool, len| {
             pool.region(len, FLOOR, |size| {
                 made.push(size);
-                Some(buffer(&device))
+                Some(super::Made::own(buffer(&device)))
             })
             .unwrap()
         };
@@ -457,7 +537,7 @@ mod tests {
         let mut region = |pool: &mut Pool, len| {
             pool.region(len, COMMANDS_CHUNK, |size| {
                 made.push(size);
-                Some(buffer(&device))
+                Some(super::Made::own(buffer(&device)))
             })
             .unwrap()
         };

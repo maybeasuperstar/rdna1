@@ -535,6 +535,32 @@ pub(crate) fn cover(at: usize, len: usize) -> Cover {
     cover_in(&views().views, at, len)
 }
 
+/// What the views show of `[at, at + len)`, in address order, as pieces of
+/// sections: `(section, offset, bytes)`, views that follow one another in
+/// memory and in one section alike joined (`crate::vmem`'s scoreboard).
+pub(crate) fn section_pieces(at: usize, len: usize) -> Vec<(usize, u64, usize)> {
+    section_pieces_in(&views().views, at, len)
+}
+
+fn section_pieces_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize) -> Vec<(usize, u64, usize)> {
+    let end = at.saturating_add(len);
+    let first = views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at);
+    let rest = views.range(at.saturating_add(1)..end.max(at.saturating_add(1)));
+    let mut pieces: Vec<(usize, usize, u64, usize)> = Vec::new(); // address, section, offset, bytes
+    for (&base, &(bytes, section, offset)) in first.into_iter().chain(rest) {
+        let (from, to) = (base.max(at), base.saturating_add(bytes).min(end));
+        if from >= to {
+            continue;
+        }
+        let offset = offset + (from - base) as u64;
+        match pieces.last_mut() {
+            Some((a, s, o, b)) if *a + *b == from && *s == section && *o + *b as u64 == offset => *b += to - from,
+            _ => pieces.push((from, section, offset, to - from)),
+        }
+    }
+    pieces.into_iter().map(|(_, s, o, b)| (s, o, b)).collect()
+}
+
 /// The whole stretch of views around `[at, at + len)` that follow one
 /// another in memory and in one section alike, if the range is one run of a
 /// section ([`Cover::Run`]): its first address, its bytes, the section and
@@ -1383,6 +1409,36 @@ pub(crate) mod tests {
         assert_eq!(stretch_in(&views, at + 5 * K64, 2 * K64), None, "into the other section");
         assert_eq!(stretch_in(&views, at + 6 * K64, K64), Some((at + 6 * K64, K64, 8, 16 * K64 as u64)));
         assert_eq!(stretch_in(&views, at + 7 * K64, K64), None, "the gap");
+    }
+
+    /// Módulo B's scoreboard: views that follow one another in memory and in
+    /// their section are one piece; another section, a jump in the section
+    /// or a gap starts another; the range clips the first and last.
+    #[test]
+    fn section_pieces_join_views_that_follow_in_their_section() {
+        let mut views = BTreeMap::new();
+        let at = 0x7_3000_0000usize;
+        for (k, n) in [(0usize, 2usize), (2, 3)] {
+            views.insert(at + k * K64, (n * K64, 9, ((10 + k) * K64) as u64));
+        }
+        views.insert(at + 5 * K64, (K64, 8, 0));
+        views.insert(at + 6 * K64, (K64, 9, 40 * K64 as u64));
+        views.insert(at + 8 * K64, (K64, 9, 41 * K64 as u64));
+        assert_eq!(
+            section_pieces_in(&views, at + 100, 9 * K64),
+            vec![
+                (9, 10 * K64 as u64 + 100, 5 * K64 - 100),
+                (8, 0, K64),
+                (9, 40 * K64 as u64, K64),
+                (9, 41 * K64 as u64, K64),
+            ]
+        );
+        assert_eq!(section_pieces_in(&views, at, 8 * K64 + 100), {
+            let mut all = section_pieces_in(&views, at, 8 * K64);
+            all.push((9, 41 * K64 as u64, 100));
+            all
+        });
+        assert_eq!(section_pieces_in(&views, at + 7 * K64, K64), vec![], "the gap");
     }
 
     /// What the runtime forgets when memory is mapped anew.

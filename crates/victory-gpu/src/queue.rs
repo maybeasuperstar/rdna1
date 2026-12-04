@@ -586,6 +586,9 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
+    if crate::placar::on() && !this.is_null() {
+        crate::placar::submitted(queue(this).kind, count as usize);
+    }
     let _called = crate::timeline::span("the title's ExecuteCommandLists");
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();

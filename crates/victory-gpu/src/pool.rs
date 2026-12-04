@@ -39,7 +39,7 @@ const STAGING_KEPT: usize = 8;
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
-/// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
+/// [`SPARE_KEPT`] while the card is `Normal` ([`crate::host::keep_freed`]), else [`SPARE`].
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     if !crate::residency::on() {
@@ -69,8 +69,20 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
-    match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+    use crate::vram::budget;
+    let state = memory.map(|_| {
+        budget::observe(memory);
+        budget::state_now()
+    });
+    spares_in(state, keep)
+}
+
+/// [`SPARE_KEPT`] empty blocks while the card's memory is `Normal`
+/// ([`crate::vram::budget`]: below 92 % of the budget, and below 87 % after it
+/// was tight), else [`SPARE`].
+fn spares_in(state: Option<crate::vram::budget::VramState>, keep: bool) -> usize {
+    match state {
+        Some(crate::vram::budget::VramState::Normal) if keep => SPARE_KEPT,
         _ => SPARE,
     }
 }
@@ -370,6 +382,28 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// by us that new textures take first.
 pub(crate) fn texture_room() -> u64 {
     (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+}
+
+/// Bytes of the pieces textures hold now ([`texture_room`] is what is not
+/// held of the blocks).
+pub(crate) fn held_bytes() -> u64 {
+    HELD.load(Ordering::Relaxed)
+}
+
+/// Bytes of the texture blocks made (the free part of them included).
+pub(crate) fn blocks_bytes() -> u64 {
+    // The ledger reads this from anywhere (even under other locks): a pool
+    // busy being changed gives the last count rather than a wait.
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    match TEXTURES.try_lock() {
+        Ok(pool) => {
+            let bytes = pool.blocks() as u64 * BLOCK;
+            LAST.store(bytes, Ordering::Relaxed);
+            bytes
+        }
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().blocks() as u64 * BLOCK,
+        Err(std::sync::TryLockError::WouldBlock) => LAST.load(Ordering::Relaxed),
+    }
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
@@ -783,10 +817,12 @@ mod tests {
 
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
-        assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
-        assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
-        assert_eq!(spares(None, true), SPARE);
+        use crate::vram::budget::VramState::*;
+        assert_eq!(spares_in(Some(Normal), true), SPARE_KEPT);
+        assert_eq!(spares_in(Some(Tight), true), SPARE);
+        assert_eq!(spares_in(Some(Critical), true), SPARE);
+        assert_eq!(spares_in(Some(Normal), false), SPARE);
+        assert_eq!(spares_in(None, true), SPARE);
     }
 
     #[test]

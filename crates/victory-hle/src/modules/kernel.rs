@@ -429,9 +429,53 @@ fn title_priority(asked: i32) -> i32 {
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let as_set = *AS_SET.get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
-    let priority = if as_set { priority } else { title_priority(priority) };
+    let given = if as_set { priority } else { title_priority(priority) };
     // SAFETY: the title passes a thread handle.
-    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
+    let ok = unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, given) };
+    if crate::placar::on() && crate::placar::first(&PRIORITIES_SEEN, 96) {
+        // SAFETY: the same handle.
+        let id = unsafe { windows_sys::Win32::System::Threading::GetThreadId(thread) };
+        tracing::info!(thread = id, asked = priority, given, ok, "placar: the title sets a thread's priority");
+    }
+    ok
+}
+
+/// Calls of [`SetThreadPriority`] and [`SetThreadGroupAffinity`] logged.
+static PRIORITIES_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static AFFINITIES_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The title pins its threads to processors with the console's masks: as
+/// asked, on the PC's processors of the same numbers. Passed through; with
+/// `VICTORY_PLACAR=1` the first calls are logged (thread, mask asked, what
+/// the thread had, whether the system took it).
+pub extern "system" fn SetThreadGroupAffinity(
+    thread: *mut c_void,
+    affinity: *const windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY,
+    previous: *mut windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY,
+) -> i32 {
+    let mut had = windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY::default();
+    let out = if previous.is_null() { &raw mut had } else { previous };
+    // SAFETY: the title's arguments, passed on; `out` is valid either way.
+    let ok = unsafe { windows_sys::Win32::System::Threading::SetThreadGroupAffinity(thread, affinity, out) };
+    if crate::placar::on() && crate::placar::first(&AFFINITIES_SEEN, 96) {
+        let error = if ok == 0 { std::io::Error::last_os_error().raw_os_error().unwrap_or(0) } else { 0 };
+        // SAFETY: the same handle.
+        let id = unsafe { windows_sys::Win32::System::Threading::GetThreadId(thread) };
+        // SAFETY: the title's affinity, if any, and ours.
+        let (asked, group) = if affinity.is_null() { (0, 0) } else { unsafe { ((*affinity).Mask, (*affinity).Group) } };
+        // SAFETY: filled by the call (or zero).
+        let before = unsafe { (*out).Mask };
+        tracing::info!(
+            thread = id,
+            group,
+            asked = format_args!("{asked:#x}"),
+            before = format_args!("{before:#x}"),
+            ok,
+            error,
+            "placar: the title pins a thread to processors"
+        );
+    }
+    ok
 }
 
 pub(crate) fn module() -> HleModule {
@@ -442,6 +486,7 @@ pub(crate) fn module() -> HleModule {
             "kernelbase.dll",
             "api-ms-win-core-libraryloader-*",
             "api-ms-win-core-processthreads-*",
+            "api-ms-win-core-processtopology-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
@@ -469,6 +514,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
+            hle_export!(SetThreadGroupAffinity),
         ],
     }
 }

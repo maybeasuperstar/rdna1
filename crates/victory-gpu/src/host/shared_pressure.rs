@@ -1,20 +1,15 @@
-//! Tracks DXGI local (VRAM) and non-local (shared system RAM) memory pressure
-//! so the sweep, window eviction, and scratch pools tighten before `0x8007000E`.
+//! Tracks DXGI non-local (shared system RAM) memory pressure so the sweep,
+//! window eviction, and scratch pools tighten before `0x8007000E`. The card's
+//! own memory is `crate::vram::budget`'s.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const THRESHOLD_PCT: u64 = 80;
 const CRITICAL_PCT: u64 = 90;
-/// Card memory (DXGI local) use, in percent of its budget, from which objects
-/// let go (retired mesh chunks among them) are dropped sooner
-/// (room for the buffers copied into the card, before the budget is full).
-const VRAM_HIGH_PCT: u64 = 90;
 const LOG_INTERVAL_MS: u64 = 10_000;
 
 static PRESSURED: AtomicBool = AtomicBool::new(false);
 static CRITICAL: AtomicBool = AtomicBool::new(false);
-static VRAM_PRESSURED: AtomicBool = AtomicBool::new(false);
-static VRAM_HIGH: AtomicBool = AtomicBool::new(false);
 static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Returns `true` when DXGI non-local usage reaches [`THRESHOLD_PCT`]% of
@@ -35,38 +30,12 @@ pub(super) fn critical_from_video(video: Option<[u64; 4]>) -> bool {
     shared_budget > 0 && shared_used.saturating_mul(100) >= shared_budget.saturating_mul(CRITICAL_PCT)
 }
 
-/// Returns `true` when DXGI local (card VRAM) usage reaches or exceeds its
-/// budget (risk of WDDM demotion into shared memory).
-pub(super) fn vram_from_video(video: Option<[u64; 4]>) -> bool {
-    let Some([own_budget, own_used, _, _]) = video else {
-        return false;
-    };
-    own_budget > 0 && own_used >= own_budget
-}
-
-/// Returns `true` when DXGI local (card VRAM) usage reaches
-/// [`VRAM_HIGH_PCT`]% of its budget.
-pub(super) fn vram_high_from_video(video: Option<[u64; 4]>) -> bool {
-    let Some([own_budget, own_used, _, _]) = video else {
-        return false;
-    };
-    own_budget > 0 && own_used.saturating_mul(100) >= own_budget.saturating_mul(VRAM_HIGH_PCT)
-}
-
 pub(super) fn update(video: Option<[u64; 4]>) -> bool {
     let high = from_video(video);
     let crit = critical_from_video(video);
-    let vram_high = vram_from_video(video);
     PRESSURED.store(high, Ordering::Relaxed);
     CRITICAL.store(crit, Ordering::Relaxed);
-    VRAM_PRESSURED.store(vram_high, Ordering::Relaxed);
-    VRAM_HIGH.store(vram_high_from_video(video), Ordering::Relaxed);
     high
-}
-
-/// Card memory is at [`VRAM_HIGH_PCT`]% of its budget or more.
-pub(crate) fn vram_high() -> bool {
-    VRAM_HIGH.load(Ordering::Relaxed)
 }
 
 pub(crate) fn active() -> bool {
@@ -75,10 +44,6 @@ pub(crate) fn active() -> bool {
 
 pub(crate) fn critical() -> bool {
     CRITICAL.load(Ordering::Relaxed)
-}
-
-pub(crate) fn vram_active() -> bool {
-    VRAM_PRESSURED.load(Ordering::Relaxed)
 }
 
 fn idle_limits(ram_idle_ms: u64, shared_high: bool, shared_critical: bool) -> (u64, u64) {
@@ -197,40 +162,16 @@ mod tests {
     }
 
     #[test]
-    fn vram_pressure_triggers_at_or_above_budget() {
-        assert!(!vram_from_video(None));
-        assert!(!vram_from_video(Some([0, 100, 1000, 0])));
-        assert!(!vram_from_video(Some([4758, 4757, 7474, 5000])));
-        assert!(vram_from_video(Some([4758, 4758, 7474, 5000])));
-        assert!(vram_from_video(Some([4758, 5008, 7474, 7730])));
-    }
-
-    #[test]
-    fn vram_high_triggers_at_90_percent_of_the_budget() {
-        assert!(!vram_high_from_video(None));
-        assert!(!vram_high_from_video(Some([0, 100, 1000, 0])));
-        assert!(!vram_high_from_video(Some([1000, 899, 7474, 0])));
-        assert!(vram_high_from_video(Some([1000, 900, 7474, 0])));
-        assert!(vram_high_from_video(Some([4758, 5008, 7474, 0])));
-        // Below the budget (no demotion yet) but already high.
-        assert!(vram_high_from_video(Some([4758, 4300, 7474, 0])) && !vram_from_video(Some([4758, 4300, 7474, 0])));
-    }
-
-    #[test]
     fn update_sets_and_clears_both_pressure_states() {
         assert!(update(Some([4758, 5008, 1000, 850])));
         assert!(active());
         assert!(!critical());
-        assert!(vram_active());
-        assert!(vram_high());
         assert!(update(Some([4758, 5008, 1000, 920])));
         assert!(active());
         assert!(critical());
         assert!(!update(Some([4758, 4200, 1000, 500])));
         assert!(!active());
         assert!(!critical());
-        assert!(!vram_active());
-        assert!(!vram_high());
     }
 
     #[test]

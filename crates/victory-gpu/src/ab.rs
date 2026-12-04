@@ -98,12 +98,15 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     let (was, will) = (bits(p.number), bits(number));
     let (mean, median, most) = summary(&mut p.frames);
     let on: Vec<&str> = asked.switches.iter().enumerate().filter(|(n, _)| was >> n & 1 != 0).map(|(_, s)| s.as_str()).collect();
+    // Left out by `VICTORY_SKIP_PIPELINES` over the whole phase.
+    let skipped = crate::pipeline::take_skips();
     tracing::info!(
-        "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {most:.1}, {:.0} draws a frame",
+        "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {most:.1}, {:.0} draws a frame, {:.1} skipped a frame",
         p.number,
         on.join(" "),
         p.frames.len(),
-        p.draws as f64 / p.frames.len().max(1) as f64
+        p.draws as f64 / p.frames.len().max(1) as f64,
+        skipped as f64 / p.frames.len().max(1) as f64
     );
     for (n, switch) in asked.switches.iter().enumerate() {
         change(switch, was >> n & 1 != 0, will >> n & 1 != 0);

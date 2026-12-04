@@ -25,6 +25,8 @@ use crate::mesh_scratch::ScratchPool;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
+mod title_tables;
+
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
@@ -445,6 +447,10 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// R3-1 (`title_tables`): tables of this list, by the same key, and
+    /// whether the title's own slots serve them (every constant buffer
+    /// read in place).
+    title_tables: std::collections::HashMap<(u64, u32, u64), bool, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -657,6 +663,7 @@ impl State {
             crate::descriptor::release_dynamic(heap, first, n);
         }
         self.fresh_tables.clear();
+        self.title_tables.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -1013,6 +1020,12 @@ pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
 /// Passes that made no texture because the card had no room
 /// (`crate::resource::room`), for the memory line.
 pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
+
+/// The last pass of textures picked by index on a full card: slots whose
+/// new host copy was refused for want of the card's room, and the bytes of
+/// title memory their views show (0 for texture objects). Not the slots
+/// "waiting for their memory": those wait for the title to map it.
+pub(crate) static HEAP_TEXTURES_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Frames after a whole upload of a texture picked by index at which its
 /// memory is looked at again, each counted from the look before.
@@ -1756,7 +1769,6 @@ impl State {
         allow_fallback: bool,
         first: usize,
     ) -> bool {
-        #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
@@ -2668,6 +2680,10 @@ impl State {
             once!("textures picked by index: the card has no room for more; they wait");
         }
         let mut refused = 0;
+        let mut refused_bytes = 0u64;
+        for c in &HEAP_TEXTURES_REFUSED {
+            c.store(0, Ordering::Relaxed);
+        }
         // Room again: the slots held back while the card was full are due
         // now (`full_card_pass`).
         if room {
@@ -2843,10 +2859,12 @@ impl State {
             }
             let mut partly = None;
             let mut there = None;
+            let mut need = 0u64;
             if let Some(View::Placed(false, resource, desc)) = heap.handle(index).and_then(crate::descriptor::view) {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(&desc);
                 let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
+                need = len;
                 let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
@@ -2898,6 +2916,9 @@ impl State {
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
                 if !has_its_texture {
                     refused += 1;
+                    refused_bytes += need;
+                    HEAP_TEXTURES_REFUSED[0].store(refused, Ordering::Relaxed);
+                    HEAP_TEXTURES_REFUSED[1].store(refused_bytes, Ordering::Relaxed);
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
                         // (`most`), or until the card has room; the pass
@@ -3166,9 +3187,9 @@ impl State {
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         // It may write the arguments a window holds clamped.
         self.window = None;
-        #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
@@ -4410,6 +4431,20 @@ impl State {
                 }
                 (table, n, h.0)
             };
+            // R3-1: a table whose constant buffers the card all reads in
+            // place is read through the title's own slots (`title_tables`).
+            if group.has_cbv
+                && title_tables::on()
+                && let Some(title) = heap.index(table).filter(|first| first + n <= host.count())
+                && *self
+                    .title_tables
+                    .entry(key)
+                    .or_insert_with(|| title_tables::every_constant_in_place(table, n))
+            {
+                title_tables::from_title(list, group, &selected, host, table, title, n);
+                crate::placar::fresh_table(crate::placar::Fresh::Title, n);
+                continue;
+            }
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
@@ -4472,6 +4507,10 @@ impl State {
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, first, n));
+            // The scoreboard (R3): whether a constant buffer of this table
+            // had to be copied (else every one is read in place, and the
+            // title's own slots could have served).
+            let mut cbv_copied = false;
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -4552,6 +4591,7 @@ impl State {
                                 None => crate::port_cbv::copied(true),
                             }
                         }
+                        cbv_copied = true;
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
                             host.make_null(index);
                             continue;
@@ -4590,6 +4630,14 @@ impl State {
                     }
                 }
             }
+            crate::placar::fresh_table(
+                match (group.has_cbv, cbv_copied) {
+                    (false, _) => crate::placar::Fresh::Span,
+                    (true, false) => crate::placar::Fresh::InPlace,
+                    (true, true) => crate::placar::Fresh::Copied,
+                },
+                n,
+            );
             made.push((slot, first * 32));
         }
         made
@@ -4900,8 +4948,8 @@ impl State {
         count: Option<u64>,
     ) -> bool {
         // Skip before the argument clamp can mutate the indirect buffer.
-        #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
+            #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         }

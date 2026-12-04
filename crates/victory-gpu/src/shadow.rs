@@ -259,8 +259,28 @@ fn card_limits() -> (u64, u64) {
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// For the scoreboard (`crate::placar`): bytes alive of copies' card sides,
+/// of their "before" twins, and of windows' card sides.
+pub(crate) fn card_side_bytes() -> [u64; 3] {
+    [
+        CARD_BYTES[0].load(Ordering::Relaxed),
+        CARD_BYTES[1].load(Ordering::Relaxed),
+        WINDOW_CARD_BYTES.load(Ordering::Relaxed),
+    ]
+}
+
 /// Bytes of title-memory-by-address (RT BVH) arenas placed in local VRAM.
 static BY_ADDRESS_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Bytes the card holds for buffer copies: card sides, their "before" twins
+/// and windows' card sides (the arenas by address are among the windows'),
+/// each counted once ([`crate::vram::ledger`]).
+pub(crate) fn frame_buffer_bytes() -> u64 {
+    CARD_BYTES[0]
+        .load(Ordering::Relaxed)
+        .saturating_add(CARD_BYTES[1].load(Ordering::Relaxed))
+        .saturating_add(WINDOW_CARD_BYTES.load(Ordering::Relaxed))
+}
 
 /// Local-VRAM buffer breakdown for the HUD: `[card_buffers_and_windows, bvh_arenas]`.
 pub(crate) fn vram_breakdown() -> [u64; 2] {
@@ -273,44 +293,11 @@ pub(crate) fn vram_breakdown() -> [u64; 2] {
     [buf, bvh]
 }
 
-/// Whether the texture queue leaves room on the card for the card copies
-/// of title buffers that are not made yet
-/// (`VICTORY_CARD_ROOM_FOR_BUFFERS=1`; off by default).
-///
-/// The copies are made in one burst when the world loads (run 189: 94 of
-/// its 95 within two seconds, right before the first world frame), and
-/// [`card_for`] makes one only while the card is under eight tenths of its
-/// budget. That held as long as the textures picked by index filled the
-/// card after the burst. Since the texture queue keeps packed neighbours
-/// (52b8060) it fills the card while the world loads: 85% and more at the
-/// burst in runs 190 to 192, so one copy of 95 was made, the CPU looked
-/// for shader writes in 600 to 720 MB a frame where it had been 30, and
-/// the frame went from about 240 to 370-470 ms.
-///
-/// With the switch, the texture queue's rule (`resource::room`) counts the
-/// part of [`card_limits`]' second number that no copy has taken yet as
-/// used, and a copy may be made up to nine tenths of the budget: the room
-/// it takes was kept for it. After the burst what is kept is what the
-/// burst left of the limit (87 MB of 1,024 in run 189).
-///
-/// On by default from the build after run 199
-/// (`VICTORY_CARD_ROOM_FOR_BUFFERS=0`: off, as before). Run 193 had it on and still made 31 copies of 95: the copies
-/// and the world's render targets (+1,603 MB) arrive in the same first
-/// world frame and raced for the 448 MB left under the line, and a copy
-/// turned down is not asked for again (`lookup` asks once), while its room
-/// went on being kept (616 MB to the end of the run). So now: the texture
-/// queue also keeps room for the targets (`resource::targets_room_kept`),
-/// a copy is made up to 97 hundredths of the budget (its room was kept),
-/// and the room of a copy turned down is given up ([`CARD_REFUSED`]).
-fn card_room_kept_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ROOM_FOR_BUFFERS").is_none_or(|v| v != "0"))
-}
-
 /// Title buffers big enough for a copy in the card's memory that were
 /// turned down for want of room, since the start, and their bytes: their
 /// copies stay in the PC's memory for as long as the title keeps the
-/// buffers, so no room is kept for them any more.
+/// buffers. (The texture queue no longer keeps room for copies not made
+/// yet: `crate::vram::ledger` counts what is made.)
 static CARD_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Title buffers turned down because the copies already made hold
@@ -319,22 +306,6 @@ static CARD_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// in ms): said at most every 10 s, as this cap turned down 5 buffers of 137
 /// MiB in a run and no line told.
 static CARD_CAPPED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-
-/// The bytes of the card's memory the texture queue leaves free for card
-/// copies of title buffers not made yet ([`card_room_kept_on`]): 0 with
-/// the switch off or without card copies.
-pub(crate) fn card_room_kept() -> u64 {
-    if !card_room_kept_on() || !cards() {
-        return 0;
-    }
-    // Not more than such copies came to in any session, whatever they may
-    // come to: on a card of 24 GB a quarter of its budget was kept for them,
-    // 5 GB that never came (941 MB in 97 copies after fifteen minutes), and
-    // no texture was made any more with 5 GB of the card free (session
-    // play-1125-0127: 1,453 passes refused, the ground and people black).
-    const SEEN: u64 = 1 << 30;
-    card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
-}
 
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
@@ -449,18 +420,13 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
-    // Only while the card has room: with this copy on it, a fifth of the
-    // budget the system gives us must still be free. Copies are made when
-    // the world loads, before the textures fill the card; the texture
-    // queue's own rule (`resource::room`: nine tenths of the budget) counts
-    // them, so the card's use stays where it was and the textures' share
-    // shrinks by the copies' bytes, at most `card_limits`' second number.
-    // (With `card_room_kept_on` the texture queue kept this copy's room
-    // free, and the copy may go up to the queue's own line.)
-    let hundredths = if card_room_kept_on() { 97 } else { 80 };
-    if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 100 * hundredths
-    {
+    // Only while the card has room: the card is not critical and its use with
+    // this copy stays under the hard cap (`crate::vram::budget`). Nothing is
+    // kept free for a copy not made yet: the texture queue counts what is
+    // made, and the card's own limit for copies is `card_limits` below.
+    let sample = crate::vram::budget::observe(host.video_memory());
+    if !crate::vram::budget::admit_frame_buffer(sample, size) {
+        let (budget, used) = (sample.budget, sample.used);
         // Said, with the numbers it was decided by: run 193 made 31 copies
         // of 95 and no line named the others. The first 64, then every
         // 32nd.
@@ -468,12 +434,12 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         let bytes = CARD_REFUSED[1].fetch_add(size, Ordering::Relaxed) + size;
         if n <= 64 || n.is_multiple_of(32) {
             tracing::info!(
-                "no card copy for a title buffer of {} KiB: the card has {} MB in use of a budget of {} MB and a copy is made up to \
-                 {} MB; the copies made hold {} MB of at most {} MB; {} buffers turned down so far ({} MB), frame {}",
+                "no card copy for a title buffer of {} KiB: the card has {} MB in use of a budget of {} MB (state {:?}) and a copy is made up to {} MB; the copies made hold {} MB of at most {} MB; {} buffers turned down so far ({} MB), frame {}",
                 size >> 10,
                 used >> 20,
                 budget >> 20,
-                (budget / 100 * hundredths) >> 20,
+                crate::vram::budget::state_now(),
+                crate::vram::budget::hard_cap(budget) >> 20,
                 CARD_BYTES[0].load(Ordering::Relaxed) >> 20,
                 most >> 20,
                 n,
@@ -5452,6 +5418,32 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
     let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
     spans.extend(loose.keys().map(|&(start, len)| (start, len, true)));
     spans
+}
+
+/// A window asked for within this long (and frames) is recent for Módulo
+/// B's scoreboard (#132: the windows nothing asks for any more hold most
+/// of the holes?).
+const RECENT_MS: u64 = 1000;
+const RECENT_FRAMES: u64 = 2;
+
+/// For Módulo B's scoreboard (`crate::vmem`): each window outside buffers
+/// once, with what was asked of it.
+pub(crate) fn window_asks() -> Vec<crate::vmem::Asked> {
+    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let mut seen = std::collections::HashSet::new();
+    loose
+        .values()
+        .filter(|s| seen.insert(Arc::as_ptr(s) as usize))
+        .map(|s| crate::vmem::Asked {
+            start: s.start,
+            len: s.len,
+            low: s.asked[0].load(Ordering::Relaxed),
+            high: s.asked[1].load(Ordering::Relaxed),
+            no_length: s.unsized_asks.load(Ordering::Relaxed) > 0,
+            placed: s.place.is_some(),
+            recent: !crate::host::long_ago(s.used.load(Ordering::Relaxed), RECENT_MS, RECENT_FRAMES),
+        })
+        .collect()
 }
 
 /// The copy of the innermost title buffer holding `[address, address +

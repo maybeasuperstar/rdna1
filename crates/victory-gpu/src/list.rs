@@ -21,6 +21,11 @@ use crate::resource::PAGEABLE_IIDS;
 #[cfg(windows)]
 pub(crate) mod thin;
 
+pub(crate) mod allocators;
+
+/// The title's lists alive (Módulo B's scoreboard, `crate::vmem`).
+pub(crate) static TITLE_LISTS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
 /// Diagnostics: times the method it opens (`methodstat`); nothing otherwise.
 macro_rules! timed {
     ($name:literal) => {
@@ -391,11 +396,20 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
+    let ring = allocators::on();
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if !ran.contains(&i) {
+            continue;
+        }
+        // With the ring of allocators, what it recorded has run: its
+        // allocators go back to the ring whether the list is kept or not.
+        if ring {
+            host.give_back_allocators();
+        }
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
             continue;
         }
         // Its command allocators keep what it ever recorded at its largest:
@@ -406,8 +420,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
-        // goes, its allocators stay.
-        host.reset();
+        // goes, its allocators stay (with the ring, they went: the list
+        // waits dormant).
+        host.park();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
@@ -602,6 +617,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
+        // Its next recording takes an allocator of the size of this one's.
+        if let Some(next) = list.host.as_ref() {
+            next.list.hint_from(&host.list);
+        }
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
@@ -680,6 +699,10 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
+        // Its next recording takes an allocator of the size of this one's.
+        if let Some(next) = list.host.as_ref() {
+            next.list.hint_from(&host.list);
+        }
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         if !gate.is_empty() || earlier.iter().any(|p| !p.waits.is_empty()) {
@@ -786,6 +809,7 @@ fn new_list(
 fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
     #[cfg(not(windows))]
     let _ = thin;
+    TITLE_LISTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let list = Box::new(List {
         object: match (crate::device::newer(), thin) {
             (true, false) => Object::new(&NEWER_LIST_FUNCTIONS),
@@ -849,7 +873,11 @@ extern "system" fn list_query(this: This, iid: *const Iid, out: *mut This) -> HR
     object::answer(LIST, iid, object::is(iid, &LIST_IIDS).then_some(this), out)
 }
 extern "system" fn list_release(this: This) -> u32 {
-    object::release_boxed::<List>(this)
+    let left = object::release_boxed::<List>(this);
+    if left == 0 {
+        TITLE_LISTS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    left
 }
 extern "system" fn list_type(this: This) -> u32 {
     // SAFETY: `this` is one of our lists.
@@ -893,8 +921,12 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.gate.clear();
     }
     #[cfg(windows)]
+    // Its host list has not been submitted since it was given to the list
+    // (a submission takes the host list it runs and leaves a new one): with
+    // the ring of allocators it is parked, and takes an allocator again at
+    // its first command.
     with_state(this, |host, state| {
-        host.reset();
+        host.park();
         state.reset(pipeline);
     });
     crate::pipeline::bound(pipeline);
@@ -1277,9 +1309,9 @@ extern "system" fn copy_texture_region(
             let Some(data) = buffer_range(src.resource, src.footprint.offset, bytes) else {
                 return;
             };
-            let buffer = match list.place_source(data as usize, bytes as usize) {
+            let (buffer, at) = match list.place_source(data as usize, bytes as usize) {
                 // What shaders wrote to it, at this place of the list.
-                Some(buffer) => buffer,
+                Some(placed) => placed,
                 None => {
                     let Some((buffer, staging)) = list.upload(host, bytes) else {
                         return;
@@ -1288,15 +1320,15 @@ extern "system" fn copy_texture_region(
                     // report its address as MEM_FREE, so use the host-upload
                     // path.
                     list.defer_fill_buffer(&buffer, staging, data, bytes as usize);
-                    buffer
+                    (buffer, 0)
                 }
             };
             from.resource = buffer.as_raw().cast_const().cast();
-            from.footprint.offset = 0;
+            from.footprint.offset = at;
             #[cfg(feature = "diagnostics")]
             {
                 // SAFETY: a live buffer.
-                read = Some((unsafe { buffer.GetGPUVirtualAddress() }, bytes));
+                read = Some((unsafe { buffer.GetGPUVirtualAddress() } + at, bytes));
             }
             _upload = buffer;
         } else {
@@ -1699,7 +1731,7 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
 /// host follows one: the counts are threads, not groups (`draw.rs`
 /// `THREAD_DIMENSIONS`; the ray-tracing structure builder dispatches this way).
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
-    count_dispatch();
+    count_dispatch(this);
     #[cfg(windows)]
     with_state(this, |list, s| s.dispatch(list, x, y, z, flags));
     #[cfg(not(windows))]
@@ -2012,19 +2044,19 @@ mod state {
         first: u32,
         first_instance: u32,
     ) {
-        super::count_draw();
+        super::count_draw(this);
         with_state(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
-        super::count_dispatch();
+        super::count_dispatch(this);
         with_state(this, |list, s| s.dispatch(list, x, y, z, 0));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
-        super::count_draw();
+        super::count_draw(this);
         if y * z != 1 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
@@ -2041,7 +2073,7 @@ mod state {
         indirect: u64,
         _payload: u64,
     ) {
-        super::count_draw();
+        super::count_draw(this);
         if indirect != 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
@@ -2057,7 +2089,7 @@ mod state {
         base: i32,
         first_instance: u32,
     ) {
-        super::count_draw();
+        super::count_draw(this);
         with_state(this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
@@ -2092,16 +2124,26 @@ mod state {
     pub(super) use super::ignored_state as viewports;
 }
 
-fn count_draw() {
+fn count_draw(this: This) {
     DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    placar_op(this, crate::placar::Op::Draw);
+}
+
+/// For the scoreboard (`crate::placar`): `op` recorded by `this` list, by
+/// its kind.
+fn placar_op(this: This, op: crate::placar::Op) {
+    if crate::placar::on() && !this.is_null() {
+        // SAFETY: the title passes one of our lists.
+        crate::placar::list_op(unsafe { (*this.cast::<List>()).kind }, op);
+    }
 }
 
 /// Draws of the kinds the host does not run yet (indirect, mesh), and
 /// dispatches, counted per frame for the log.
 /// shortcut: dropped until their shaders translate (decision 0007).
 #[cfg(not(windows))]
-extern "system" fn draw(_: This) {
-    count_draw();
+extern "system" fn draw(this: This) {
+    count_draw(this);
 }
 
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
@@ -2123,7 +2165,7 @@ extern "system" fn execute_indirect(
     count_offset: u64,
 ) {
     timed!("list::execute_indirect");
-    count_draw();
+    count_draw(this);
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
@@ -2188,12 +2230,13 @@ pub(crate) fn take_indirect() -> u64 {
     INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-fn count_dispatch() {
+fn count_dispatch(this: This) {
     DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    placar_op(this, crate::placar::Op::Dispatch);
 }
 #[cfg(not(windows))]
-extern "system" fn dispatch(_: This) {
-    count_dispatch();
+extern "system" fn dispatch(this: This) {
+    count_dispatch(this);
 }
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2337,6 +2380,7 @@ pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
 }
 
 fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
+    placar_op(this, crate::placar::Op::Wait);
     let wait = ValueWait {
         address,
         comparison,
@@ -2418,11 +2462,13 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
 /// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
     timed!("list::write32");
+    placar_op(this, crate::placar::Op::Write);
     defer_write(this, address, Written::Value(u64::from(value)), 4);
     value_written(this, address, u64::from(value));
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
     timed!("list::write64");
+    placar_op(this, crate::placar::Op::Write);
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
     let what = match flags {

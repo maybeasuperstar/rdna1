@@ -700,7 +700,8 @@ fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::
 /// status entry written (`S`: array, number, when enqueued, when written),
 /// the title's first look at it after (`P`: array, when written, when
 /// seen), every file opened (`F`), and each second what the title's mapping
-/// calls cost (`M`, `xmem::map_costs`). Times are milliseconds since the
+/// calls cost (`M`, `xmem::map_costs`) and the PC's memory (`W`,
+/// `stream_log::ram`). Times are milliseconds since the
 /// Unix epoch.
 pub(crate) mod stream_log {
     use super::*;
@@ -719,6 +720,9 @@ pub(crate) mod stream_log {
                     if let Some(costs) = super::super::xmem::map_costs() {
                         line(format_args!("M\t{}\t{costs}", now()));
                     }
+                    if let Some(ram) = ram() {
+                        line(format_args!("W\t{}\t{ram}", now()));
+                    }
                     if let Some(log) = log() {
                         let _ = log.lock().unwrap_or_else(|e| e.into_inner()).flush();
                     }
@@ -732,6 +736,61 @@ pub(crate) mod stream_log {
     pub(crate) fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_LOG").is_some())
+    }
+
+    /// The PC's memory each second (`W`), beside what the title's mapping
+    /// calls cost (`M`): physical memory available and in the file cache,
+    /// commit and its limit (all MB), and of this process the working set,
+    /// the private commit (MB) and the page faults since the last line
+    /// (soft and hard). A mapping call costs 0.03 ms in some windows of a
+    /// run and 3-7 ms in others (ROADMAP #123-#124): these say whether the
+    /// slow ones are the PC short of memory.
+    fn ram() -> Option<String> {
+        use std::sync::atomic::AtomicU64;
+        use windows_sys::Win32::System::ProcessStatus::{
+            K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION, PROCESS_MEMORY_COUNTERS,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        static FAULTS: AtomicU64 = AtomicU64::new(0);
+        const MB: usize = 1 << 20;
+        let mut system = PERFORMANCE_INFORMATION { cb: size_of::<PERFORMANCE_INFORMATION>() as u32, ..Default::default() };
+        let mut process =
+            PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+        // SAFETY: structures of the sizes given, written by the calls.
+        let asked = unsafe {
+            K32GetPerformanceInfo(&mut system, system.cb) != 0
+                && K32GetProcessMemoryInfo(GetCurrentProcess(), &mut process, process.cb) != 0
+        };
+        if !asked {
+            return None;
+        }
+        let pages = |n: usize| n * system.PageSize / MB;
+        let faults = u64::from(process.PageFaultCount);
+        let before = FAULTS.swap(faults, Ordering::Relaxed);
+        Some(format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            pages(system.PhysicalAvailable),
+            pages(system.SystemCache),
+            pages(system.CommitTotal),
+            pages(system.CommitLimit),
+            process.WorkingSetSize / MB,
+            process.PagefileUsage / MB,
+            if before == 0 { 0 } else { faults.wrapping_sub(before) & u64::from(u32::MAX) }
+        ))
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn the_memory_line_has_seven_numbers_that_make_sense() {
+        let first: Vec<u64> = ram().unwrap().split('\t').map(|n| n.parse().unwrap()).collect();
+        assert_eq!(first.len(), 7);
+        let [available, _cache, commit, limit, working_set, private, faults] = first[..] else { unreachable!() };
+        assert!(available > 0 && commit > 0 && commit <= limit, "{first:?}");
+        assert!(working_set > 0 && private > 0, "{first:?}");
+        assert_eq!(faults, 0, "the first line has no faults before it");
+        let _touched: Vec<u8> = vec![1; 64 << 20];
+        let second: Vec<u64> = ram().unwrap().split('\t').map(|n| n.parse().unwrap()).collect();
+        assert!(second[6] > 0, "64 MB touched fault pages in: {second:?}");
     }
 
     /// Milliseconds since the Unix epoch.

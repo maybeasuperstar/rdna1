@@ -402,13 +402,55 @@ pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
 pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-/// The colour twin of title texture `this`, if it has one.
+/// The colour twin of title texture `this`, if it has one. With `create`
+/// (the use is unordered access) a depth texture that asked for both and has
+/// none yet is given one ([`twin_made`]).
 #[cfg(windows)]
-pub(crate) fn twin(this: This) -> Option<std::sync::Arc<Twin>> {
+pub(crate) fn twin(this: This, create: bool) -> Option<std::sync::Arc<Twin>> {
     if this.is_null() {
         return None;
     }
-    hosted(this, true).and_then(|made| made.1)
+    let (host, twin) = hosted(this, true)?;
+    if twin.is_some() || !create {
+        return twin;
+    }
+    twin_made(this, &host)
+}
+
+/// Whether twins wait for the first unordered access use
+/// (`VICTORY_TWIN_LAZY=0`: made with the depth texture, as before). A twin is
+/// as big as its depth texture, and the title asks for depth and unordered
+/// access of textures it may never write through unordered access: those
+/// held a second texture each for nothing.
+#[cfg(windows)]
+fn twins_lazy() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TWIN_LAZY").is_none_or(|v| v != "0"))
+}
+
+/// Makes the twin of `this`, whose host copy is `host`, once: the first
+/// unordered access use. `None` if the texture takes none, the host would not
+/// make it, or the host copy was replaced meanwhile (the next use finds the
+/// new one).
+#[cfg(windows)]
+fn twin_made(this: This, host: &std::sync::Arc<HostTexture>) -> Option<std::sync::Arc<Twin>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let r = resource(this);
+    if r.desc.flags & 6 != 6 || r.host.twin_tried.load(Relaxed) {
+        return None;
+    }
+    let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    let (current, twin) = made.as_mut()?;
+    if !std::sync::Arc::ptr_eq(current, host) {
+        return None;
+    }
+    if twin.is_none() && !r.host.twin_tried.swap(true, Relaxed) {
+        // Born behind (bit 1): the depth texture may hold what the title
+        // drew before the first unordered access use, and the list that
+        // uses the twin first is given it by a copy ([`HostList::prelude`]).
+        *twin = twin_texture(&r.desc, &host.texture, 2);
+    }
+    twin.clone()
 }
 
 /// The twin's texture, for the unordered access views of `this`.
@@ -419,10 +461,11 @@ pub(crate) fn twin_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
+    let twin = twin(this, true)?;
     // SAFETY: as in `host_resource`: the twin lives as long as the host
-    // copy, which a depth texture keeps until the title releases it.
-    twin.map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
+    // copy, which a depth texture keeps until the title releases it (a twin
+    // made later is kept for good: `twin_made` sets it once).
+    Some(unsafe { &*std::ptr::from_ref(&twin.colour.texture) })
 }
 
 /// The texture of the twin of the depth plane of `this`, a depth texture
@@ -434,8 +477,7 @@ pub(crate) fn twin_plane_resource<'a>(
     if this.is_null() {
         return None;
     }
-    let (_, twin) = hosted(this, true)?;
-    let twin = twin?;
+    let twin = twin(this, true)?;
     // SAFETY: as in `twin_resource`.
     twin.plane
         .as_ref()
@@ -457,6 +499,7 @@ pub(crate) fn twin_plane_resource<'a>(
 fn twin_texture(
     desc: &ResourceDesc,
     depth: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    behind: u32,
 ) -> Option<std::sync::Arc<Twin>> {
     use std::sync::atomic::Ordering::Relaxed;
     use windows::Win32::Graphics::Direct3D12::*;
@@ -519,6 +562,7 @@ fn twin_texture(
         return None;
     };
     let _ = crate::host::resident(&host.device, &texture);
+    crate::vram::residency::set(&texture, crate::vram::residency::Priority::High);
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
@@ -591,7 +635,7 @@ fn twin_texture(
     TWINS[0].fetch_add(1, Relaxed);
     Some(std::sync::Arc::new(Twin {
         colour: std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS)),
-        behind: std::sync::atomic::AtomicU32::new(0),
+        behind: std::sync::atomic::AtomicU32::new(behind),
         through,
         plane,
     }))
@@ -1231,6 +1275,9 @@ struct Hosted {
     used: std::sync::atomic::AtomicU64,
     /// The host refused to make it: not tried again.
     refused: std::sync::atomic::AtomicBool,
+    /// Its colour twin was tried (made, or not made and not tried again):
+    /// twins are made at the first unordered access use ([`twin_made`]).
+    twin_tried: std::sync::atomic::AtomicBool,
     /// Its host copy was let go as idle once.
     gone: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
@@ -1279,29 +1326,12 @@ pub(crate) fn read_from(layout: &victory_formats::texture::Layout, first: u32) -
     if layout.bytes_from(first) < layout.size { first } else { 0 }
 }
 
-/// The share of the card's local VRAM budget in use, in percent (cached for
-/// a tenth of a second via [`crate::host::now_ms`]).
-#[cfg(windows)]
-fn video_memory_percent() -> u64 {
-    use std::sync::atomic::Ordering::Relaxed;
-    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let tenth = crate::host::now_ms() / 100 + 1;
-    let last = LAST.load(Relaxed);
-    if last >> 8 == tenth {
-        return last & 0xff;
-    }
-    let pct = crate::host::host()
-        .and_then(|h| h.video_memory())
-        .and_then(|[budget, used, ..]| (budget > 0).then(|| ((u128::from(used) * 100) / u128::from(budget)).min(255) as u64))
-        .unwrap_or(0);
-    LAST.store((tenth << 8) | pct, Relaxed);
-    pct
-}
-
 /// How many of a streamed placed 2D texture's largest mips to skip so no side
-/// passes `VICTORY_TEXTURE_MAX` (0: uncapped; unset: 1024, then 512 from 92 %
-/// of the VRAM budget and 256 from 97 %, after `VIctory-vitesse` 7ada43b6).
-/// Keeps 16 GB cards from filling VRAM and stalling thousands of textures.
+/// passes `VICTORY_TEXTURE_MAX` (0: uncapped; unset: 1024 while the card's
+/// memory is `Normal`, 512 when it is `Tight` and 256 when `Critical`,
+/// [`crate::vram::budget::VramState`]: the floor of 512 holds until the card
+/// is critical). Keeps 16 GB cards from filling VRAM and stalling thousands of
+/// textures.
 #[cfg(windows)]
 fn over_cap(desc: &ResourceDesc) -> u32 {
     static SET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -1313,10 +1343,10 @@ fn over_cap(desc: &ResourceDesc) -> u32 {
     if set == Some(0) {
         return 0;
     }
-    let max = set.unwrap_or_else(|| match video_memory_percent() {
-        0..92 => 1024,
-        92..97 => 512,
-        _ => 256,
+    let max = set.unwrap_or_else(|| match crate::vram::budget::state() {
+        crate::vram::budget::VramState::Normal => 1024,
+        crate::vram::budget::VramState::Tight => 512,
+        crate::vram::budget::VramState::Critical => 256,
     });
     let mut skip = 0u32;
     while (desc.width >> skip) > max || (u64::from(desc.height) >> skip) > max {
@@ -1684,6 +1714,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 base = 0;
                 prefill = Some(found);
             }
+            crate::placar::texture_made(over_cap(&r.desc), base);
         }
         let texture = match texture {
             Some(texture) => Some(texture),
@@ -1693,7 +1724,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             r.host.refused.store(true, Relaxed);
             return None;
         };
-        let twin = twin_texture(&r.desc, &texture);
+        // (A twin is made at the first unordered access use: `twin_made`.)
+        let twin = if twins_lazy() { None } else { twin_texture(&r.desc, &texture, 0) };
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
         // name.
@@ -1768,11 +1800,17 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 
 /// Whether more host copies of textures the title fills may be made for
 /// shaders that pick textures by index (`draw.rs` `heap_textures`): always
-/// up to [`texture_floor_bytes`] bytes of them, beyond that while the card's
-/// memory in use by this process is under nine tenths of the budget the system
-/// gives it ([`room_percent`] says another share; `VICTORY_TEXTURE_BUDGET_MB`
-/// sets a limit on those copies' bytes instead). Past the budget the system moves the card's memory into the PC's,
-/// which ended runs 20 and 24.
+/// up to [`texture_floor_bytes`] bytes of them, beyond that while the card is
+/// not critical and the textures stay within what the card can hold with its
+/// render targets, buffer copies and scratch as they are
+/// ([`crate::vram::budget::admit_texture`]; `VICTORY_TEXTURE_BUDGET_MB` sets
+/// a limit on those copies' bytes instead). Past the budget the system moves
+/// the card's memory into the PC's, which ended runs 20 and 24.
+///
+/// Nothing is kept for what is not made yet: the render targets and buffer
+/// copies a world makes in its first frame are counted when they are made, and
+/// the sweep lets idle textures go to make room for them
+/// ([`let_go_idle`]).
 #[cfg(windows)]
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1793,116 +1831,16 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         return true;
     }
     match memory {
-        // What is kept for card copies of title buffers not made yet
-        // (`crate::shadow::card_room_kept`) and for the render targets a
-        // world makes in its first frame ([`targets_room_kept`]) counts as
-        // used.
-        Some([budget, used, ..]) => {
-            let texture_room = crate::pool::texture_room();
-            let card_kept = crate::shadow::card_room_kept();
-            let targets_kept = targets_room_kept();
-            let line = budget / 100 * room_percent();
-            let room = used.saturating_sub(texture_room) + card_kept + targets_kept < line;
+        Some(_) => {
+            let sample = crate::vram::budget::observe(memory);
+            let room = crate::vram::budget::admit_texture(sample, 0);
             if !room {
-                say_no_room([budget, used, texture_room, card_kept, targets_kept, line, filled]);
+                say_no_room(sample, filled);
             }
             room
         }
         None => filled < WITHOUT_BUDGET,
     }
-}
-
-/// The bytes of the card's memory the texture queue leaves free for
-/// render targets and other host copies the host itself writes that are
-/// not made yet: half as much again as they have held at their most this
-/// run ([`targets_kept_from_peak`], at most 3,072 MB), or, when
-/// `VICTORY_CARD_ROOM_FOR_TARGETS_MB` is set, that flat amount (3072: as
-/// before; 0: none), less what such copies hold now.
-///
-/// Measured (runs 193, 197, 198): 652 MB of them before the world, 2,255
-/// to 2,352 MB right after its first frame, 2,800 to 3,100 MB two minutes
-/// on, none of them idle (run 198's census). They are made with no room
-/// test, in the same frame as the card copies of title buffers (762 MB),
-/// after the texture queue has filled the card to its line with textures
-/// written while the world loaded (7.3 GB of them at the first world frame
-/// of run 193, of which 2.3 GB were let go again within 13 seconds). The
-/// card then stood at 99 to 100.5 % of its budget, buffer copies were
-/// turned down for good (31 of 95 made: the frame 355 ms where 95 give
-/// 238), and the queue was refused from the first world frame on. With
-/// their room kept, the queue stops that much earlier while the world
-/// loads and gets it back as the targets are made.
-#[cfg(windows)]
-pub(crate) fn targets_room_kept() -> u64 {
-    use std::sync::atomic::Ordering::Relaxed;
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
-        std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
-    });
-    // Every host texture's bytes less those of the copies the title fills.
-    let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
-    let peak = TARGETS_PEAK.fetch_max(targets, Relaxed).max(targets);
-    // Set by hand, the room stays flat as before (3072: the old default).
-    static FLAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *FLAT.get_or_init(|| std::env::var_os("VICTORY_CARD_ROOM_FOR_TARGETS_MB").is_some()) {
-        return most.saturating_sub(targets);
-    }
-    targets_kept_from_peak(most, targets, peak)
-}
-
-/// The most bytes the render targets ([`targets_room_kept`]) have held this
-/// run.
-#[cfg(windows)]
-static TARGETS_PEAK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// What [`targets_room_kept`] keeps of `most` without the flat switch: half
-/// as much again as the targets have held at their most (`peak`), at least
-/// 256 MiB, never more than `most`, less what they hold now (port of
-/// VIctory-NVIDIA PR #76).
-///
-/// The flat 3,072 MB is never given back while the targets stay well below
-/// it: with the SeriesS profile on a 6 GB card they hold about 1.3 GB, so
-/// the flat reserve left the texture queue refused ("no room") while the
-/// card's own use was still under its line.
-#[cfg(any(windows, test))]
-fn targets_kept_from_peak(most: u64, targets: u64, peak: u64) -> u64 {
-    /// Room for targets to grow into while they are still being made.
-    const LEAST: u64 = 256 << 20;
-    peak.saturating_add(peak / 2).max(LEAST).min(most).saturating_sub(targets)
-}
-
-/// Logs, at most every 10 seconds, what [`room`] weighed when it said no:
-/// `[budget, used, texture_room, card_kept, targets_kept, line, filled]`
-/// in bytes, shown in MB.
-#[cfg(windows)]
-fn say_no_room(weighed: [u64; 7]) {
-    use std::sync::atomic::Ordering::Relaxed;
-    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let now = crate::host::now_ms().max(1);
-    let last = LAST.load(Relaxed);
-    if last != 0 && now.saturating_sub(last) < 10_000 {
-        return;
-    }
-    if LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
-        return;
-    }
-    let mb = |bytes: u64| bytes >> 20;
-    let [budget, used, texture_room, card_kept, targets_kept, line, filled] = weighed;
-    let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
-    tracing::info!(
-        budget_mb = mb(budget),
-        used_mb = mb(used),
-        texture_room_mb = mb(texture_room),
-        card_kept_mb = mb(card_kept),
-        targets_kept_mb = mb(targets_kept),
-        targets_mb = mb(targets),
-        targets_peak_mb = mb(TARGETS_PEAK.load(Relaxed)),
-        line_mb = mb(line),
-        textures_mb = mb(filled),
-        "texture queue: the card has no room"
-    );
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question
@@ -1923,22 +1861,36 @@ pub(crate) fn room_lately() -> bool {
     room
 }
 
-/// The share of the card's budget, in percent, up to which host copies of
-/// textures picked by index are made ([`room`]): 90 unless
-/// `VICTORY_TEXTURE_ROOM_PERCENT` says another (50 to 97). At 90 about a
-/// tenth of the budget, 1,020 MB of 10,200, stays unused while thousands of
-/// textures wait (runs 170-174); the card copies of title buffers from
-/// 1 MiB up take 449 MB more of the card than before (941 against 492),
-/// and 94 gives the textures about that much back.
+/// Logs, at most every 10 seconds, what [`room`] weighed when it said no.
 #[cfg(windows)]
-fn room_percent() -> u64 {
-    static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *PERCENT.get_or_init(|| {
-        std::env::var("VICTORY_TEXTURE_ROOM_PERCENT")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(90, |percent| percent.clamp(50, 97))
-    })
+fn say_no_room(sample: crate::vram::budget::Sample, filled: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms().max(1);
+    let last = LAST.load(Relaxed);
+    if last != 0 && now.saturating_sub(last) < 10_000 {
+        return;
+    }
+    if LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let mb = |bytes: u64| bytes >> 20;
+    let l = crate::vram::ledger::snapshot();
+    use crate::vram::ledger::Class;
+    tracing::info!(
+        state = ?crate::vram::budget::state_now(),
+        budget_mb = mb(sample.budget),
+        used_mb = mb(sample.used),
+        hard_cap_mb = mb(crate::vram::budget::hard_cap(sample.budget)),
+        texture_quota_mb = mb(crate::vram::budget::tex_quota(sample)),
+        texture_room_mb = mb(crate::pool::texture_room()),
+        textures_mb = mb(l.textures()),
+        targets_mb = mb(l.get(Class::Targets)),
+        frame_buffers_mb = mb(l.get(Class::FrameBuffers)),
+        scratch_mb = mb(l.get(Class::Scratch)),
+        filled_mb = mb(filled),
+        "texture queue: the card has no room"
+    );
 }
 
 /// For the card accounting line ([`card_accounting`]): the title texture
@@ -2205,11 +2157,15 @@ pub(crate) fn let_go_idle() {
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
-        Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
-                + crate::shadow::card_room_kept()
-                + targets_room_kept();
-            crate::host::vram_keep(budget, used)
+        Some(video) if keep => {
+            let sample = crate::vram::budget::observe(Some(video));
+            // The pool's free blocks are in the card's use and the textures'
+            // bytes; new textures take them first.
+            let free = crate::pool::texture_room();
+            let used = sample.used.saturating_sub(free);
+            let held = crate::vram::ledger::snapshot().textures().saturating_sub(free);
+            let over = held.saturating_sub(crate::vram::budget::tex_quota(sample));
+            crate::vram::budget::keep_policy(crate::vram::budget::state_now(), sample.budget, used, over)
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
@@ -2369,6 +2325,38 @@ pub(crate) fn targets_census() -> [u64; 12] {
         }
     }
     c
+}
+
+/// For the scoreboard (`crate::placar`): textures the host renders to or
+/// writes (host copies not filled by the title, or filled and written
+/// since) and their bytes on the card, twins in; then
+/// [`crate::placar::overlap`] of their title memory (count, card bytes,
+/// title bytes summed, as a union, card bytes beyond the largest of each
+/// overlapping group).
+#[cfg(windows)]
+pub(crate) fn placar_targets() -> [u64; 7] {
+    let mut ranges = Vec::new();
+    {
+        let all = textures();
+        for &at in all.iter() {
+            // SAFETY: as in `let_go_idle`.
+            let r = unsafe { &*(at as *const Resource) };
+            let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((host, twin)) = made.as_ref() else {
+                continue;
+            };
+            if host.filled && !crate::texture::host_wrote(at) {
+                continue;
+            }
+            let bytes = host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes);
+            let len = footprint(&r.desc).map_or(0, |f| f.size);
+            ranges.push((r.data() as u64, len, bytes));
+        }
+    }
+    let count = ranges.len() as u64;
+    let bytes = ranges.iter().map(|r| r.2).sum();
+    let o = crate::placar::overlap(ranges);
+    [count, bytes, o[0], o[1], o[2], o[3], o[4]]
 }
 
 /// For the memory line: title textures with a host copy the host renders
@@ -2721,6 +2709,11 @@ fn host_texture_as(
         crate::host::name(t, || {
             format!("texture {}x{} f{} flags {:#x}", d.width, d.height, d.format, d.flags)
         });
+        // Render targets, depth textures and unordered-access textures: a
+        // frame cannot run without them, so the system pages them out last.
+        if d.flags & 0x7 != 0 {
+            crate::vram::residency::set(t, crate::vram::residency::Priority::High);
+        }
     }
     texture
 }
@@ -2862,6 +2855,7 @@ fn hand_out_resource(
             clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
             used: std::sync::atomic::AtomicU64::new(0),
             refused: std::sync::atomic::AtomicBool::new(false),
+            twin_tried: std::sync::atomic::AtomicBool::new(false),
             gone: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -4180,6 +4174,10 @@ mod tests {
         let Some(twin) = twin_resource(depth) else {
             return; // twins are turned off
         };
+        // A lazily made twin is born behind its depth texture, and the first list
+        // that uses it copies the depth texture over it; the pattern below stands
+        // for what shaders wrote, so the twin starts level here.
+        crate::resource::twin(depth, false).unwrap().behind.store(0, Relaxed);
         // SAFETY: live resources.
         let (d, t) = unsafe { (host_depth.GetDesc(), twin.GetDesc()) };
         // R24G8 typeless with depth, R8 typeless with unordered access.
@@ -4719,32 +4717,6 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(texture_floor_bytes(Some(12 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(24 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
-    }
-
-    /// The room kept for render targets follows the most they have held,
-    /// not a flat 3,072 MB.
-    #[test]
-    fn room_for_targets_follows_their_peak() {
-        const MIB: u64 = 1 << 20;
-        let most = 3072 * MIB;
-        // Targets steady at 390 MB: 195 MB kept instead of 2,682 MB.
-        assert_eq!(targets_kept_from_peak(most, 390 * MIB, 390 * MIB), 195 * MIB);
-        // While they are made: half as much again as their peak so far.
-        assert_eq!(targets_kept_from_peak(most, 650 * MIB, 650 * MIB), 325 * MIB);
-        // A peak past what the switch allows: never more than it.
-        assert_eq!(targets_kept_from_peak(most, 2900 * MIB, 2900 * MIB), 172 * MIB);
-        // Targets given back: the peak still holds what they may want.
-        assert_eq!(targets_kept_from_peak(most, 0, 2900 * MIB), most);
-    }
-
-    /// A 6 GB card with the SeriesS profile, and a run that has made no
-    /// targets yet.
-    #[test]
-    fn room_for_targets_on_a_6_gb_card() {
-        const MIB: u64 = 1 << 20;
-        let most = 3072 * MIB;
-        assert_eq!(targets_kept_from_peak(most, 1300 * MIB, 1300 * MIB), 650 * MIB);
-        assert_eq!(targets_kept_from_peak(most, 0, 0), 256 * MIB);
     }
 
     /// A placed texture viewed from a later level has a host copy of that

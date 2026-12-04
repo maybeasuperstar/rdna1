@@ -234,6 +234,22 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
     }
+    // The title's level-of-detail and cull settings (VICTORY_LOD_SCALE,
+    // VICTORY_SMALL_CULL, VICTORY_VEHICLE_LOD_BIAS; each off without it).
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        // `VICTORY_AB=<s>,VICTORY_LOD_DETAIL`: the values asked for and the
+        // title's own take turns (a run without `ab` keeps the asked ones).
+        fn live() -> Option<bool> {
+            #[cfg(any(feature = "diagnostics", feature = "ab"))]
+            return victory_hle::switched(victory_loader::detail::AB_SWITCH);
+            #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
+            None
+        }
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::detail::apply_asked(image.base(), size, live) };
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
