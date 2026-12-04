@@ -188,17 +188,68 @@ pub(crate) fn tex_quota(sample: Sample) -> u64 {
         return u64::MAX;
     }
     let l = ledger::snapshot();
-    let others = l
-        .get(Class::Targets)
-        .saturating_add(l.get(Class::FrameBuffers))
-        .saturating_add(l.get(Class::Scratch));
-    hard_cap(sample.budget).saturating_sub(others.saturating_add(driver_slack(sample, &l)))
+    quota_by(
+        hard_cap(sample.budget),
+        [l.get(Class::Targets), l.get(Class::FrameBuffers), l.get(Class::Scratch), driver_slack(sample, &l)],
+        floors(),
+    )
+}
+
+/// The quota by its numbers: `hard_cap` less `[targets, frame buffers,
+/// scratch, driver slack]`, each of the first, second and last at least its
+/// floor when there are floors ([`floors`]).
+fn quota_by(hard_cap: u64, held: [u64; 4], floors: Option<Floors>) -> u64 {
+    let [targets, frame_buffers, scratch, slack] = held;
+    let (targets, frame_buffers, slack) = match floors {
+        Some(f) => (targets.max(f.targets), frame_buffers.max(f.frame_buffers), slack.max(f.slack)),
+        None => (targets, frame_buffers, slack),
+    };
+    hard_cap.saturating_sub(targets.saturating_add(frame_buffers).saturating_add(scratch).saturating_add(slack))
+}
+
+/// What the quota expects the other classes to hold: the render targets, the
+/// buffer copies and the driver's slack of a world, which are made after the
+/// first textures (run fase2a3: 2.6 GB of textures were admitted while the
+/// targets stood at 0.73 GB and the frame buffers at 0.38 GB, and the card
+/// went `Tight` and `Critical` a second after the world's first frame, never
+/// to leave it). With the floors the quota is what the card can hold of
+/// textures *when the world has made its own*.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Floors {
+    pub targets: u64,
+    pub frame_buffers: u64,
+    pub slack: u64,
+}
+
+/// The floors, if on: `VICTORY_QUOTA_FLOORS=1` (off by default until approved:
+/// it changes `DESIGN-FASE1-VRAM.md` §3.2), with `VICTORY_QUOTA_TARGETS_MB`
+/// (1843, 1.8 GB), `VICTORY_QUOTA_FRAME_BUFFERS_MB` (512) and
+/// `VICTORY_QUOTA_SLACK_MB` (1126, 1.1 GB), the values of runs fase2a to
+/// fase2a3. The quota is the one every reader of it asks: the gate for a new
+/// block of the pool, [`admit_texture`] and [`keep_policy`]'s excess.
+pub(crate) fn floors() -> Option<Floors> {
+    static FLOORS: std::sync::OnceLock<Option<Floors>> = std::sync::OnceLock::new();
+    *FLOORS.get_or_init(|| {
+        let on = std::env::var("VICTORY_QUOTA_FLOORS").is_ok_and(|v| v.trim() == "1");
+        let mb = |name: &str, default: u64| {
+            std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default) << 20
+        };
+        let floors = on.then(|| Floors {
+            targets: mb("VICTORY_QUOTA_TARGETS_MB", 1843),
+            frame_buffers: mb("VICTORY_QUOTA_FRAME_BUFFERS_MB", 512),
+            slack: mb("VICTORY_QUOTA_SLACK_MB", 1126),
+        });
+        tracing::info!(?floors, "texture quota floors (VICTORY_QUOTA_FLOORS=1 turns them on)");
+        floors
+    })
 }
 
 /// What the card's use holds that the ledger does not name (pipelines,
-/// command buffers, alignment, the swap chain), at most 512 MiB.
+/// command buffers, alignment, the swap chain), at most 1.5 GiB. (Runs
+/// fase2a/2a1/2a2 measured 1.05–1.16 GB with no owner, steady; the earlier
+/// 512 MiB ceiling hid two thirds of it from [`tex_quota`].)
 pub(crate) fn driver_slack(sample: Sample, l: &ledger::Snapshot) -> u64 {
-    const MOST: u64 = 512 << 20;
+    const MOST: u64 = 1536 << 20;
     sample.used.saturating_sub(l.total()).min(MOST)
 }
 
@@ -217,7 +268,10 @@ pub(crate) fn admit_texture(sample: Sample, bytes: u64) -> bool {
     }
     let l = ledger::snapshot();
     let free = crate::pool::texture_room();
-    // The pool's free blocks are already in the card's use.
+    // The pool's free blocks are already in the card's use. (The state reads
+    // the use raw; the pool keeps at most `pool::TEXTURE_KEPT` empty blocks of
+    // 16 MiB, so the two bases differ by 128 MiB, 2.5 % of a 5 GiB budget, at
+    // most, where they differed by 4 GiB with the blocks of 64 MiB.)
     let used = sample.used.saturating_sub(free);
     let held = l.textures().saturating_sub(free);
     admits(state, sample.budget, used, held, bytes, tex_quota(sample))
@@ -429,6 +483,34 @@ mod tests {
         assert!(!admits(Critical, B, 100, 0, 1, q));
         assert!(!admits(Normal, B, 100, 950, 51, 1000));
         assert!(admits(Normal, B, 100, 950, 50, 1000));
+    }
+
+    /// The quota expects the targets, the buffer copies and the slack of a
+    /// world before they are made: none of the three is counted below its floor.
+    #[test]
+    fn the_quota_counts_the_others_at_their_floors() {
+        const G: u64 = 1 << 30;
+        let hard = 4_950 * (1 << 20);
+        let floors = Floors { targets: 1_843 << 20, frame_buffers: 512 << 20, slack: 1_126 << 20 };
+        // The world's first frame (run fase2a3): targets 0.73, buffers 0.38,
+        // scratch 0.11, slack 0.74 GB. As counted, 2.9 GB of room; with the
+        // floors, what is left when the world is all made.
+        let early = [750 << 20, 390 << 20, 110 << 20, 760 << 20];
+        let free = quota_by(hard, early, None);
+        let expected = quota_by(hard, early, Some(floors));
+        assert!(free > 2 * G, "{free}");
+        assert_eq!(expected, hard - ((1_843 + 512 + 110 + 1_126) << 20));
+        assert!(expected < 1_400 << 20 && expected > 1_300 << 20, "about 1.3 GB: {expected}");
+        // Past the floors the numbers stand: a world with more than the floor.
+        let big = [2_000 << 20, 600 << 20, 300 << 20, 1_500 << 20];
+        assert_eq!(quota_by(hard, big, Some(floors)), quota_by(hard, big, None));
+        // Scratch has no floor: it is counted as it is.
+        assert_eq!(
+            quota_by(hard, [0, 0, 100 << 20, 0], Some(floors)) + (100 << 20),
+            quota_by(hard, [0, 0, 0, 0], Some(floors))
+        );
+        // Never below nothing.
+        assert_eq!(quota_by(1 << 20, big, Some(floors)), 0);
     }
 
     #[test]

@@ -1071,6 +1071,16 @@ fn create() -> windows::core::Result<Host> {
             let amd = crate::indirect::amd(&device);
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
         }
+        // Whether the card can tell which levels of a texture shaders read
+        // (sampler feedback; 0: no, 90: tier 0.9, 100: tier 1.0), recorded for
+        // the cleaning of the slots' `kept` (a texture picked by index alone
+        // has no other read detector). Expected: none on gfx1010.
+        let mut o7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+        let feedback = device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, (&raw mut o7).cast(), size_of_val(&o7) as u32)
+            .is_ok()
+            .then_some(o7.SamplerFeedbackTier.0);
+        tracing::info!(sampler_feedback_tier = ?feedback, "host sampler feedback (0: none, 90: tier 0.9, 100: tier 1.0; none = no read detector for textures picked by index)");
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -7289,7 +7299,11 @@ impl HostList {
             let key = std::sync::Arc::as_ptr(copy) as usize;
             // A texture cut from a block may lie where another did: what the card
             // holds of that one is done with before the first upload into this one.
-            if crate::pool::on() && *first_upload {
+            // (Only a texture of the pool is a placed resource: an aliasing
+            // barrier on a committed one is an invalid argument, 0x80070057
+            // at `Close` in run fase2a1, where the larger textures are made
+            // on their own.)
+            if *first_upload && crate::pool::textures_on() && crate::pool::block_of(&copy.texture).is_some() {
                 aliasing.push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,

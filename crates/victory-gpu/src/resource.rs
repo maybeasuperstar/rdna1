@@ -2219,7 +2219,12 @@ pub(crate) fn let_go_idle() {
             // The pool's free blocks are in the card's use and the textures'
             // bytes; new textures take them first.
             let free = crate::pool::texture_room();
-            let used = sample.used.saturating_sub(free);
+            // (With the pool on, its free pieces lie between held ones: they
+            // are no memory the card gets back, so what is to come down is the
+            // card's use as the state reads it, raw. A piece let go lowers
+            // it only with the whole of its block, and a texture of its own
+            // lowers it by its bytes: below.)
+            let used = if crate::pool::textures_on() { sample.used } else { sample.used.saturating_sub(free) };
             let held = crate::vram::ledger::snapshot().textures().saturating_sub(free);
             let over = held.saturating_sub(crate::vram::budget::tex_quota(sample));
             crate::vram::budget::keep_policy(crate::vram::budget::state_now(), sample.budget, used, over)
@@ -2242,6 +2247,85 @@ pub(crate) fn let_go_idle() {
             }
         }
         by_age.sort_unstable();
+        clean_kept(&by_age, idle_ms);
+    }
+    // With a limit and the pool of blocks on (the card is `Tight` or
+    // `Critical`): a texture cut from a block lowers the card's use only when
+    // the whole of its block goes, so the idle ones of each block are counted;
+    // a block whose pieces are all idle goes whole, and a piece in the middle
+    // of a block is let go only to give its place to a new texture while no
+    // piece is free and none rests ([`RECYCLE_PIECES`] a look), and it is not
+    // counted as a reduction ([`let_go_idle`] looked for what it could not
+    // lower, every second, in run fase2a).
+    let in_blocks = most != u64::MAX && crate::pool::textures_on();
+    const RECYCLE_PIECES: u32 = 64;
+    let mut idle_in: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
+    let held_in = if in_blocks { crate::pool::blocks_held() } else { Vec::new() };
+    let mut recycle_left =
+        if in_blocks && crate::pool::resting()[0] == 0 && !crate::pool::has_free_piece() { RECYCLE_PIECES } else { 0 };
+    // The blocks being drained: no new piece is cut from them, and the idle
+    // pieces nothing names are let go (not counted as a reduction: the card
+    // gets the block back when its last piece goes), the coldest first.
+    const DRAIN_BLOCKS: usize = 4;
+    const DRAIN_PIECES: u32 = 512;
+    let mut draining: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut drain_left = DRAIN_PIECES;
+    if in_blocks {
+        // Idle by time and not let go: held by a list, held by something else
+        // that names the resource (a slot's `kept`: a texture the title let
+        // go that a slot may still read), or free to go. Only the last are
+        // victims; those a slot holds are not (their resource would live on
+        // past the drop of the host copy, as a zombie).
+        let (mut by_lists, mut by_slots) = ((0u64, 0u64), (0u64, 0u64));
+        for &(_, at) in &by_age {
+            // SAFETY: as below.
+            let r = unsafe { &*(at as *const Resource) };
+            if crate::texture::host_wrote(at) {
+                continue;
+            }
+            let Ok(made) = r.host.made.try_lock() else { continue };
+            let Some((host, _)) = made.as_ref() else { continue };
+            if !crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES) {
+                continue;
+            }
+            if std::sync::Arc::strong_count(host) > 1 {
+                by_lists = (by_lists.0 + 1, by_lists.1 + host.bytes);
+            } else if crate::host::references(&host.texture) > 1 {
+                by_slots = (by_slots.0 + 1, by_slots.1 + host.bytes);
+            } else if let Some(block) = crate::pool::block_of(&host.texture) {
+                *idle_in.entry(block).or_default() += 1;
+            }
+        }
+        crate::vram::zombies::note_idle_but_held(by_lists, by_slots);
+        // Up to `DRAIN_BLOCKS` of them, the coldest: of the pieces a block holds,
+        // the largest share is idle and unnamed (seen again at every look: a
+        // block whose rest the title still uses falls out and takes pieces
+        // again, one whose rest goes idle is drained to the end).
+        let mut cold: Vec<(u32, usize)> = idle_in
+            .iter()
+            .filter_map(|(&block, &idle)| {
+                let held = held_in.get(block).copied().filter(|&held| held > 0)?;
+                Some((idle * 1000 / held, block))
+            })
+            .collect();
+        cold.sort_unstable_by(|a, b| b.cmp(a));
+        // Off by default (`VICTORY_POOL_DRAIN=1` turns it on): run fase2a2
+        // showed the drain returned 1 block while it let go 5.25 GB of
+        // pieces (pure re-upload), because the rest of each block is held by
+        // a slot's `kept`. It stays off until `kept` can be cleaned.
+        if pool_drain_on() {
+            for (_, block) in cold {
+                if draining.len() >= DRAIN_BLOCKS {
+                    break;
+                }
+                draining.insert(block);
+            }
+        }
+        let which: Vec<usize> = draining.iter().copied().collect();
+        crate::pool::drain_only(&which);
+    } else if crate::pool::draining() > 0 {
+        // Not `Tight` or `Critical` any more: the blocks take pieces again.
+        crate::pool::drain_only(&[]);
     }
     // Without one, while textures are kept for minutes, a part of them at
     // each look, the next one at the next: a play has over 100,000
@@ -2276,13 +2360,39 @@ pub(crate) fn let_go_idle() {
         if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
             continue;
         }
+        // Whether what goes counts toward the reduction `most` asks for.
+        let mut lowers = true;
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-            let idle = made.as_ref().is_some_and(|(host, _)| {
+            let mut idle = made.as_ref().is_some_and(|(host, _)| {
                 crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
             });
+            if idle
+                && in_blocks
+                && let Some(block) = made.as_ref().and_then(|(host, _)| crate::pool::block_of(&host.texture))
+            {
+                let whole = idle_in.get(&block).copied().unwrap_or(0) >= held_in.get(block).copied().unwrap_or(u32::MAX);
+                if draining.contains(&block) {
+                    // A block being drained gives back its idle pieces, whose
+                    // bytes are the card's only when it is empty.
+                    if drain_left > 0 {
+                        drain_left -= 1;
+                        lowers = false;
+                    } else {
+                        idle = false;
+                    }
+                } else if !whole {
+                    if recycle_left > 0 {
+                        recycle_left -= 1;
+                        lowers = false;
+                        crate::pool::note_recycled(1);
+                    } else {
+                        idle = false;
+                    }
+                }
+            }
             if idle {
                 // Under the lock: the next use must not find the staging
                 // state of the texture let go (it says "uploaded").
@@ -2298,7 +2408,10 @@ pub(crate) fn let_go_idle() {
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
             went += 1;
-            bytes += host.bytes;
+            crate::vram::kept::returned(at, host.bytes, crate::pool::block_of(&host.texture).is_some());
+            if lowers {
+                bytes += host.bytes;
+            }
             if first.is_none() {
                 first = Some(at);
             }
@@ -2317,6 +2430,60 @@ pub(crate) fn let_go_idle() {
             )
         });
     }
+}
+
+/// The idle textures (`by_age`, oldest first) whose host copy only slots hold,
+/// told apart by how a draw reads them, and (`Critical` only,
+/// `VICTORY_KEPT_CLEAN=1` on; off by default) up to [`crate::vram::kept::PASS_TEXTURES`] of
+/// those a draw reads through a table have their slots made neutral
+/// ([`crate::descriptor::host::HostHeap::clean_held`]): once nothing else
+/// names the resource, the next look lets the host copy go.
+#[cfg(windows)]
+fn clean_kept(by_age: &[(u64, usize)], idle_ms: u64) {
+    use crate::vram::kept;
+    const IDLE_FRAMES: u64 = 4;
+    let mut held: Vec<kept::Held> = Vec::new();
+    let mut unindexed = kept::Tally::default();
+    for &(_, at) in by_age {
+        // SAFETY: a texture leaves the table before it is freed, under the
+        // lock `let_go_idle` holds (`Drop for Resource`).
+        let r = unsafe { &*(at as *const Resource) };
+        if crate::texture::host_wrote(at) {
+            continue;
+        }
+        let Ok(made) = r.host.made.try_lock() else { continue };
+        let Some((host, _)) = made.as_ref() else { continue };
+        if !crate::host::long_ago(r.host.used.load(std::sync::atomic::Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+            || std::sync::Arc::strong_count(host) > 1
+            || crate::host::references(&host.texture) <= 1
+        {
+            continue;
+        }
+        if r.host.placed.load(std::sync::atomic::Ordering::Relaxed) {
+            held.push(kept::Held {
+                at,
+                start: r.data() as u64,
+                bytes: host.bytes,
+                pooled: crate::pool::block_of(&host.texture).is_some(),
+            });
+        } else {
+            // (No index of slots names a texture that is not a placed one.)
+            unindexed.add(host.bytes);
+        }
+    }
+    let clean = kept::on() && crate::vram::budget::state_now() == crate::vram::budget::VramState::Critical;
+    let mut pass = crate::descriptor::with_view_heap(|heap| heap.clean_held(&held, clean, kept::PASS_TEXTURES)).unwrap_or_default();
+    pass.unindexed.count += unindexed.count;
+    pass.unindexed.bytes += unindexed.bytes;
+    kept::note_pass(&pass);
+}
+
+/// Whether the pool's block drain runs in [`let_go_idle`]
+/// (`VICTORY_POOL_DRAIN=1`; unset or anything else: off).
+#[cfg(windows)]
+fn pool_drain_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_DRAIN").is_some_and(|v| v == "1"))
 }
 
 /// Since the start: looks of [`let_go_idle`], their microseconds, and the
@@ -2556,6 +2723,19 @@ impl Drop for HostTexture {
             KINDS[0].fetch_sub(1, Relaxed);
             KINDS[1].fetch_sub(self.bytes, Relaxed);
         }
+        // The card's memory is freed when the resource is destroyed, and a
+        // slot of a descriptor heap may still hold it (`HostHeap::kept`):
+        // until then the bytes are a zombie's, in the card's use and in no
+        // counter above (`crate::vram::zombies`).
+        use crate::vram::zombies::{self, Kind};
+        let kind = if crate::pool::block_of(&self.texture).is_some() {
+            Kind::Pooled
+        } else if self.filled {
+            Kind::Committed
+        } else {
+            Kind::Target
+        };
+        zombies::dropped(&self.texture, self.bytes, kind);
     }
 }
 

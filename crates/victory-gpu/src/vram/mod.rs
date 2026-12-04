@@ -25,9 +25,11 @@
 pub(crate) mod budget;
 pub(crate) mod data_slots;
 pub(crate) mod frame_ring;
+pub(crate) mod kept;
 pub(crate) mod ledger;
 pub(crate) mod origins;
 pub(crate) mod residency;
+pub(crate) mod zombies;
 
 /// Says, at most every ten seconds, what the card holds by class, the state
 /// and quota the regulators read, and how the frame rings fare: the line a run
@@ -63,19 +65,63 @@ pub(crate) fn report(now_ms: u64) {
         texture_pool_mb = mb(l.get(ledger::Class::TexPoolHeaps)),
         tile_pool_mb = mb(l.get(ledger::Class::TilePoolHeaps)),
         driver_slack_mb = mb(budget::driver_slack(sample, &l)),
+        unaccounted_mb = mb(sample.used.saturating_sub(l.total())),
         ring_data = ?data,
         ring_commands = ?commands,
         ring_copies = ?copies,
         ring_batch = ?batch,
         data_slots = data_slots::on(),
+        quota_floors = ?budget::floors().map(|f| (f.targets >> 20, f.frame_buffers >> 20, f.slack >> 20)),
         "card memory ledger (rings: regions given, requests refused, most bytes in use)"
     );
     report_rings();
+    report_pools();
     // (Every thirty seconds: it is long.)
     static REPORTS: AtomicU64 = AtomicU64::new(0);
     if REPORTS.fetch_add(1, Relaxed).is_multiple_of(3) {
         report_origins();
     }
+}
+
+/// The pools of blocks of textures (the card's memory) and of their staging
+/// buffers (the PC's): bytes in blocks, held and free in the textures', pieces
+/// resting before they are used again, and the new blocks refused (for want
+/// of the card's room, of the PC's memory, and of the staging cap).
+fn report_pools() {
+    let mb = |bytes: u64| bytes >> 20;
+    let [textures, staging] = crate::pool::memory();
+    let [resting_textures, resting_staging] = crate::pool::resting();
+    let [no_room, no_ram, capped] = crate::pool::refused();
+    let [(texture_blocks_made, texture_blocks_peak, texture_blocks_returned), (staging_blocks_made, staging_blocks_peak, staging_blocks_returned)] =
+        crate::pool::churn();
+    let released = crate::resource::KINDS[2].load(std::sync::atomic::Ordering::Relaxed);
+    let released_mb = mb(crate::resource::KINDS[3].load(std::sync::atomic::Ordering::Relaxed));
+    tracing::info!(
+        textures_on = crate::pool::textures_on(),
+        staging_on = crate::pool::staging_on(),
+        texture_blocks_mb = textures,
+        texture_held_mb = mb(crate::pool::held_bytes()),
+        texture_free_mb = mb(crate::pool::texture_room()),
+        staging_blocks_mb = staging,
+        resting_textures,
+        resting_staging,
+        refused_for_card_room = no_room,
+        refused_for_pc_memory = no_ram,
+        refused_for_staging_cap = capped,
+        texture_blocks_made,
+        texture_blocks_peak,
+        texture_blocks_returned,
+        texture_blocks_draining = crate::pool::draining(),
+        staging_blocks_made,
+        staging_blocks_peak,
+        staging_blocks_returned,
+        textures_let_go = released,
+        textures_let_go_mb = released_mb,
+        pieces_recycled = crate::pool::recycled(),
+        free_piece = crate::pool::has_free_piece(),
+        "texture pools"
+    );
+    report_zombies();
 }
 
 /// What the refusals of the frame rings were, by class: for each reason (too
@@ -158,5 +204,93 @@ fn report_origins() {
         r.1,
         m.0,
         m.1
+    );
+}
+
+/// The host copies let go of whose resource lives on ([`zombies`]), by kind
+/// (alive now: megabytes and count, and how many were made in all), and what
+/// the sweep found idle by time and still held: by a list, and by something
+/// else that names the resource (a slot's `kept`).
+fn report_zombies() {
+    use zombies::Kind;
+    let mb = |bytes: u64| bytes >> 20;
+    let (committed, pooled, target) = (Kind::Committed, Kind::Pooled, Kind::Target);
+    let [lists, lists_bytes, slots, slots_bytes] = zombies::idle_but_held();
+    tracing::info!(
+        committed_mb = mb(zombies::bytes(committed)),
+        committed = zombies::counts(committed).0,
+        committed_ever = zombies::counts(committed).1,
+        pooled_mb = mb(zombies::bytes(pooled)),
+        pooled = zombies::counts(pooled).0,
+        pooled_ever = zombies::counts(pooled).1,
+        target_mb = mb(zombies::bytes(target)),
+        target = zombies::counts(target).0,
+        target_ever = zombies::counts(target).1,
+        idle_held_by_lists = lists,
+        idle_held_by_lists_mb = mb(lists_bytes),
+        idle_held_by_slots = slots,
+        idle_held_by_slots_mb = mb(slots_bytes),
+        "texture zombies (host copies dropped whose resource is not destroyed yet)"
+    );
+    report_kept();
+}
+
+/// The cleaning of the slots' `kept` ([`kept`]): what the last look of the
+/// sweep found among the idle textures that only slots hold, by how a draw
+/// reads them (`visible`: through a table lately; `blind`: a shader may pick
+/// them by index, unseen; `pending`: visible but a slot waits; `unindexed`:
+/// no placed-slot index names them), and what the cleaning did since the
+/// start. `never_back_30s` is the detector of a grey texture on the screen.
+fn report_kept() {
+    let mb = |bytes: u64| bytes >> 20;
+    let look = kept::last_look();
+    let (visible, blind, pending, unindexed) = (look.visible, look.blind, look.pending, look.unindexed);
+    let r = kept::report();
+    // The indexed textures by how a draw read their slots through a table
+    // (every slot / some / none but a table was made / no table ever), pieces
+    // of the pool (p) and textures of their own (c): count (MB).
+    let cell = |t: kept::Tally| format!("{} ({} MB)", t.count, t.bytes >> 20);
+    let classes = ["all", "some", "made_only", "never"]
+        .iter()
+        .zip(look.read)
+        .map(|(name, [committed, pooled])| format!("{name}: p {} c {}", cell(pooled), cell(committed)))
+        .collect::<Vec<_>>()
+        .join("; ");
+    // Of those with a read: how long since the last one.
+    let ages = ["<3s", "<10s", "<30s", "<60s", "<5min", "older"]
+        .iter()
+        .zip(look.age)
+        .map(|(name, t)| format!("{name} {}", cell(t)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let per = look.slots_per;
+    tracing::info!(
+        clean_on = kept::on(),
+        looks = r.looks,
+        idle_held_visible = visible.count,
+        idle_held_visible_mb = mb(visible.bytes),
+        idle_held_blind = blind.count,
+        idle_held_blind_mb = mb(blind.bytes),
+        idle_held_pending = pending.count,
+        idle_held_pending_mb = mb(pending.bytes),
+        idle_held_unindexed = unindexed.count,
+        idle_held_unindexed_mb = mb(unindexed.bytes),
+        read_classes = classes,
+        last_read_age = ages,
+        slots_per_texture = format!("1: {}, 2: {}, 3-4: {}, 5+: {}", per[0], per[1], per[2], per[3]),
+        slots_neutralized = r.neutralized[0],
+        textures_cleaned = r.neutralized[1],
+        textures_cleaned_mb = mb(r.neutralized[2]),
+        slots_reactivated = r.reactivated.0,
+        neutral_ms_mean = r.reactivated.1 as u64,
+        neutral_ms_max = r.reactivated.2,
+        slots_neutral_now = r.waiting,
+        never_back_30s = r.never_back.0,
+        never_back_30s_mb = mb(r.never_back.1),
+        host_copies_returned = r.returned[0],
+        returned_mb = mb(r.returned[1]),
+        returned_pieces = r.returned[2],
+        returned_pieces_mb = mb(r.returned[3]),
+        "texture kept cleanup (idle textures only slots hold; neutral slots; host copies returned)"
     );
 }

@@ -95,11 +95,14 @@ pub(crate) fn snapshot() -> Snapshot {
     by_class[Class::Scratch as usize] = crate::mesh_scratch::chunk_bytes().total.saturating_add(explicit(Class::Scratch));
     // A copy cut from a block or made level by level lies in memory counted
     // below: the bytes of its own are what is left.
-    by_class[Class::CommittedTex as usize] =
-        filled
-            .saturating_sub(pooled)
-            .saturating_sub(tiled)
-            .saturating_add(explicit(Class::CommittedTex));
+    // (And those it let go of whose resource lives on, until it is
+    // destroyed: `zombies`. A piece of the pool is in its block's heap,
+    // counted below whole.)
+    by_class[Class::CommittedTex as usize] = filled
+        .saturating_sub(pooled)
+        .saturating_sub(tiled)
+        .saturating_add(super::zombies::bytes(super::zombies::Kind::Committed))
+        .saturating_add(explicit(Class::CommittedTex));
     by_class[Class::TexPoolHeaps as usize] = crate::pool::blocks_bytes().saturating_add(explicit(Class::TexPoolHeaps));
     by_class[Class::TilePoolHeaps as usize] =
         crate::tiles::STATS[3].load(Relaxed).saturating_add(explicit(Class::TilePoolHeaps));

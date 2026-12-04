@@ -56,8 +56,12 @@ impl MeshScratch {
             {
                 return Some(Made { buffer, base: 0, lease: None, size: data_slots::SLOT_BYTES, shared: true });
             }
-            // A region of the ring that serves the pool, if it has one.
-            if let Some(slab) = frame_ring::alloc(pool.ring(), size) {
+            // A region of the ring that serves the pool, if it has one. (Not
+            // the data ring while the data slots work: what no slot serves
+            // goes to a buffer of its own below, and the ring is never made.)
+            if (pool != ScratchPool::Data || data_slots::ring_serves_overflow())
+                && let Some(slab) = frame_ring::alloc(pool.ring(), size)
+            {
                 return Some(Made { buffer: slab.buffer, base: slab.offset, lease: Some(slab.lease), size, shared: false });
             }
             // A free chunk of that size (chunk sizes are powers of two from
@@ -72,6 +76,9 @@ impl MeshScratch {
             let buffer = host()?.uav_buffer_local(size)?;
             MESH_CHUNKS_MADE.fetch_add(1, Ordering::Relaxed);
             let total = MESH_CHUNK_BYTES.fetch_add(size, Ordering::Relaxed) + size;
+            // (Credited to the ledger as long as it lives, even free or
+            // retiring: `RetiredMeshChunk`'s drop debits it.)
+            crate::vram::ledger::add(crate::vram::ledger::Class::Scratch, size);
             tracing::debug!(size, total_mib = total >> 20, "mesh fallback chunk made");
             name(&buffer, || format!("mesh fallback {pool:?} {size:#x}"));
             Some(Made::own(buffer, size))
@@ -325,6 +332,7 @@ impl Drop for RetiredMeshChunk {
     fn drop(&mut self) {
         MESH_RETIRING_BYTES.fetch_sub(self.1, Ordering::Relaxed);
         MESH_CHUNK_BYTES.fetch_sub(self.1, Ordering::Relaxed);
+        crate::vram::ledger::sub(crate::vram::ledger::Class::Scratch, self.1);
     }
 }
 

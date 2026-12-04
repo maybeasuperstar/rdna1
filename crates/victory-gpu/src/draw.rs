@@ -2911,7 +2911,19 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
-            if !room {
+            // A texture of one piece or less is cut from a free piece of a block
+            // of the pool: while the card is `Tight` or `Critical` it takes no
+            // new memory only if a piece is free, and then it is made whatever
+            // the card's room says; without a free piece it waits (it is never
+            // an allocation of its own there, which the card's line would not
+            // bound). Larger textures keep the card's room as the line.
+            let admitted = if need <= crate::pool::PIECE && crate::pool::textures_on() {
+                let normal = crate::vram::budget::state_now() == crate::vram::budget::VramState::Normal;
+                (normal && room) || crate::pool::has_free_piece()
+            } else {
+                room
+            };
+            if !admitted {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
                 if !has_its_texture {

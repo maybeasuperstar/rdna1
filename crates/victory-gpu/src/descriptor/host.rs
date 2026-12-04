@@ -92,6 +92,10 @@ impl Slots {
 struct Made {
     keys: Vec<std::sync::atomic::AtomicU64>,
     locks: Box<[Mutex<()>]>,
+    /// The slots [`HostHeap::clean_held`] made show the neutral texture and
+    /// that have not been made from a record since ([`Made::set`] counts
+    /// that as the slot coming back, `crate::vram::kept`).
+    cleaned: Slots,
 }
 
 impl Made {
@@ -100,7 +104,12 @@ impl Made {
     fn new(count: usize) -> Self {
         let mut keys = Vec::new();
         keys.resize_with(count, Default::default);
-        Made { keys, locks: (0..Self::LOCKS).map(|_| Mutex::new(())).collect() }
+        Made { keys, locks: (0..Self::LOCKS).map(|_| Mutex::new(())).collect(), cleaned: Slots::new(count) }
+    }
+
+    /// Slot `index` was made neutral by the cleaning. Under its lock.
+    fn note_cleaned(&self, index: u32) {
+        self.cleaned.put(index);
     }
 
     /// The lock slot `index` is made under. Neighbours have different ones,
@@ -120,6 +129,10 @@ impl Made {
     fn set(&self, index: u32, key: u64) {
         if let Some(k) = self.keys.get(index as usize) {
             k.store(key, std::sync::atomic::Ordering::Release);
+        }
+        // (One load of a word for the slots no cleaning touched.)
+        if key != 0 && self.cleaned.remove(index) {
+            crate::vram::kept::reactivated(index);
         }
     }
 }
@@ -222,6 +235,11 @@ pub(crate) struct HostHeap {
     /// one of them stood in the queue of textures picked by index, ahead
     /// of or behind the ones shaders do pick by index.
     tabled: Vec<std::sync::atomic::AtomicU32>,
+    /// Per title slot, when a draw last read it through a table, in tenths of
+    /// a second ([`crate::vram::kept::coarse_tenths`]; 0: never). Written
+    /// with `tabled` (once per slot and frame a draw reads it); read by the
+    /// sweep ([`HostHeap::clean_held`]).
+    tabled_read_at: Vec<std::sync::atomic::AtomicU32>,
     /// The title memory each placed texture view of this heap describes,
     /// by slot and by address ([`Spans`]): which slots a newer view of
     /// other memory there makes stale, and which to look at again when the
@@ -494,17 +512,30 @@ fn gone_neutral() -> bool {
     })
 }
 
-/// Makes the descriptor of [`neutral`] for a slot of `view` at `at`, if the
-/// view is a 2D texture's or an array's; else a null one of its kind.
-fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
-    const TEXTURE2D: u32 = 4;
-    const TEXTURE2D_ARRAY: u32 = 5;
-    let dimension = match view {
+const TEXTURE2D: u32 = 4;
+const TEXTURE2D_ARRAY: u32 = 5;
+
+/// The title's view dimension of a texture view ([`TEXTURE2D`] and
+/// [`TEXTURE2D_ARRAY`] are those [`neutral_for`] can stand in for), 0 if it
+/// is no texture view.
+fn neutral_dimension(view: &View) -> u32 {
+    match view {
         View::Shader(_, Some(desc)) => desc[1],
         View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
         _ => 0,
-    };
-    let desc = match dimension {
+    }
+}
+
+/// Whether the neutral texture can stand in for what `view` shows (else the
+/// slot would read black).
+fn neutralizable(view: &View) -> bool {
+    matches!(neutral_dimension(view), TEXTURE2D | TEXTURE2D_ARRAY)
+}
+
+/// Makes the descriptor of [`neutral`] for a slot of `view` at `at`, if the
+/// view is a 2D texture's or an array's; else a null one of its kind.
+fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    let desc = match neutral_dimension(view) {
         TEXTURE2D => D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -534,6 +565,22 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
     Some(texture.clone())
 }
+
+/// Made at the start, outside any lock: the cleaning of the slots needs the
+/// neutral texture at once, and its first making creates a texture and waits
+/// for a copy queue.
+pub(crate) fn warm_neutral() -> bool {
+    neutral().is_some()
+}
+
+/// Bumped each time [`HostHeap::clean_held`] neutralized slots. A thread's
+/// descriptors for one recording of a list ([`ListViews`]) hold the resources
+/// they were made from; one made before the bump may name a resource whose
+/// slot was made neutral, and would keep it alive and read it past the
+/// slot's cleaning. [`HostHeap::make_listed`] compares it (one relaxed load)
+/// and, if it moved, drops the thread's views: the next one is made from the
+/// record again, which asks the host copy (`hosted`) again.
+static CLEANED_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
 
@@ -1607,6 +1654,9 @@ pub(crate) fn probe_view_limit() {
             "host view heaps hold {views} views; view indices are clamped to the null slot at the end from the first shader on"
         );
         victory_shader::emit::set_view_heap_limit(views - 1);
+        // The neutral texture, made now and outside any lock (the cleaning of
+        // the slots, and the slots with nothing to show, use it).
+        tracing::info!(made = warm_neutral(), "the neutral texture, made at the start");
     });
 }
 
@@ -1778,6 +1828,9 @@ impl HostHeap {
             textures: Mutex::new(TextureQueue { queued: queued.clone(), ..Default::default() }),
             queued,
             tabled: (0..if sampler { 0 } else { count })
+                .map(|_| std::sync::atomic::AtomicU32::new(0))
+                .collect(),
+            tabled_read_at: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
             placed: {
@@ -2298,6 +2351,167 @@ impl HostHeap {
         remade
     }
 
+    /// Title slots whose new view waits for a flip (a texture made while lists
+    /// begun before it may run, or an upload not run yet).
+    fn pending_flips(&self) -> std::collections::HashSet<u32> {
+        let own = std::ptr::from_ref(self) as usize;
+        let mut pending: std::collections::HashSet<u32> = FLIPS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|f| f.heap == own)
+            .map(|f| f.index)
+            .collect();
+        pending.extend(
+            NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|p| p.0 == own).map(|p| p.1),
+        );
+        pending
+    }
+
+    /// One look at the idle textures whose host copy only slots (or what
+    /// lists made for them) hold ([`crate::vram::kept`]): each is told apart by
+    /// how a draw reads the slots that view it, and, with `clean`, up to
+    /// `limit` of the ones a draw reads through a table have their slots made
+    /// neutral, so that the host copy can be let go (`resource::let_go_idle`).
+    ///
+    /// All the slots of a texture or none (a slot left holding the resource
+    /// keeps it alive). Slots a shader may pick by index alone are not
+    /// touched: nothing on the CPU sees such a read, so "idle" says nothing
+    /// of them. Locks: the spans' (`placed`) for the lookups, let go; the
+    /// queue's, let go; then one slot's lock at a time, as
+    /// [`HostHeap::texture_views_remade`] does.
+    pub(crate) fn clean_held(
+        &self,
+        held: &[crate::vram::kept::Held],
+        clean: bool,
+        limit: usize,
+    ) -> crate::vram::kept::Pass {
+        let mut pass = crate::vram::kept::Pass::default();
+        if self.sampler {
+            return pass;
+        }
+        // The slots that view each (the lock is let go between parts: a
+        // thousand lookups at a time).
+        let mut slots_of: Vec<Vec<u32>> = Vec::with_capacity(held.len());
+        for part in held.chunks(512) {
+            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            slots_of.extend(part.iter().map(|h| placed.slots_at(h.start)));
+        }
+        // How a draw read the slots of each through a table, ever: the class,
+        // and how long ago the last read of any of them was (a read stamps
+        // `used` too, so an idle texture was not read for 3 s; this is the
+        // table's own clock). `tabled_lately` (a window of 240 frames) was
+        // the first definition: it asks that the read be recent *and* the
+        // texture idle, and found no texture in 353 looks of run fase2a3.
+        use crate::vram::kept::Read;
+        let now = crate::vram::kept::coarse_tenths();
+        let mut reads: Vec<(Read, Option<u64>)> = Vec::with_capacity(held.len());
+        for (h, slots) in held.iter().zip(&slots_of) {
+            let seen: Vec<crate::vram::kept::SlotRead> =
+                if tabled_out() { slots.iter().map(|&s| self.slot_read(s)).collect() } else { Vec::new() };
+            let (class, age) = if tabled_out() {
+                crate::vram::kept::classify(&seen, now)
+            } else {
+                // (No table is told of: nothing is known of any read.)
+                (Read::None, None)
+            };
+            if !slots.is_empty() {
+                pass.note_read(class, age, slots.len(), h.bytes, h.pooled);
+            }
+            reads.push((class, age));
+        }
+        // Candidates: every slot read through a table at some time, none for
+        // 3 s (`QUIET_MS`).
+        const QUIET_MS: u64 = 3_000;
+        let all_read = |i: usize| reads[i].0 == Read::All && !slots_of[i].is_empty();
+        let pending = self.pending_flips();
+        let queued: std::collections::HashSet<u32> = {
+            let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            (0..held.len())
+                .filter(|&i| all_read(i))
+                .flat_map(|i| slots_of[i].iter().copied())
+                .filter(|s| textures.slots.contains_key(s) || textures.held.contains_key(s))
+                .collect()
+        };
+        let ready = clean && neutral().is_some();
+        let mut changed = false;
+        for (i, h) in held.iter().enumerate() {
+            if slots_of[i].is_empty() {
+                pass.unindexed.add(h.bytes);
+            } else if !all_read(i) {
+                pass.blind.add(h.bytes);
+            } else if reads[i].1.is_some_and(|ms| ms < QUIET_MS)
+                || slots_of[i].iter().any(|s| pending.contains(s) || queued.contains(s))
+            {
+                pass.pending.add(h.bytes);
+            } else {
+                pass.visible.add(h.bytes);
+                if ready && (pass.cleaned.count as usize) < limit {
+                    let slots = self.clean_slots(h, &slots_of[i], now);
+                    if slots > 0 {
+                        pass.cleaned.add(h.bytes);
+                        pass.slots += slots;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            // (After: a view made from now on asks the host copy.)
+            CLEANED_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        pass
+    }
+
+    /// Makes the slots that view the texture `held` names show the neutral
+    /// texture, if they all can; returns how many it made so. A slot no longer
+    /// as it was found (written, or read through a table in the last 3 s) is left
+    /// as it is, and so is a texture with one: whatever was done stays done
+    /// (a neutral slot is made again by the next draw that reads it).
+    fn clean_slots(&self, held: &crate::vram::kept::Held, slots: &[u32], now: u32) -> u64 {
+        // The views first, without a lock: one the neutral texture cannot stand
+        // in for (a cube, a volume, a buffer) would read black.
+        let mut keys = Vec::with_capacity(slots.len());
+        for &slot in slots {
+            let key = self.made.get(slot).unwrap_or(0);
+            if key == 0 {
+                keys.push((slot, 0, None));
+                continue;
+            }
+            match view_at(key as u32, (key >> 32) as u32) {
+                Some(view) if neutralizable(&view) => keys.push((slot, key, Some(view))),
+                _ => return 0,
+            }
+        }
+        let share = ((held.bytes / slots.len() as u64) >> 10).min(u64::from(u32::MAX)) as u32;
+        let mut done = 0;
+        for (slot, key, view) in keys {
+            let Some(view) = view else { continue };
+            let _made = self.made.lock(slot);
+            // As it was found, and not read through a table since.
+            let quiet = {
+                let read = self.slot_read(slot);
+                read.read_at != 0 && now.saturating_sub(read.read_at) >= 30
+            };
+            if self.made.get(slot) != Some(key) || !quiet {
+                continue;
+            }
+            self.quick_is(slot, 0);
+            self.made.set(slot, 0);
+            let kept = neutral_for(&view, self.at(slot));
+            self.put(slot);
+            self.clear_twin(slot);
+            self.keep(slot, kept);
+            self.made.note_cleaned(slot);
+            crate::vram::kept::neutralized(slot, share);
+            done += 1;
+        }
+        if done > 0 {
+            crate::vram::kept::texture_cleaned(held.at);
+        }
+        done
+    }
+
     /// Shared grace-period check for [`texture_slot_gone`] and [`buffer_slot_gone`].
     fn slot_gone(&self, index: u32, wait: u64, clear_buffer_note: bool, count_stale: bool) -> bool {
         let _made = self.made.lock(index);
@@ -2665,6 +2879,11 @@ impl HostHeap {
         // Once per slot and frame: tables are read by every draw.
         if old != now | TABLED_READ {
             stamp.store(now | TABLED_READ, Relaxed);
+            // When a draw last read it, in tenths of a second (the cleaning
+            // of `kept` asks "read through a table, ever, and how long ago").
+            if let Some(at) = self.tabled_read_at.get(index as usize) {
+                at.store(crate::vram::kept::coarse_tenths(), Relaxed);
+            }
             if tabled_out() && self.queued.may(index) {
                 let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
                 if textures.take_out(index) {
@@ -2681,6 +2900,14 @@ impl HostHeap {
         let stamp = self.tabled_stamp(index) & !TABLED_READ;
         let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
         tabled_out() && stamp != 0 && u64::from(now.wrapping_sub(stamp)) <= TABLED_FRAMES
+    }
+
+    /// How a draw read title slot `index` through a table, ever
+    /// ([`HostHeap::tabled_read_at`]); with no table in play
+    /// (`VICTORY_TABLED_TEXTURES=1`) nothing is known, and it says never.
+    fn slot_read(&self, index: u32) -> crate::vram::kept::SlotRead {
+        let read_at = self.tabled_read_at.get(index as usize).map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed));
+        crate::vram::kept::SlotRead { read_at, made: self.tabled_stamp(index) != 0 }
     }
 
     /// What `tabled` holds for title slot `index`; 0: never a table's.
@@ -2921,10 +3148,9 @@ impl HostHeap {
                 *views = Some(ListViews::new()?);
             }
             let views = views.as_mut()?;
-            if views.recording != recording {
-                views.recording = recording;
-                views.made.clear();
-            }
+            // A cleaning since this thread made its views: they may hold the
+            // resource of a slot made neutral. (The only cost here.)
+            views.sync(recording, CLEANED_EPOCH.load(std::sync::atomic::Ordering::Relaxed));
             let twins = self.twins.get(index as usize).is_some();
             if !views.made.contains_key(&words) {
                 let view = super::view_at(words[1], words[2])?;
@@ -5272,6 +5498,63 @@ mod tests {
         }
     }
 
+    /// The cleaning makes only views the neutral texture can stand in for
+    /// neutral: a cube or a volume would read black.
+    #[test]
+    fn only_2d_views_are_neutralizable() {
+        let view = |dimension| View::Shader(0, Some([98, dimension, 5768, 0, 0, 1, 0, 1, 0, 0]));
+        assert!(neutralizable(&view(4)));
+        assert!(neutralizable(&view(5)));
+        assert!(!neutralizable(&view(9)));
+        assert!(!neutralizable(&view(8)));
+        assert!(!neutralizable(&View::Shader(0, None)));
+        assert!(!neutralizable(&View::Constant(0, 16)));
+    }
+
+    /// A slot the cleaning made neutral comes back, once, when it is made
+    /// from a record again; making it null (key 0) is not coming back.
+    #[test]
+    fn a_cleaned_slot_comes_back_when_made_again() {
+        let made = Made::new(16);
+        let back = || crate::vram::kept::report().reactivated.0;
+        let before = back();
+        made.set(3, 7);
+        assert_eq!(back(), before, "a slot nobody cleaned");
+        made.set(3, 0);
+        crate::vram::kept::neutralized(3, 64);
+        made.note_cleaned(3);
+        made.set(3, 0);
+        assert_eq!(back(), before, "null is not back");
+        made.set(3, 8);
+        assert_eq!(back(), before + 1);
+        made.set(3, 9);
+        assert_eq!(back(), before + 1, "once");
+    }
+
+    /// The views a thread made for a recording go when a cleaning has
+    /// neutralized slots since: one relaxed load decides it.
+    #[test]
+    fn a_cleaning_drops_the_views_of_a_thread() {
+        let Some(mut views) = ListViews::new() else { return };
+        // (Entries are made from real records; the count is what shows.)
+        let (view, kept) = (View::Constant(0, 16), None);
+        let put = |views: &mut ListViews| {
+            views.made.insert(
+                [1, 2, 3],
+                ListView { view: view.clone(), at: 0, twin: false, kept: kept.clone(), listed: Listed { kind: None, texture: true, ready: (0, 0, false), tabled: None } },
+            );
+        };
+        assert!(views.sync(5, 0), "the first recording");
+        put(&mut views);
+        assert!(!views.sync(5, 0), "the same recording, no cleaning: kept");
+        assert_eq!(views.made.len(), 1);
+        assert!(views.sync(5, 1), "a cleaning since: dropped");
+        assert!(views.made.is_empty());
+        put(&mut views);
+        assert!(views.sync(6, 1), "another recording: dropped");
+        assert!(views.made.is_empty());
+    }
+
     /// Memory past the levels a slot's view shows is not its texture's.
     #[test]
     fn a_view_of_smaller_levels_is_not_told_of_memory_past_them() {
@@ -6426,6 +6709,8 @@ struct ListView {
 /// copies its descriptor.
 struct ListViews {
     recording: u64,
+    /// [`CLEANED_EPOCH`] when `made` was last started.
+    epoch: u64,
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
@@ -6449,8 +6734,21 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
+            Some(ListViews { recording: 0, epoch: CLEANED_EPOCH.load(std::sync::atomic::Ordering::Relaxed), heap, step, start, made: Default::default() })
         }
+    }
+
+    /// Starts the views again when `recording` is another one, or a cleaning
+    /// of slots moved `epoch` since they were made ([`CLEANED_EPOCH`]). True
+    /// if it did.
+    fn sync(&mut self, recording: u64, epoch: u64) -> bool {
+        if self.recording == recording && self.epoch == epoch {
+            return false;
+        }
+        self.recording = recording;
+        self.epoch = epoch;
+        self.made.clear();
+        true
     }
 
     fn slot(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {

@@ -32,7 +32,7 @@
 //! so the barrier of one list's first use does not wait for the list just
 //! before it.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -76,6 +76,24 @@ pub(crate) fn on() -> bool {
         }
         on
     })
+}
+
+/// Whether a buffer of the slots could not be made (the lists then use the
+/// ring, as with the slots off).
+static FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a request for mesh data no slot serves (more than a slot, or a
+/// list that holds every slot) may take a region of the data ring: only with
+/// the slots off or failed. With them on it goes to a temporary buffer of its
+/// own (`uav_buffer_local`, kept as a free chunk, credited to the ledger when
+/// it is dropped): in run fase2a3, 9 requests bigger than a slot made the
+/// 128 MiB ring, which sat in `Critical` for the rest of the run.
+pub(crate) fn ring_serves_overflow() -> bool {
+    ring_allowed(on(), FAILED.load(Relaxed))
+}
+
+fn ring_allowed(slots_on: bool, failed: bool) -> bool {
+    !slots_on || failed
 }
 
 /// The first buffer after `start` (counting round, [`SLOTS`] of them) that
@@ -124,6 +142,7 @@ fn make(slot: usize) -> Option<ID3D12Resource> {
         }
         Err(e) => {
             tracing::warn!(error = %e, slot, "no mesh data slot; lists use the ring");
+            FAILED.store(true, Relaxed);
             None
         }
     }
@@ -151,6 +170,15 @@ mod tests {
         // finds none.
         assert_eq!(got, [2, 3, 0, 1]);
         assert_eq!(pick(0, 0b1111), None);
+    }
+
+    /// The data ring is made for overflow only with the slots off or failed.
+    #[test]
+    fn the_ring_serves_overflow_only_without_working_slots() {
+        assert!(!ring_allowed(true, false));
+        assert!(ring_allowed(true, true));
+        assert!(ring_allowed(false, false));
+        assert!(ring_allowed(false, true));
     }
 
     #[test]
