@@ -21,6 +21,7 @@ use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::{host, name, retire};
+use crate::vram::data_slots;
 use crate::vram::frame_ring::{self, Leases};
 
 /// Default-heap memory a list's mesh fallback draws write and read: per
@@ -46,10 +47,18 @@ impl Drop for MeshScratch {
 impl MeshScratch {
     /// Allocates a region of at least `len` bytes from `pool`.
     pub(crate) fn alloc(&mut self, len: u64, pool: ScratchPool) -> Option<ScratchRegion> {
-        self.pools[pool as usize].region(len, pool.floor(), |size| {
+        self.pools[pool as usize].region(len, pool.floor(), |size, slots| {
+            // A shared buffer of the data slots (`VICTORY_DATA_SLOTS`): no region
+            // is held, the whole buffer is the chunk, and the list puts it back
+            // in COMMON when it closes.
+            if pool == ScratchPool::Data
+                && let Some(buffer) = data_slots::take(slots, size)
+            {
+                return Some(Made { buffer, base: 0, lease: None, size: data_slots::SLOT_BYTES, shared: true });
+            }
             // A region of the ring that serves the pool, if it has one.
             if let Some(slab) = frame_ring::alloc(pool.ring(), size) {
-                return Some(Made { buffer: slab.buffer, base: slab.offset, lease: Some(slab.lease) });
+                return Some(Made { buffer: slab.buffer, base: slab.offset, lease: Some(slab.lease), size, shared: false });
             }
             // A free chunk of that size (chunk sizes are powers of two from
             // the pools' floors up), else a new one.
@@ -57,7 +66,7 @@ impl MeshScratch {
                 let mut free = FREE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(i) = free.iter().position(|&(_, s)| s == size) {
                     MESH_FREE_BYTES.fetch_sub(size, Ordering::Relaxed);
-                    return Some(Made::own(free.swap_remove(i).0));
+                    return Some(Made::own(free.swap_remove(i).0, size));
                 }
             }
             let buffer = host()?.uav_buffer_local(size)?;
@@ -65,7 +74,7 @@ impl MeshScratch {
             let total = MESH_CHUNK_BYTES.fetch_add(size, Ordering::Relaxed) + size;
             tracing::debug!(size, total_mib = total >> 20, "mesh fallback chunk made");
             name(&buffer, || format!("mesh fallback {pool:?} {size:#x}"));
-            Some(Made::own(buffer))
+            Some(Made::own(buffer, size))
         })
     }
 
@@ -74,10 +83,26 @@ impl MeshScratch {
     /// resource, and the next list expects to find it in COMMON). They rest
     /// in UNORDERED_ACCESS between draws. Each is named once.
     pub(crate) fn ring_to_common(&mut self) -> Vec<ID3D12Resource> {
-        self.pools
-            .iter_mut()
-            .filter_map(|pool| std::mem::take(&mut pool.ring_touched).then(|| pool.ring_buffer.clone()).flatten())
-            .collect()
+        let mut out = Vec::new();
+        for pool in &mut self.pools {
+            if std::mem::take(&mut pool.ring_touched)
+                && let Some(ring) = pool.ring_buffer.clone()
+            {
+                out.push(ring);
+            }
+            // A shared buffer of the data slots the list used: one resource
+            // for every list, so it goes back as the ring does (and a draw
+            // recorded after the close, if any, finds it in COMMON again).
+            for chunk in &mut pool.chunks {
+                // (A slot is a whole buffer at 0: the list moved it out of COMMON
+                // at its first use, `touched`, and it rests in UNORDERED_ACCESS.)
+                debug_assert!(!chunk.shared || (chunk.base == 0 && chunk.size == data_slots::SLOT_BYTES));
+                if chunk.shared && std::mem::take(&mut chunk.touched) {
+                    out.push(chunk.buffer.clone());
+                }
+            }
+        }
+        out
     }
 
     /// Reuses already-transitioned chunks for subsequent draws on the same list.
@@ -175,17 +200,23 @@ struct Made {
     /// Byte offset of the chunk in `buffer` (a ring's buffer holds many).
     base: u64,
     lease: Option<frame_ring::RingLease>,
+    /// The chunk's bytes: what was asked for, or a shared buffer's.
+    size: u64,
+    /// The buffer is one of the data slots every list shares.
+    shared: bool,
 }
 
 impl Made {
-    fn own(buffer: ID3D12Resource) -> Self {
-        Self { buffer, base: 0, lease: None }
+    fn own(buffer: ID3D12Resource, size: u64) -> Self {
+        Self { buffer, base: 0, lease: None, size, shared: false }
     }
 }
 
 /// A chunk of a pool: its buffer, its size, the bytes used since the reset,
 /// whether it was used as a UAV since the reset, where it starts in the
-/// buffer and whether the buffer is a ring's.
+/// buffer and whether the buffer is a ring's, or a data slot's (shared by
+/// lists: the list moves it out of COMMON at its first use and back when it
+/// closes).
 struct Chunk {
     buffer: ID3D12Resource,
     size: u64,
@@ -193,6 +224,7 @@ struct Chunk {
     touched: bool,
     base: u64,
     ring: bool,
+    shared: bool,
 }
 
 /// Chunks and the chunk being filled. The chunks cut from a ring share its
@@ -207,6 +239,9 @@ struct Pool {
     /// The list used the ring's buffer since the reset, and which.
     ring_touched: bool,
     ring_buffer: Option<ID3D12Resource>,
+    /// The data slots the list's chunks are (a bit each): a list takes each
+    /// at most once ([`data_slots::take`]).
+    slots: u8,
 }
 
 /// Mesh fallback chunks no list holds, in COMMON, by size. A list takes
@@ -346,7 +381,7 @@ impl Pool {
         &mut self,
         len: u64,
         floor: u64,
-        make: impl FnOnce(u64) -> Option<Made>,
+        make: impl FnOnce(u64, &mut u8) -> Option<Made>,
     ) -> Option<ScratchRegion> {
         let len = len.max(16).next_multiple_of(256);
         // The chunk being filled, else the next one big enough (chunks past
@@ -361,18 +396,28 @@ impl Pool {
         }
         if at == self.chunks.len() {
             let size = floor.max(len.next_power_of_two());
-            let made = make(size)?;
+            let made = make(size, &mut self.slots)?;
             let ring = made.lease.is_some();
             if let Some(lease) = made.lease {
                 self.leases.push(lease);
                 self.ring_buffer = Some(made.buffer.clone());
             }
-            self.chunks.push(Chunk { buffer: made.buffer, size, used: 0, touched: false, base: made.base, ring });
+            self.chunks.push(Chunk {
+                buffer: made.buffer,
+                size: made.size,
+                used: 0,
+                touched: false,
+                base: made.base,
+                ring,
+                shared: made.shared,
+            });
         }
         self.current = at;
         let chunk = &mut self.chunks[at];
         // A ring's buffer is one resource for all its chunks: it is out of
-        // COMMON for the whole list after its first use.
+        // COMMON for the whole list after its first use. A shared data slot
+        // is a buffer of its own in the list (a list takes each once), so
+        // its first use is the chunk's.
         let first = if chunk.ring { !self.ring_touched } else { !chunk.touched };
         let region = ScratchRegion { buffer: chunk.buffer.clone(), offset: chunk.base + chunk.used, first };
         chunk.used += len;
@@ -387,6 +432,7 @@ impl Pool {
             (chunk.used, chunk.touched) = (0, false);
         }
         self.ring_touched = false;
+        self.slots = 0;
         self.current = 0;
     }
 
@@ -399,7 +445,10 @@ impl Pool {
         self.current = 0;
         self.ring_buffer = None;
         self.ring_touched = false;
-        self.chunks.drain(..).filter(|chunk| !chunk.ring).map(|chunk| (chunk.buffer, chunk.size))
+        self.slots = 0;
+        // (A ring's chunk holds a lease, a data slot's buffer belongs to
+        // every list: neither is let go with the list.)
+        self.chunks.drain(..).filter(|chunk| !chunk.ring && !chunk.shared).map(|chunk| (chunk.buffer, chunk.size))
     }
 
     /// Every region free again within the list: the draw that used them
@@ -472,9 +521,9 @@ mod tests {
         let mut made = Vec::new();
         let mut pool = Pool::default();
         let mut region = |pool: &mut Pool, len| {
-            pool.region(len, FLOOR, |size| {
+            pool.region(len, FLOOR, |size, _| {
                 made.push(size);
-                Some(super::Made::own(buffer(&device)))
+                Some(super::Made::own(buffer(&device), size))
             })
             .unwrap()
         };
@@ -535,9 +584,9 @@ mod tests {
         let mut made = Vec::new();
         let mut pool = Pool::default();
         let mut region = |pool: &mut Pool, len| {
-            pool.region(len, COMMANDS_CHUNK, |size| {
+            pool.region(len, COMMANDS_CHUNK, |size, _| {
                 made.push(size);
-                Some(super::Made::own(buffer(&device)))
+                Some(super::Made::own(buffer(&device), size))
             })
             .unwrap()
         };
@@ -554,6 +603,48 @@ mod tests {
         assert_eq!(made, [256 << 10, 512 << 10]);
     }
 
+
+    #[test]
+    fn shared_slot_chunks_are_not_let_go_with_the_list_and_go_back_to_common_once() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a plain device creation with a valid out pointer.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            eprintln!("no D3D12 device; skipped");
+            return;
+        }
+        let device = device.unwrap();
+        let mut scratch = super::MeshScratch::default();
+        let slot = buffer(&device);
+        let own = buffer(&device);
+        // A first chunk from a shared slot (16 MiB, whatever was asked for).
+        let a = scratch.pools[0]
+            .region(1000, 4 << 20, |size, mask| {
+                *mask |= 1;
+                assert_eq!(size, 4 << 20);
+                Some(super::Made { buffer: slot.clone(), base: 0, lease: None, size: 16 << 20, shared: true })
+            })
+            .unwrap();
+        assert!(a.first);
+        // 16 MiB fit after recycling: the same chunk serves the big request.
+        scratch.recycle();
+        let b = scratch.pools[0].region(16 << 20, 4 << 20, |_, _| panic!("the slot fits it")).unwrap();
+        assert_eq!((b.offset, b.first), (0, false));
+        // A chunk of its own beside it.
+        let c = scratch.pools[0]
+            .region(20 << 20, 4 << 20, |size, _| Some(super::Made::own(own.clone(), size)))
+            .unwrap();
+        assert!(c.first);
+        // At the close the shared buffer goes back to COMMON, once; the
+        // chunk of its own is not the ring's to return.
+        let back = scratch.ring_to_common();
+        assert_eq!(back.len(), 1);
+        assert!(back[0].as_raw() == slot.as_raw());
+        assert!(scratch.ring_to_common().is_empty());
+        // The reset lets go of the own chunk only, and forgets the slots.
+        let left: Vec<_> = scratch.pools[0].release().collect();
+        assert_eq!(left.len(), 1);
+        assert_eq!(scratch.pools[0].slots, 0);
+    }
 
     #[test]
     fn trim_free_to_keeps_a_floor_of_the_smallest_chunks() {

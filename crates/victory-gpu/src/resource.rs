@@ -377,6 +377,47 @@ pub(crate) struct Twin {
     /// the bits of a 24-bit depth plane, so the two are not copied: a pass
     /// draws the twin into the plane.
     pub(crate) plane: Option<std::sync::Arc<HostTexture>>,
+    /// The frame a list last used it in ([`Twin::touch`]), and its bytes on
+    /// the card: for [`twin_ages`], which says how many are idle.
+    last_used: std::sync::atomic::AtomicU64,
+    bytes: u64,
+}
+
+#[cfg(windows)]
+impl Twin {
+    /// A list uses it now.
+    pub(crate) fn touch(&self) {
+        self.last_used.store(crate::frame::current(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The twins alive, to tell how long each has gone unused ([`twin_ages`]).
+#[cfg(windows)]
+static ALIVE_TWINS: std::sync::Mutex<Vec<std::sync::Weak<Twin>>> = std::sync::Mutex::new(Vec::new());
+
+/// The twins alive by how many frames ago a list used them (up to 1, 10,
+/// 100, 1000 frames, more): how many, and their bytes on the card. A twin
+/// that nothing has used for a thousand frames is one the card could do
+/// without (`DESIGN-FASE1-VRAM.md` §1.2).
+#[cfg(windows)]
+pub(crate) fn twin_ages() -> [(u64, u64); 5] {
+    let now = crate::frame::current();
+    let mut out = [(0u64, 0u64); 5];
+    let mut alive = ALIVE_TWINS.lock().unwrap_or_else(|e| e.into_inner());
+    alive.retain(|w| w.strong_count() > 0);
+    for twin in alive.iter().filter_map(std::sync::Weak::upgrade) {
+        let age = now.saturating_sub(twin.last_used.load(std::sync::atomic::Ordering::Relaxed));
+        let i = match age {
+            0..=1 => 0,
+            2..=10 => 1,
+            11..=100 => 2,
+            101..=1000 => 3,
+            _ => 4,
+        };
+        out[i].0 += 1;
+        out[i].1 += twin.bytes;
+    }
+    out
 }
 
 #[cfg(windows)]
@@ -633,12 +674,28 @@ fn twin_texture(
         None
     };
     TWINS[0].fetch_add(1, Relaxed);
-    Some(std::sync::Arc::new(Twin {
+    // (What the card gives each texture of it, the plane's and the buffer
+    // the stencil is copied through: for the idle count.)
+    let bytes = {
+        let size = |t: &ID3D12Resource| {
+            // SAFETY: a live texture and a plain query.
+            let d = unsafe { t.GetDesc() };
+            unsafe { host.device.GetResourceAllocationInfo(0, &[d]) }.SizeInBytes
+        };
+        size(&texture)
+            + plane.as_ref().map_or(0, |p| size(&p.texture))
+            + through.as_ref().map_or(0, |b| unsafe { b.GetDesc() }.Width)
+    };
+    let twin = std::sync::Arc::new(Twin {
         colour: std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS)),
         behind: std::sync::atomic::AtomicU32::new(behind),
         through,
         plane,
-    }))
+        last_used: std::sync::atomic::AtomicU64::new(crate::frame::current()),
+        bytes,
+    });
+    ALIVE_TWINS.lock().unwrap_or_else(|e| e.into_inner()).push(std::sync::Arc::downgrade(&twin));
+    Some(twin)
 }
 
 /// The typeless format of a format's family (itself if it has none).

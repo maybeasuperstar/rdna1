@@ -232,7 +232,14 @@ unsafe impl Send for Aside {}
 /// for so far are done, and waited for. (`MakeResident` came back before
 /// that: run n11 was lost as n08 was with it alone.) Best done off a hot
 /// path: a tenth of a millisecond to some.
+#[track_caller]
 pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
+    mapped_at(device, std::panic::Location::caller())
+}
+
+/// [`mapped`], said to be for the call that asked (`at`: where the memory's
+/// maker was called from, [`crate::vram::origins`]).
+pub(crate) fn mapped_at(device: &ID3D12Device, at: crate::vram::origins::Origin) -> windows::core::Result<()> {
     static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
     if !wait_resident() {
         return Ok(());
@@ -292,6 +299,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         }
     }
     let us = started.elapsed().as_micros() as u64;
+    crate::vram::origins::note(crate::vram::origins::Kind::Mapped, at, us);
     MAPPED[0].fetch_add(1, Ordering::Relaxed);
     MAPPED[1].fetch_add(us, Ordering::Relaxed);
     MAPPED[2].fetch_max(us, Ordering::Relaxed);
@@ -310,7 +318,17 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
 static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// New memory (made with [`not_resident`]) is resident when this returns.
+#[track_caller]
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
+    resident_at(device, object, std::panic::Location::caller())
+}
+
+/// [`resident`], said to be for the call that asked ([`mapped_at`]).
+pub(crate) fn resident_at(
+    device: &ID3D12Device,
+    object: &impl Interface,
+    at: crate::vram::origins::Origin,
+) -> windows::core::Result<()> {
     if !wait_resident() {
         return Ok(());
     }
@@ -319,6 +337,7 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     // SAFETY: a live heap or resource of the device's.
     let made = unsafe { device.MakeResident(&[Some(object)]) };
     let us = started.elapsed().as_micros() as u64;
+    crate::vram::origins::note(crate::vram::origins::Kind::Resident, at, us);
     RESIDENT[0].fetch_add(1, Ordering::Relaxed);
     RESIDENT[1].fetch_add(us, Ordering::Relaxed);
     RESIDENT[2].fetch_max(us, Ordering::Relaxed);
@@ -1387,7 +1406,7 @@ pub(crate) struct HostList {
     /// The same words in the card's own memory ([`card_budget`]), which the
     /// clamp uses instead when there is one: zeroed in the list before its
     /// first clamp, its notes copied to `budget` when the list closes.
-    card_budget: OnceLock<Option<ID3D12Resource>>,
+    card_budget: OnceLock<Option<budgets::CardBudget>>,
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
@@ -3987,6 +4006,7 @@ fn late_line(frames: f64) {
 }
 
 pub(crate) mod aside;
+pub(crate) mod budgets;
 pub(crate) mod awake;
 mod card_steps;
 mod close_report;
@@ -7028,6 +7048,7 @@ impl HostList {
         let Some(twin) = crate::resource::twin(resource, colour) else {
             return false;
         };
+        twin.touch();
         let Some(depth) = crate::resource::host_copy(resource) else {
             return false;
         };
@@ -7683,14 +7704,24 @@ impl HostList {
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
+        // A pair a list that ran left ([`budgets`]) is taken before one is
+        // made: its words are zero, its card side still in the common state.
+        let mut pooled = None;
         let (buffer, data) = self
             .budget
             .get_or_init(|| {
+                pooled = budgets::take();
+                if let Some(pair) = pooled.as_mut() {
+                    return Some(pair.shared.clone());
+                }
                 let (b, d) = host()?.shared_buffer(256)?;
                 Some((b, d as usize))
             })
             .as_ref()?;
-        let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
+        let card = self
+            .card_budget
+            .get_or_init(|| pooled.and_then(|pair| pair.card).or_else(|| self.make_card_budget()))
+            .as_ref();
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
@@ -7730,19 +7761,39 @@ impl HostList {
             }
         }
         // SAFETY: a live buffer.
-        Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
+        Some(unsafe {
+            match card {
+                Some(card) => card.GetGPUVirtualAddress(),
+                None => buffer.GetGPUVirtualAddress(),
+            }
+        })
     }
 
     /// The budget's words in the card's own memory ([`card_budget`]), if
     /// the list can zero them itself (`WriteBufferImmediate`).
-    fn make_card_budget(&self) -> Option<ID3D12Resource> {
+    fn make_card_budget(&self) -> Option<budgets::CardBudget> {
         if !card_budget() {
             return None;
         }
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
-        let buffer = host()?.uav_buffer_local(256)?;
+        let host = host()?;
+        let buffer = host.uav_buffer_local(256)?;
         name(&buffer, || "indirect budget".to_owned());
-        Some(buffer)
+        // (A committed buffer takes a multiple of 64 KiB: that is what the
+        // ledger counts, until the budget is let go.)
+        // SAFETY: a live buffer and a plain query.
+        let bytes = unsafe { host.device.GetResourceAllocationInfo(0, &[buffer.GetDesc()]) }.SizeInBytes;
+        Some(budgets::CardBudget::new(buffer, bytes))
+    }
+
+    /// The list has run and is let go: its budget buffers go to the next list
+    /// that wants them ([`budgets`]) instead of being made again.
+    pub(crate) fn give_budgets(&mut self) {
+        let Some(Some(shared)) = self.budget.take() else {
+            return;
+        };
+        let card = self.card_budget.take().flatten();
+        budgets::give(budgets::Pair { shared, card });
     }
 
     /// Records, before the list's first clamp, the zeroing of the card's
@@ -7795,7 +7846,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            self.list.CopyBufferRegion(mapped, 4, card, 4, 4 * (BUDGET_WORDS as u64 - 1));
+            self.list.CopyBufferRegion(mapped, 4, &**card, 4, 4 * (BUDGET_WORDS as u64 - 1));
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -9569,7 +9620,9 @@ impl Host {
         }
     }
 
+    #[track_caller]
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let at = std::panic::Location::caller();
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -9604,7 +9657,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
+                    resident_at(&self.device, b, at)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -10628,7 +10681,9 @@ impl Host {
     /// it is fast too) and shaders read and write: for host copies of title
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
+    #[track_caller]
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let at = std::panic::Location::caller();
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -10666,8 +10721,8 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
-                    mapped(&self.device)?;
+                    resident_at(&self.device, b, at)?;
+                    mapped_at(&self.device, at)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -10721,7 +10776,9 @@ impl Host {
     /// A buffer in the card's own memory that the CPU maps, shaders read and
     /// (with `written`) may write. The CPU should only write it: a read of the
     /// mapping crosses the bus a few bytes at a time.
+    #[track_caller]
     pub(crate) fn mapped_card_buffer(&self, size: u64, written: bool) -> Option<(ID3D12Resource, *mut u8)> {
+        let at = std::panic::Location::caller();
         if !self.mapped_card_memory() {
             return None;
         }
@@ -10764,8 +10821,8 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
-                    mapped(&self.device)?;
+                    resident_at(&self.device, b, at)?;
+                    mapped_at(&self.device, at)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -10780,7 +10837,9 @@ impl Host {
 
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state.
+    #[track_caller]
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        let at = std::panic::Location::caller();
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -10817,7 +10876,7 @@ impl Host {
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());
         }
-        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
+        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident_at(&self.device, b, at))).and_then(|()| mapped_at(&self.device, at));
         match made {
             Ok(()) => buffer,
             Err(e) => {

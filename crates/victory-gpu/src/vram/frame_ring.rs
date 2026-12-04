@@ -55,7 +55,7 @@ const CLASSES: usize = 4;
 
 impl Class {
     /// The ring's bytes: 128 MiB for data (`VICTORY_VRAM_RING_DATA_MB`), 16
-    /// MiB for the other two.
+    /// MiB for the commands and copies, 32 MiB for the batched clamps.
     fn capacity(self) -> u64 {
         match self {
             Self::Data => {
@@ -69,7 +69,10 @@ impl Class {
                         << 20
                 })
             }
-            Self::Commands | Self::CopyBetween | Self::Batch => 16 << 20,
+            Self::Commands | Self::CopyBetween => 16 << 20,
+            // (Each unit is 256 KiB; 20% of the requests found it full in the
+            // first run with 16 MiB.)
+            Self::Batch => 32 << 20,
         }
     }
 
@@ -114,10 +117,25 @@ enum Release {
 
 struct Slot {
     id: u64,
+    /// The region's bytes (the skipped ones before it not counted).
+    len: u64,
+    born: std::time::Instant,
     /// Where the region ends, in bytes counted from the first ever (not
     /// reduced by the ring's size).
     end: u64,
     release: Release,
+}
+
+/// Why a ring gave no region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// More than a part of the ring: the caller makes a buffer.
+    TooBig = 0,
+    /// The regions held leave no room: the ring is too small.
+    Full = 1,
+    /// Room enough is free, but not at the head: an older region holds it
+    /// (or the end of the ring is skipped).
+    Blocked = 2,
 }
 
 /// The books of one ring, without the buffer: which bytes are in use.
@@ -154,21 +172,36 @@ impl Allocator {
         }
         let id = self.next_id;
         self.next_id += 1;
-        self.slots.push_back(Slot { id, end: at + len, release: Release::Held });
+        self.slots.push_back(Slot { id, len, born: std::time::Instant::now(), end: at + len, release: Release::Held });
         self.tail = at + len;
         Some((id, at % self.size))
     }
 
     /// Marks region `id` free once submission `after` has finished (0: now).
-    pub(crate) fn release(&mut self, id: u64, after: u64) {
-        let Some(first) = self.slots.front().map(|s| s.id) else {
-            return;
-        };
-        let Some(slot) = id.checked_sub(first).and_then(|i| self.slots.get_mut(i as usize)) else {
-            return;
-        };
+    /// How long the region was held, in microseconds, if it was found.
+    pub(crate) fn release(&mut self, id: u64, after: u64) -> Option<u64> {
+        let first = self.slots.front().map(|s| s.id)?;
+        let slot = id.checked_sub(first).and_then(|i| self.slots.get_mut(i as usize))?;
         debug_assert_eq!(slot.id, id);
         slot.release = if after == 0 { Release::Free } else { Release::After(after) };
+        Some(slot.born.elapsed().as_micros() as u64)
+    }
+
+    /// Why a request of `len` bytes (already rounded) found no room: the
+    /// regions not yet free leave less than `len` in the ring ([`Refusal::Full`],
+    /// the ring is too small for what lists hold), or enough bytes are free
+    /// but not at the head, or lie before the wrap ([`Refusal::Blocked`]: an
+    /// older region holds the head).
+    pub(crate) fn refusal(&self, len: u64) -> Refusal {
+        let held: u64 = self.slots.iter().filter(|s| s.release != Release::Free).map(|s| s.len).sum();
+        if held + len > self.size { Refusal::Full } else { Refusal::Blocked }
+    }
+
+    /// The age in microseconds of the oldest region at the head, if it is
+    /// still held (what a head-of-line block waits for).
+    pub(crate) fn head_age(&self) -> Option<u64> {
+        let slot = self.slots.front()?;
+        (slot.release != Release::Free).then(|| slot.born.elapsed().as_micros() as u64)
     }
 
     /// Moves `head` over every region at the front that is free, or whose
@@ -274,11 +307,11 @@ pub(crate) fn alloc(class: Class, len: u64) -> Option<Slab> {
     }
     let len = len.max(1).next_multiple_of(class.align());
     if len > class.capacity() / class.largest_part() {
-        overflowed(class, len);
+        overflowed(class, len, Refusal::TooBig, 0);
         return None;
     }
     let ring = ring(class)?;
-    let got = {
+    let (got, why) = {
         let mut books = ring.books.lock().unwrap_or_else(|e| e.into_inner());
         let mut got = books.alloc(len, class.align());
         if got.is_none() {
@@ -288,17 +321,52 @@ pub(crate) fn alloc(class: Class, len: u64) -> Option<Slab> {
         if got.is_some() {
             HIGH_WATER[class as usize].fetch_max(books.in_use(), Relaxed);
         }
-        got
+        // (Why it was refused, and how long the region at the head has been
+        // held: read here, under the lock, only when there is no room.)
+        let why = got.is_none().then(|| (books.refusal(len), books.head_age().unwrap_or(0)));
+        (got, why)
     };
     let Some((id, offset)) = got else {
-        overflowed(class, len);
+        let (why, head_age) = why.unwrap_or((Refusal::Full, 0));
+        overflowed(class, len, why, head_age);
         return None;
     };
     ALLOCS[class as usize].fetch_add(1, Relaxed);
     Some(Slab { buffer: ring.buffer.clone(), offset, lease: RingLease { class, id } })
 }
 
-fn overflowed(class: Class, len: u64) {
+/// The refusals since the start: by class, why, and how big the request was
+/// ([`bucket`]).
+static REFUSALS: [[[AtomicU64; BUCKETS]; 3]; CLASSES] =
+    [const { [const { [const { AtomicU64::new(0) }; BUCKETS] }; 3] }; CLASSES];
+/// The longest a region at the head had been held when a request was
+/// refused for it ([`Refusal::Blocked`]), in microseconds, by class.
+static HEAD_BLOCK_US: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+/// How long regions were held, by class: how many, microseconds in all and
+/// the longest.
+static HELD_US: [[AtomicU64; 3]; CLASSES] = [const { [const { AtomicU64::new(0) }; 3] }; CLASSES];
+
+/// Sizes the histogram tells apart: up to 256 KiB, 1, 4, 16 and 32 MiB, and
+/// more.
+const BUCKETS: usize = 6;
+
+/// The bucket of a request of `len` bytes.
+const fn bucket(len: u64) -> usize {
+    match len {
+        0..=0x40000 => 0,
+        0x40001..=0x100000 => 1,
+        0x100001..=0x400000 => 2,
+        0x400001..=0x1000000 => 3,
+        0x1000001..=0x2000000 => 4,
+        _ => 5,
+    }
+}
+
+fn overflowed(class: Class, len: u64, why: Refusal, head_age_us: u64) {
+    REFUSALS[class as usize][why as usize][bucket(len)].fetch_add(1, Relaxed);
+    if why == Refusal::Blocked {
+        HEAD_BLOCK_US[class as usize].fetch_max(head_age_us, Relaxed);
+    }
     let n = OVERFLOWS[class as usize].fetch_add(1, Relaxed) + 1;
     if n == 1 || n.is_multiple_of(1024) {
         tracing::info!(
@@ -333,9 +401,16 @@ fn release(lease: RingLease, after: u64) {
         return;
     };
     let mut books = ring.books.lock().unwrap_or_else(|e| e.into_inner());
-    books.release(lease.id, after);
+    let held = books.release(lease.id, after);
     if after == 0 {
         books.reclaim(crate::host::submissions().1);
+    }
+    drop(books);
+    if let Some(us) = held {
+        let h = &HELD_US[lease.class as usize];
+        h[0].fetch_add(1, Relaxed);
+        h[1].fetch_add(us, Relaxed);
+        h[2].fetch_max(us, Relaxed);
     }
 }
 
@@ -393,11 +468,76 @@ pub(crate) fn stats() -> [(u64, u64, u64); CLASSES] {
     [0, 1, 2, 3].map(|i| (ALLOCS[i].load(Relaxed), OVERFLOWS[i].load(Relaxed), HIGH_WATER[i].load(Relaxed)))
 }
 
+/// What the refusals of one class were since the start: for each reason
+/// (too big, full, blocked at the head) the requests by size ([`bucket`]:
+/// up to 256 KiB, 1, 4, 16, 32 MiB, more); the longest a head region had
+/// been held when it blocked one, in milliseconds; and the regions' hold
+/// times: how many, the mean and the longest in milliseconds.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RefusalReport {
+    pub(crate) by_reason: [[u64; BUCKETS]; 3],
+    pub(crate) head_block_ms: u64,
+    pub(crate) held: (u64, f64, f64),
+}
+
+/// [`RefusalReport`] of each class, in [`Class`] order.
+pub(crate) fn refusals() -> [RefusalReport; CLASSES] {
+    [0, 1, 2, 3].map(|i| {
+        let mut r = RefusalReport::default();
+        for (why, row) in REFUSALS[i].iter().enumerate() {
+            for (b, n) in row.iter().enumerate() {
+                r.by_reason[why][b] = n.load(Relaxed);
+            }
+        }
+        r.head_block_ms = HEAD_BLOCK_US[i].load(Relaxed) / 1000;
+        let n = HELD_US[i][0].load(Relaxed);
+        r.held = (
+            n,
+            HELD_US[i][1].load(Relaxed) as f64 / 1000.0 / n.max(1) as f64,
+            HELD_US[i][2].load(Relaxed) as f64 / 1000.0,
+        );
+        r
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn a_refusal_says_whether_the_ring_is_full_or_blocked_at_the_head() {
+        let mut a = Allocator::new(4 * MIB);
+        let (first, _) = a.alloc(MIB, 256).unwrap();
+        let (second, _) = a.alloc(2 * MIB, 256).unwrap();
+        a.alloc(MIB, 256).unwrap();
+        // Everything is held: a request is refused for want of room.
+        assert_eq!(a.refusal(MIB), Refusal::Full);
+        // The second goes, but the first, ahead of it, holds the head:
+        // 2 MiB are free in all, and not at the head.
+        a.release(second, 0);
+        assert_eq!(a.refusal(2 * MIB), Refusal::Blocked);
+        assert!(a.head_age().is_some());
+        a.release(first, 0);
+        a.reclaim(0);
+        assert!(a.alloc(2 * MIB, 256).is_some());
+    }
+
+    #[test]
+    fn a_release_tells_how_long_the_region_was_held() {
+        let mut a = Allocator::new(MIB);
+        let (id, _) = a.alloc(256, 256).unwrap();
+        assert!(a.release(id, 0).is_some());
+        a.reclaim(0);
+        assert_eq!(a.release(id, 0), None);
+    }
+
+    #[test]
+    fn sizes_fall_in_buckets() {
+        assert_eq!([bucket(1), bucket(256 << 10), bucket(300 << 10), bucket(4 * MIB)], [0, 0, 1, 2]);
+        assert_eq!([bucket(16 * MIB), bucket(17 * MIB), bucket(32 * MIB), bucket(33 * MIB)], [3, 4, 4, 5]);
+    }
 
     #[test]
     fn regions_follow_each_other_aligned() {

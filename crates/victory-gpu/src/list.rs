@@ -397,7 +397,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         return;
     }
     let ring = allocators::on();
-    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+    for (i, Detached { mut host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
@@ -410,6 +410,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             host.give_back_allocators();
         }
         if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+            // (It has run: its budget buffers are the next list's.)
+            host.give_budgets();
             continue;
         }
         // Its command allocators keep what it ever recorded at its largest:
@@ -417,6 +419,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let reuses = host.reuses.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if retires(reuses, reuse_most()) {
             LISTS_RETIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            host.give_budgets();
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -428,6 +431,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
+        } else {
+            drop(idle);
+            host.give_budgets();
         }
     }
 }

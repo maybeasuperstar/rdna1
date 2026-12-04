@@ -55,6 +55,7 @@ pub(crate) fn on() -> bool {
 impl Host {
     /// A device-local buffer of a list's own, as [`Host::uav_buffer`] makes
     /// one, made without residency waits and not zeroed when [`on`].
+    #[track_caller]
     pub(crate) fn uav_buffer_local(&self, size: u64) -> Option<ID3D12Resource> {
         if !on() {
             return self.uav_buffer(size);

@@ -220,7 +220,24 @@ pub(crate) fn admit_texture(sample: Sample, bytes: u64) -> bool {
     // The pool's free blocks are already in the card's use.
     let used = sample.used.saturating_sub(free);
     let held = l.textures().saturating_sub(free);
-    held.saturating_add(bytes) <= tex_quota(sample) && used.saturating_add(bytes) < hard_cap(sample.budget)
+    admits(state, sample.budget, used, held, bytes, tex_quota(sample))
+}
+
+/// [`admit_texture`]'s rule, by its numbers: `used` the card's use and `held`
+/// the bytes of textures (less the pool's free blocks), `quota` from
+/// [`tex_quota`]. `Critical` admits none. `Tight` admits only while the card
+/// stays under 92 % of its budget ([`soft_cap`]): the policy lets go down to
+/// 87 % in `Tight` ([`keep_policy`]), and admitting up to the hard cap there
+/// made the textures go and come back at once (some 800 MB a minute made
+/// again in run fase1b, against 111 with the card over its use).
+fn admits(state: VramState, budget: u64, used: u64, held: u64, bytes: u64, quota: u64) -> bool {
+    if state == VramState::Critical {
+        return false;
+    }
+    if state == VramState::Tight && used.saturating_add(bytes) >= soft_cap(budget) {
+        return false;
+    }
+    held.saturating_add(bytes) <= quota && used.saturating_add(bytes) < hard_cap(budget)
 }
 
 /// Whether a card copy of a title buffer (or another frame buffer) of `size`
@@ -242,7 +259,12 @@ pub(crate) fn admit_frame_buffer(sample: Sample, size: u64) -> bool {
 /// `over_quota` the bytes of textures held past [`tex_quota`].
 ///
 /// `Normal`: none but those of ten minutes. `Tight` and `Critical`: those
-/// idle 5 s and 3 s, enough to come down to 80 % and to 84 % of the budget
+/// idle 5 s and 3 s, enough to come down to 87 % and to 90 % of the budget
+/// (the targets lie at the edge of the state: `Tight` is left below 87 %,
+/// `Critical` below 92 %, so letting go to those does not flip the state by
+/// itself, and in `Critical` 90 % lets it down to `Tight`, where textures are
+/// admitted again; to exactly 92 % it would stay `Critical`, which refuses
+/// them all)
 /// (by those times everything idle for 2.5 s went from 75 % of the budget on:
 /// 61,000 of them in the first 300 s of session play-1125-0203, of which
 /// 13,000 were made and uploaded again), and at least what is over the quota.
@@ -256,8 +278,8 @@ pub(crate) fn keep_policy(state: VramState, budget: u64, used: u64, over_quota: 
     let share = |percent: u64| budget / 100 * percent;
     match state {
         VramState::Normal => (KEPT_MS, u64::MAX),
-        VramState::Tight => (TIGHT_MS, used.saturating_sub(share(80)).max(over_quota)),
-        VramState::Critical => (CRITICAL_MS, used.saturating_sub(share(84)).max(over_quota)),
+        VramState::Tight => (TIGHT_MS, used.saturating_sub(share(87)).max(over_quota)),
+        VramState::Critical => (CRITICAL_MS, used.saturating_sub(share(90)).max(over_quota)),
     }
 }
 
@@ -362,13 +384,51 @@ mod tests {
         let gib = 1 << 30;
         assert_eq!(keep_policy(Normal, 100 * gib, 84 * gib, 0).0, 600_000);
         assert_eq!(keep_policy(Normal, 100 * gib, 84 * gib, 0).1, u64::MAX);
-        // Tight: idle 5 s, down to 80 %.
-        assert_eq!(keep_policy(Tight, 100 * gib, 92 * gib, 0), (5_000, 12 * gib));
-        // Critical: idle 3 s, down to 84 %.
-        assert_eq!(keep_policy(Critical, 100 * gib, 98 * gib, 0), (3_000, 14 * gib));
+        // Tight: idle 5 s, down to 87 %.
+        assert_eq!(keep_policy(Tight, 100 * gib, 92 * gib, 0), (5_000, 5 * gib));
+        // Critical: idle 3 s, down to 90 %.
+        assert_eq!(keep_policy(Critical, 100 * gib, 98 * gib, 0), (3_000, 8 * gib));
         // What is over the quota goes at least.
         assert_eq!(keep_policy(Tight, 100 * gib, 80 * gib, 3 * gib), (5_000, 3 * gib));
         assert_eq!(keep_policy(Normal, 0, 7, 0).0, 5_000);
+    }
+
+    #[test]
+    fn letting_go_to_the_targets_does_not_flip_the_state_by_itself_and_frees_critical() {
+        use VramState::*;
+        // (Whole percents of 100 units, as the state reads the use.)
+        let b = 100u64;
+        for (state, used) in [(Tight, 93), (Tight, 96), (Critical, 98), (Critical, 100)] {
+            let (_, most) = keep_policy(state, b, used, 0);
+            let after = used - most.min(used);
+            let next = next_state(state, after, b);
+            match state {
+                // Down to 87 %: still Tight (it leaves below 87 %), so the
+                // policy does not toggle to Normal and back.
+                Tight => assert_eq!((after, next), (87, Tight)),
+                // Down to 90 %: Critical leaves below 92 %, so it is Tight
+                // and admits again; 92 % would have held it Critical.
+                _ => assert_eq!((after, next), (90, Tight)),
+            }
+        }
+        assert_eq!(next_state(Critical, 92, b), Critical);
+    }
+
+    #[test]
+    fn tight_admits_textures_only_under_the_soft_cap() {
+        use VramState::*;
+        let q = u64::MAX;
+        // Normal and Tight: under the caps and within the quota.
+        assert!(admits(Normal, B, 800, 300, 100, q));
+        assert!(admits(Tight, B, 880, 300, 39, q));
+        // Tight stops at 92 % (920), where Normal goes on to the hard cap.
+        assert!(!admits(Tight, B, 880, 300, 40, q));
+        assert!(!admits(Tight, B, 930, 300, 1, q));
+        assert!(admits(Normal, B, 880, 300, 60, q));
+        // Critical admits none; the quota still holds.
+        assert!(!admits(Critical, B, 100, 0, 1, q));
+        assert!(!admits(Normal, B, 100, 950, 51, 1000));
+        assert!(admits(Normal, B, 100, 950, 50, 1000));
     }
 
     #[test]
