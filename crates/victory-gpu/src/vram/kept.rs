@@ -143,6 +143,11 @@ pub(crate) struct Pass {
     /// Cleaned in this look (all their slots neutralized), and the slots.
     pub cleaned: Tally,
     pub slots: u64,
+    /// What nothing that stores flags read (the card, cold for the cold time, and no table
+    /// for 3 s): what the cleaning of the detector would let go with the gate open, and its
+    /// slots (counted with the cleaning off too: the simulation).
+    pub would: Tally,
+    pub would_slots: u64,
     /// The indexed textures by [`Read`] and by whether they are pieces of the
     /// pool (`[class][pooled]`).
     pub read: [[Tally; 2]; 4],
@@ -176,6 +181,9 @@ static RETURNED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4]; // count, by
 /// Neutralized slots not made again yet: slot -> (tenths of a second it was
 /// neutralized at, KiB of its share of the texture).
 static SLOTS: Mutex<Option<HashMap<u32, (u32, u32)>>> = Mutex::new(None);
+
+/// Neutral slots the card read again (a flag), put back in the queue first.
+static ASKED_BACK: AtomicU64 = AtomicU64::new(0);
 
 /// Textures with a neutralized slot whose host copy is not let go yet.
 static TEXTURES: Mutex<Option<HashMap<usize, u32>>> = Mutex::new(None);
@@ -213,6 +221,16 @@ pub(crate) fn neutralized(slot: u32, kib: u32) {
 /// card's memory returned.
 pub(crate) fn texture_cleaned(at: usize) {
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(at, tenths());
+}
+
+/// `n` neutral slots were flagged by the card and are due anew.
+pub(crate) fn asked_back(n: u64) {
+    ASKED_BACK.fetch_add(n, Relaxed);
+}
+
+/// Since the start.
+pub(crate) fn asked_back_total() -> u64 {
+    ASKED_BACK.load(Relaxed)
 }
 
 /// Slot `slot` was made again (read again through a table, or written by the

@@ -98,6 +98,8 @@ mod residency;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
+mod readgpu;
+#[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
 mod sampler;

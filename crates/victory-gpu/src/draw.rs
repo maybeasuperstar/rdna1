@@ -2157,7 +2157,30 @@ impl State {
                     }
                 }
             }
+            if crate::vram::read_stage::tracking() {
+                stage.shader.note_reads_bind(t.host.reads, p.depth_writes);
+            }
             for &(slot, param) in &stage.root_uavs {
+                if slot == victory_shader::emit::SLOT_READS {
+                    // Ours: where shaders flag the view heap slots they read by index.
+                    let gpu = self.heap_reads(list).or_else(crate::readgpu::sink);
+                    match gpu {
+                        // SAFETY: an open list; the buffer lives as long as the heap
+                        // (the list holds it) or the process.
+                        Some(gpu) => unsafe {
+                            if compute {
+                                l.SetComputeRootUnorderedAccessView(param, gpu);
+                            } else {
+                                l.SetGraphicsRootUnorderedAccessView(param, gpu);
+                            }
+                        },
+                        None => {
+                            once!("a shader flags the slots it reads and there is no card memory for the flags: the draw is dropped");
+                            return false;
+                        }
+                    }
+                    continue;
+                }
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     if let Some(m) = &memory {
@@ -2390,6 +2413,32 @@ impl State {
             }
         }
         true
+    }
+
+    /// The flags buffer a shader that stores the slots it reads by index flags into
+    /// (`crate::readgpu`): the one of the view heap set, its GPU address. The list
+    /// that takes the heap's request for the flags records it here, before any draw
+    /// of its own that uses them. `None`: no view heap is set, or no card memory.
+    fn heap_reads(&self, list: &HostList) -> Option<u64> {
+        let heap = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())?;
+        let host = heap.host()?;
+        let tracker = host.reads()?;
+        let gpu = host.reads_gpu()?;
+        let address = gpu.gpu();
+        // Held, and asked about, once per list.
+        if list.first_use(address as usize | 2) {
+            gpu.hold(list);
+            if tracker.due(crate::host::now_ms(), crate::vram::read_stage::config().period_ms) {
+                gpu.record_request(&list.list);
+                list.defer_reads_landing(std::ptr::from_ref(heap) as usize, tracker.clone(), gpu.clone());
+            }
+        }
+        Some(address)
     }
 
     /// For a shader that picks buffers from the view heap by an index it
@@ -2681,6 +2730,8 @@ impl State {
         }
         let mut refused = 0;
         let mut refused_bytes = 0u64;
+        // What this pass admitted past the soft cap for hot slots (`VICTORY_READ_HOT_ADMIT`).
+        let mut hot_extra = 0u64;
         for c in &HEAP_TEXTURES_REFUSED {
             c.store(0, Ordering::Relaxed);
         }
@@ -2917,12 +2968,34 @@ impl State {
             // the card's room says; without a free piece it waits (it is never
             // an allocation of its own there, which the card's line would not
             // bound). Larger textures keep the card's room as the line.
-            let admitted = if need <= crate::pool::PIECE && crate::pool::textures_on() {
+            let mut admitted = if need <= crate::pool::PIECE && crate::pool::textures_on() {
                 let normal = crate::vram::budget::state_now() == crate::vram::budget::VramState::Normal;
                 (normal && room) || crate::pool::has_free_piece()
             } else {
                 room
             };
+            // `VICTORY_READ_HOT_ADMIT=1` (off by default): a slot the card reads lately, served first,
+            // of a texture of one piece or less, is admitted in `Tight` up to the hard cap rather
+            // than the soft cap; the holdout is not. The scope lets the pool make its block that far too.
+            let mut _hot_scope = None;
+            if !admitted
+                && need <= crate::pool::PIECE
+                && crate::vram::read_stage::config().hot_admit
+                && crate::vram::read_stage::queue_active()
+                && host.read_group(index) == crate::vram::read_waits::Group::Hot
+            {
+                match crate::vram::budget::admit_hot_texture(crate::vram::budget::sample(), hot_extra, need) {
+                    Some(used) => {
+                        admitted = true;
+                        hot_extra += need;
+                        crate::vram::read_stage::note_hot_admitted(need, used);
+                        _hot_scope = Some(crate::pool::HotScope::enter());
+                    }
+                    None => {
+                        crate::vram::read_stage::HOT_ADMIT[crate::vram::read_stage::REFUSED_HARD].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
             if !admitted {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
@@ -3069,6 +3142,11 @@ impl State {
             if let Some((since, waited, away)) = host.texture_slot_since(index) {
                 use crate::texlate::{Kind, note};
                 note(if waited { Kind::Waited } else { Kind::Ready }, since);
+                if since != 0 && crate::vram::read_stage::tracking() {
+                    let now = crate::host::now_ms();
+                    let wrote = host.texture_slot_wrote(index).unwrap_or(since);
+                    crate::vram::read_waits::note(host.read_group(index), waited, now.saturating_sub(wrote), now.saturating_sub(since));
+                }
                 note(Kind::Noticed, away);
             }
             if shows_other && let Some(handle) = heap.handle(index) {

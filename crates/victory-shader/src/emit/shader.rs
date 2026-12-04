@@ -48,6 +48,22 @@ pub const VIEW_ADDRESSES: u32 = SLOT_STRIDES_COUNT * 4;
 /// Bytes of the whole [`SLOT_STRIDES`] buffer.
 pub const SLOT_STRIDES_BYTES: u32 = VIEW_ADDRESSES + SLOT_STRIDES_COUNT * 8;
 
+/// The root UAV `u<SLOT_READS>` in [`ROOT_CBV_SPACE`] of a shader translated with
+/// `VICTORY_READ_TRACK` on (`read_track.rs`, `DESIGN-DETECTOR-LEITURA.md`): a raw
+/// buffer of [`READS_COUNT`] dwords that the shader stores `1` into, at the view
+/// heap slot of every texture it picks, so that the host learns which slots the
+/// card reads by an index only the shader computes. The host zeroes it after each
+/// read-back. A root descriptor has no size the hardware checks: the shader keeps
+/// the index inside the buffer (the last dword is the sink).
+pub const SLOT_READS: u8 = 252;
+/// A pixel program's exports of [`Shader::exports`]: `SV_Depth*`, `SV_StencilRef`, `SV_Coverage`.
+pub const EXPORT_DEPTH: u8 = 1;
+pub const EXPORT_STENCIL: u8 = 2;
+pub const EXPORT_COVERAGE: u8 = 4;
+/// Dwords of the [`SLOT_READS`] buffer: one for every view heap index a shader can
+/// use (derived, never a literal: whatever bounds a heap index bounds this too).
+pub const READS_COUNT: u32 = SLOT_STRIDES_COUNT;
+
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
 /// descriptors and other memory (the ray-tracing structure builder and the
@@ -119,6 +135,10 @@ pub(crate) mod flags {
     pub const ROVS: u64 = 1 << 18;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
+    /// `[earlydepthstencil]`: the depth and stencil tests run before the program,
+    /// which a pixel program that writes an unordered view needs to keep culling
+    /// what it does not show (`read_track.rs`).
+    pub const FORCE_EARLY_DEPTH_STENCIL: u64 = 1 << 3;
     pub const INT64: u64 = 1 << 20;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
@@ -263,6 +283,16 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
+    /// Texture handles read-tracking covers, and the stores emitted (`read_track.rs`).
+    pub index_reads: u32,
+    pub tracked: u32,
+    /// A pixel program's reasons the early depth and stencil tests are not simply on
+    /// (`read_track.rs`, `DESIGN-DETECTOR-LEITURA.md` §2.1b): `kills` pixels discarded
+    /// (not by a loop's limit); `exports` the `EXPORT_*` bits (depth, stencil
+    /// reference, coverage); `uav_use` an unordered view of its own.
+    pub kills: u32,
+    pub exports: u8,
+    pub uav_use: bool,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -322,6 +352,11 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
+            index_reads: 0,
+            tracked: 0,
+            kills: 0,
+            exports: 0,
+            uav_use: false,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -458,12 +493,27 @@ impl Shader {
 
     /// The handle of the root UAV (a raw buffer) of root parameter `slot`:
     /// `u<slot>` in [`ROOT_CBV_SPACE`].
+    /// A pixel program for which the hardware has no early depth and stencil tests
+    /// already: it exports depth, stencil reference or coverage, or writes a view
+    /// of its own. (A discard alone does not: the tests run early, the writes late.)
+    pub fn early_off(&self) -> bool {
+        self.exports != 0 || self.uav_use
+    }
+
+    /// A pixel program tracked with `[earlydepthstencil]`: it stores read flags, and the
+    /// early tests are on and nothing it does depends on the late ones.
+    pub fn early_forced(&self) -> bool {
+        self.pixel && self.tracked > 0 && self.kills == 0 && !self.early_off()
+    }
+
     pub fn root_uav_handle(&mut self, slot: u8) -> V {
         if let Some(&(_, h)) = self.root_uavs.iter().find(|r| r.0 == slot) {
             return h;
         }
         let h = self.raw_uav_handle(ROOT_CBV_SPACE, slot);
         self.root_uavs.push((slot, h));
+        // (Ours, like the title memory's fault notes, are no write of the program's own.)
+        self.uav_use |= slot != SLOT_READS && slot != SLOT_FAULTS;
         h
     }
 
@@ -596,6 +646,8 @@ impl Shader {
         } else {
             flags::RESOURCE_HEAP
         };
+        // An unordered view picked from the heap (bit 0x1000 of the properties).
+        self.uav_use |= !sampler && props.0 & 0x1000 != 0;
         self.nonuniform_handles += u32::from(nonuniform);
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(
@@ -669,6 +721,15 @@ impl Shader {
         let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
         if !self.root_uavs.is_empty() && !self.pixel && !compute {
             self.flags |= flags::UAVS_EVERY_STAGE;
+        }
+        // A pixel program that stores read flags and whose early tests the store would
+        // end (no discard, no depth, stencil or coverage export, no view of its own):
+        // forced on, it still shades only what it shows. The others are tracked as they
+        // are, with the tests as they were (`read_track.rs`).
+        if self.early_forced() {
+            self.flags |= flags::FORCE_EARLY_DEPTH_STENCIL;
+            #[cfg(test)]
+            super::lower::read_track::FORCED.set(true);
         }
         let mut resources = None;
         let mut bindings = Vec::new();

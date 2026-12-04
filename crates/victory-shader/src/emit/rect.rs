@@ -415,6 +415,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            reads: 0,
         };
         (
             host(crate::native::HwStage::Vs, vs),

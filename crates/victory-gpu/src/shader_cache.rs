@@ -145,6 +145,13 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::nan_scrub() {
             bytes.extend_from_slice(b"VICTORY_NAN_SCRUB=1");
         }
+        // `VICTORY_READ_TRACK=1|2`: a store of the read flag beside every texture
+        // handle picked from the view heap (`DESIGN-DETECTOR-LEITURA.md`). Only when
+        // on, as above.
+        match victory_shader::emit::read_track() {
+            0 => {}
+            mode => bytes.extend_from_slice(format!("VICTORY_READ_TRACK={mode}").as_bytes()),
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
@@ -177,24 +184,51 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 }
 
 /// The translation of a console shader container, from the cache when
-/// there is one.
-pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+/// there is one. `no_flags`: without the stores of read flags, whatever `VICTORY_READ_TRACK`
+/// says (the variant a pipeline that cannot hold the flags' root parameter, or an alpha-to-coverage
+/// state, uses); an entry of its own.
+pub(crate) fn host_shader(container: &[u8], no_flags: bool) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| {
+        if no_flags {
+            victory_shader::emit::without_read_tracking(|| victory_shader::emit::translate(c))
+        } else {
+            victory_shader::emit::translate(c)
+        }
+        .map_err(|e| e.to_string())
+    };
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
+        Some(cache) => cached(cache, &variant_key(no_flags), container, translate, refresh_in_runs()),
         None => translate(container),
     }
 }
 
+/// [`build`], for a translation made without the stores of read flags when `no_flags`.
+fn variant_key(no_flags: bool) -> [u8; 32] {
+    let key = build();
+    if !no_flags {
+        return key;
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update(&key);
+    hash.update(b"no read flags");
+    *hash.finalize().as_bytes()
+}
+
 /// A container's mesh program run as compute (hosts without mesh shaders,
 /// issue #3), from the cache when there is one.
-pub(crate) fn mesh_fallback(container: &[u8]) -> Result<MeshFallback, String> {
-    let translate =
-        |c: &[u8]| victory_shader::emit::translate_mesh_as_compute(c).map_err(|e| e.to_string());
+pub(crate) fn mesh_fallback(container: &[u8], no_flags: bool) -> Result<MeshFallback, String> {
+    let translate = |c: &[u8]| {
+        if no_flags {
+            victory_shader::emit::without_read_tracking(|| victory_shader::emit::translate_mesh_as_compute(c))
+        } else {
+            victory_shader::emit::translate_mesh_as_compute(c)
+        }
+        .map_err(|e| e.to_string())
+    };
     match CACHE.get() {
         Some(cache) => cached_as(
             cache,
-            &build(),
+            &variant_key(no_flags),
             SOURCE,
             container,
             &MESH_FALLBACK,
@@ -427,6 +461,12 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    // What read tracking did (`HostShader::reads`): a last word, only when the mode was on when
+    // it was translated, so the entries made without it keep their bytes. An entry without the
+    // word decodes as 0: not known, which the host counts as untracked.
+    if s.reads != 0 {
+        word(&mut out, u32::from(s.reads));
+    }
     out
 }
 
@@ -497,6 +537,7 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let reads = if r.0.is_empty() { 0 } else { u8::try_from(r.word()?).ok()? };
     r.0.is_empty().then_some((
         HostShader {
         stage,
@@ -508,6 +549,7 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        reads,
         },
         made_by,
     ))
@@ -610,6 +652,7 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            reads: 0,
         }
     }
 
@@ -725,6 +768,26 @@ mod tests {
         let mut v1 = bytes.clone();
         v1[3] = b'1';
         assert_eq!(decode(&v1), None);
+    }
+
+    /// What read tracking did is the entry's last word, written only when the mode was on:
+    /// an entry made without it has the bytes it always had, and decodes as "not known"
+    /// (0), which the host counts as untracked, never as "reads no texture by index".
+    #[test]
+    fn the_read_tracking_word_is_last_and_optional() {
+        use victory_shader::emit::{READS_BY_INDEX, READS_KNOWN, READS_TRACKED};
+        let plain = encode(&shader(), "made by");
+        let tracked = HostShader { reads: READS_KNOWN | READS_BY_INDEX | READS_TRACKED, ..shader() };
+        let with = encode(&tracked, "made by");
+        assert_eq!(with.len(), plain.len() + 4);
+        assert_eq!(&with[..plain.len()], &plain[..]);
+        assert_eq!(decode(&with), Some((tracked, b"made by".to_vec())));
+        assert_eq!(decode(&plain).map(|(s, _)| s.reads), Some(0));
+        // A word that is no flag set is damage.
+        let mut bad = with.clone();
+        let at = bad.len() - 4;
+        bad[at..].copy_from_slice(&0x1ffu32.to_le_bytes());
+        assert_eq!(decode(&bad), None);
     }
 
     /// An entry an earlier build of the translator made, under the same

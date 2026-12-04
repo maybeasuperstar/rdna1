@@ -515,6 +515,23 @@ pub(crate) struct HostPipeline {
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
+    /// Whether its draws may write depth or stencil ([`writes_depth_stencil`]); true when
+    /// nothing is known (compute). With false, a pixel program that only discards may carry
+    /// `[earlydepthstencil]` exactly (`DESIGN-DETECTOR-LEITURA.md` §15).
+    pub(crate) depth_writes: bool,
+}
+
+/// Whether a draw with this depth and stencil state may write the depth or the stencil
+/// buffer: depth is tested and written, or stencil is on with a write mask and an
+/// operation other than keep. (Without a bound depth buffer nothing is written; that is not
+/// looked at, the answer is only ever too cautious.)
+pub(crate) fn writes_depth_stencil(d: &D3D12_DEPTH_STENCIL_DESC) -> bool {
+    let depth = d.DepthEnable.as_bool() && d.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL;
+    let changes = |f: &D3D12_DEPTH_STENCILOP_DESC| {
+        [f.StencilFailOp, f.StencilDepthFailOp, f.StencilPassOp].iter().any(|&op| op != D3D12_STENCIL_OP_KEEP)
+    };
+    let stencil = d.StencilEnable.as_bool() && d.StencilWriteMask != 0 && (changes(&d.FrontFace) || changes(&d.BackFace));
+    depth || stencil
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -532,9 +549,38 @@ impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+        use victory_shader::emit::READS_EARLY_FORCED;
+        // Alpha to coverage with a pixel program that carries `[earlydepthstencil]` for its
+        // read flags: the early tests change what the coverage sees, so the program without
+        // the stores is used (it counts as untracked at the gate: `DESIGN-DETECTOR-LEITURA.md`
+        // §2.1b).
+        if g.is_some_and(|g| g.blend.AlphaToCoverageEnable.as_bool()) {
+            let swapped: Option<Vec<Arc<Shader>>> = shaders
+                .iter()
+                .map(|s| {
+                    if s.stage == "pixel" && s.translated().is_some_and(|t| t.host.reads & READS_EARLY_FORCED != 0) {
+                        s.without_flags()
+                    } else {
+                        Some(s.clone())
+                    }
+                })
+                .collect();
+            if let Some(swapped) = swapped.filter(|w| w.iter().zip(shaders).any(|(a, b)| !Arc::ptr_eq(a, b))) {
+                return Self::new_with(&swapped, g, true);
+            }
+        }
+        Self::new_with(shaders, g, false)
+    }
+
+    /// [`HostPipeline::new`] for `shaders`; `variant`: they are already the ones without the
+    /// stores of read flags where that was needed.
+    fn new_with(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, variant: bool) -> Option<HostPipeline> {
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
         super::library::label(format!("{shaders:?}"));
+        // What a draw of this pipeline may write into depth and stencil (conservative when
+        // it is not known): the read detector classifies the pixel programs it cannot flag.
+        let depth_writes = g.is_none_or(|g| writes_depth_stencil(&g.depth));
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
             [cs] if cs.stage == "compute" => Some(cs),
@@ -676,7 +722,7 @@ impl HostPipeline {
                     // table of strides, the directory of title memory by
                     // address and its fault notes.
                     let ours = if uav {
-                        slot == victory_shader::emit::SLOT_FAULTS
+                        slot == victory_shader::emit::SLOT_FAULTS || slot == victory_shader::emit::SLOT_READS
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_MEMORY
@@ -789,6 +835,32 @@ impl HostPipeline {
                 .iter()
                 .any(|(s, _)| s.translated().is_some_and(|t| uses_sampler_heap(&t.host.dxil))),
         };
+        // A root signature holds 64 dwords and nothing of ours checked it until the flags'
+        // parameter (+2 for a stage that stores them): a pipeline over the limit is made
+        // again with the stages' variants that store none, rather than refused (`rede 3`).
+        {
+            use victory_shader::emit::READS_TRACKED;
+            let dwords: u32 = params
+                .iter()
+                .map(|p| match p.ParameterType {
+                    // SAFETY: the union member the type selects.
+                    D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => unsafe { p.Anonymous.Constants.Num32BitValues },
+                    D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
+                    _ => 2,
+                })
+                .sum();
+            let tracked = stages.iter().any(|(s, _)| s.translated().is_some_and(|t| t.host.reads & READS_TRACKED != 0));
+            if tracked {
+                ROOT_HEADROOM_MIN.fetch_min(64u32.saturating_sub(dwords), std::sync::atomic::Ordering::Relaxed);
+            }
+            if tracked && dwords > 64 && !variant {
+                let swapped: Option<Vec<Arc<Shader>>> = shaders.iter().map(|s| s.without_flags()).collect();
+                if let Some(swapped) = swapped {
+                    tracing::info!(dwords, ?shaders, "a pipeline over the root signature's 64 dwords with the read flags: made without them");
+                    return Self::new_with(&swapped, g, true);
+                }
+            }
+        }
         let (root, root_blob) =
             match root_signature(&host.device, &params, &samplers, compute.is_some(), sampler_heap) {
             Ok(root) => root,
@@ -909,6 +981,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                depth_writes,
             });
         }
         let Some(g) = g else {
@@ -1051,6 +1124,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                depth_writes,
             });
         }
         if mesh.is_some() {
@@ -1087,6 +1161,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                depth_writes,
             });
         }
 
@@ -1230,6 +1305,7 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
+            depth_writes,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -1527,11 +1603,76 @@ fn root_signature(
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
 
     use super::*;
+
+    /// A pipeline may write depth when it tests and writes it, or stencil when it is on with a
+    /// write mask and an operation other than keep: a pixel program that only discards can
+    /// carry `[earlydepthstencil]` exactly where it may do neither.
+    #[test]
+    fn a_pipeline_that_cannot_write_depth_or_stencil_is_told_apart() {
+        let keep = D3D12_DEPTH_STENCILOP_DESC {
+            StencilFailOp: D3D12_STENCIL_OP_KEEP,
+            StencilDepthFailOp: D3D12_STENCIL_OP_KEEP,
+            StencilPassOp: D3D12_STENCIL_OP_KEEP,
+            StencilFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+        };
+        let state = |depth: bool, mask: D3D12_DEPTH_WRITE_MASK, stencil: bool, write: u8, pass: D3D12_STENCIL_OP| {
+            let face = D3D12_DEPTH_STENCILOP_DESC { StencilPassOp: pass, ..keep };
+            D3D12_DEPTH_STENCIL_DESC {
+                DepthEnable: depth.into(),
+                DepthWriteMask: mask,
+                DepthFunc: D3D12_COMPARISON_FUNC_LESS,
+                StencilEnable: stencil.into(),
+                StencilReadMask: 0xff,
+                StencilWriteMask: write,
+                FrontFace: face,
+                BackFace: face,
+            }
+        };
+        let (zero, all) = (D3D12_DEPTH_WRITE_MASK_ZERO, D3D12_DEPTH_WRITE_MASK_ALL);
+        let (keep_op, replace) = (D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_REPLACE);
+        // No writes: depth tested only, stencil off, or on with a mask of 0 or only keeps.
+        assert!(!writes_depth_stencil(&state(false, all, false, 0xff, replace)), "depth off, stencil off");
+        assert!(!writes_depth_stencil(&state(true, zero, false, 0xff, replace)), "depth tested only");
+        assert!(!writes_depth_stencil(&state(true, zero, true, 0, replace)), "stencil mask 0");
+        assert!(!writes_depth_stencil(&state(true, zero, true, 0xff, keep_op)), "stencil keeps");
+        // Writes: depth, or stencil with a mask and an operation.
+        assert!(writes_depth_stencil(&state(true, all, false, 0, keep_op)), "depth written");
+        assert!(writes_depth_stencil(&state(true, zero, true, 0xff, replace)), "stencil replaced");
+        assert!(writes_depth_stencil(&state(false, zero, true, 0x01, replace)), "stencil without depth");
+        // Depth off with a write mask of all writes nothing.
+        assert!(!writes_depth_stencil(&state(false, all, true, 0, replace)));
+        // Each face and each of the three operations alone, with a mask: any of them writes.
+        let faces = |front: D3D12_DEPTH_STENCILOP_DESC, back: D3D12_DEPTH_STENCILOP_DESC, mask: u8| D3D12_DEPTH_STENCIL_DESC {
+            StencilEnable: true.into(),
+            StencilWriteMask: mask,
+            FrontFace: front,
+            BackFace: back,
+            ..state(false, zero, true, mask, keep_op)
+        };
+        let with = |fail, depth_fail, pass| D3D12_DEPTH_STENCILOP_DESC {
+            StencilFailOp: fail,
+            StencilDepthFailOp: depth_fail,
+            StencilPassOp: pass,
+            StencilFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+        };
+        let incr = D3D12_STENCIL_OP_INCR;
+        for (name, op) in [
+            ("fail", with(replace, keep_op, keep_op)),
+            ("depth-fail", with(keep_op, incr, keep_op)),
+            ("pass", with(keep_op, keep_op, replace)),
+        ] {
+            assert!(writes_depth_stencil(&faces(op, keep, 0xff)), "{name} on the front face");
+            assert!(writes_depth_stencil(&faces(keep, op, 0xff)), "{name} on the back face");
+            assert!(!writes_depth_stencil(&faces(op, op, 0)), "{name} with a write mask of 0");
+        }
+        assert!(!writes_depth_stencil(&faces(keep, keep, 0xff)), "keep on both faces");
+    }
 
     /// A triangle mesh shader of our own and a pixel shader for it.
     const MS: &str = "struct V { float4 p : SV_Position; };
@@ -2094,3 +2235,7 @@ mod tests {
         );
     }
 }
+
+/// The least room (dwords of 64) a pipeline that stores read flags left in its root
+/// signature (`read_track_root_dwords_headroom_min`); 64 until one is made.
+pub(crate) static ROOT_HEADROOM_MIN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(64);

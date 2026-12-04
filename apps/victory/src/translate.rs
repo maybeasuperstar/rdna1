@@ -684,9 +684,9 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &em
     }) else {
         return;
     };
-    let Some(census) = emit::census::take(&shader.dxil) else {
-        return;
-    };
+    // (A module the DXC optimizer rewrote after it was counted is not found
+    // again: its line keeps the root columns and loses the instruction counts.)
+    let census = emit::census::take(&shader.dxil).unwrap_or_default();
     // total, vector, scalar, descriptor loads, buffer and memory, image, LDS, control, other
     let mut console = [0u32; 9];
     for inst in p.blocks.iter().flat_map(|b| &b.insts) {
@@ -704,6 +704,51 @@ fn census_line(label: &str, native: &NativeProgram, p: &ir::Program, shader: &em
         console[k] += 1;
     }
     let mut line = format!("{label}\twave64={}", u8::from(native.wave64));
+    // What the host's root signature spends on this stage (root dwords: the
+    // user-data constants, 2 for each root CBV and for each of our own root
+    // views, 1 for each of the title's root SRVs and UAVs, which are bound as
+    // one-view tables), and by kind: the cost a read-tracking root UAV adds
+    // to (`DESIGN-DETECTOR-LEITURA.md` §2.2).
+    {
+        use victory_shader::emit::{SLOT_FAULTS, SLOT_MEMORY, SLOT_READS, SLOT_STRIDES};
+        let ours = |slot: &u8| [SLOT_FAULTS, SLOT_MEMORY, SLOT_READS, SLOT_STRIDES].contains(slot);
+        let views = |slots: &[u8]| slots.iter().map(|s| if ours(s) { 2 } else { 1 }).sum::<u32>();
+        let user = shader.user_data_dwords();
+        let root = user
+            + 2 * shader.root_cbvs.len() as u32
+            + views(&shader.root_srvs)
+            + views(&shader.root_uavs);
+        line.push_str(&format!(
+            "\tstage={:?}\troot_dw={root}\tuser_dw={user}\troot_cbvs={}\troot_srvs={}\troot_uavs={}",
+            shader.stage,
+            shader.root_cbvs.len(),
+            shader.root_srvs.len(),
+            shader.root_uavs.len(),
+        ));
+    }
+    // The descriptors the program reaches by table (the CPU sees what a draw reads
+    // there) and the root parameters that hold the heap's own address (an index it
+    // computes: only the shader sees it), by `RootType`.
+    let by = |root: RootType| native.layout.iter().filter(|p| p.root == root).count();
+    line.push_str(&format!(
+        "\trp_table={}\trp_heap={}\trp_sampler_heap={}",
+        by(RootType::Table),
+        by(RootType::ResourceHeap),
+        by(RootType::SamplerHeap)
+    ));
+    // What `VICTORY_READ_TRACK` made of it (the thread that translated it is this
+    // one): texture handles the mode covers, stores emitted, 1 if a pixel program
+    // had to be lowered again without them (the discard-only hole), and why a pixel
+    // program is not simply early-tested (bits: 1 discard, 2 depth, 4 stencil
+    // reference, 8 coverage, 16 a view of its own) (`emit::read_track`).
+    let track = emit::take_read_track_stats();
+    line.push_str(&format!(
+        "\trt_reads={}\trt_tracked={}\trt_dropped={}\trt_why={}",
+        track.index_reads,
+        track.tracked,
+        u8::from(track.dropped),
+        track.why
+    ));
     for (name, n) in ["c_total", "c_valu", "c_sop", "c_smem", "c_buffer", "c_image", "c_ds", "c_sopp", "c_other"].iter().zip(console) {
         line.push_str(&format!("\t{name}={n}"));
     }

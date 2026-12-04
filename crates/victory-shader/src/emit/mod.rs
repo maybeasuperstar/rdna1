@@ -129,10 +129,13 @@ pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_thread_max_wave};
 pub use lower::nan_scrub::nan_scrub;
+pub use lower::read_track::{
+    Stats as ReadTrackStats, read_track, take_stats as take_read_track_stats, without_tracking as without_read_tracking,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MESH_OUT_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE,
-    SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT,
+    READS_COUNT, SLOT_FAULTS, SLOT_MEMORY, SLOT_READS, SLOT_STRIDES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT,
     USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_ADDRESSES, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS,
     constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
@@ -342,6 +345,17 @@ fn parse_loop_limit(value: Option<&str>) -> u32 {
     }
 }
 
+/// [`HostShader::reads`]: the mode was on when it was translated (so the other bits mean
+/// something).
+pub const READS_KNOWN: u8 = 1;
+/// It picks a texture from the view heap by an index its code computes (mode 1) or
+/// names (mode 2): it may read what no table tells the CPU.
+pub const READS_BY_INDEX: u8 = 2;
+/// It stores read flags for them all (`SLOT_READS` is one of its root UAVs).
+pub const READS_TRACKED: u8 = 4;
+/// It carries `[earlydepthstencil]` because of those stores.
+pub const READS_EARLY_FORCED: u8 = 8;
+
 /// A translated shader and what the host binds for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostShader {
@@ -366,6 +380,11 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// What `VICTORY_READ_TRACK` did to it, as `READS_*` bits; **0 is "not known": a
+    /// shader that may read by index and has no flags counts as untracked** (the entry of
+    /// a cache made without the mode, or an older one), never as one that does not read by
+    /// an index (`DESIGN-DETECTOR-LEITURA.md` §7.3).
+    pub reads: u8,
 }
 
 impl HostShader {
@@ -595,6 +614,7 @@ fn fallback_vertex_host(dxil: Vec<u8>) -> HostShader {
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
+        reads: 0,
     }
 }
 
@@ -1038,6 +1058,15 @@ fn emit_with(
         mesh_stride,
         mesh_as_compute,
     })?;
+    let reads = if read_track() == 0 {
+        0
+    } else {
+        let t = l.tracking;
+        READS_KNOWN
+            | if t.index_reads > 0 { READS_BY_INDEX } else { 0 }
+            | if t.tracked > 0 { READS_TRACKED } else { 0 }
+            | if l.early_forced { READS_EARLY_FORCED } else { 0 }
+    };
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
@@ -1060,6 +1089,7 @@ fn emit_with(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        reads,
     };
     Ok((shader, wave_size, kept.0, kept.1))
 }
@@ -1758,6 +1788,158 @@ mod tests {
         }
     }
 
+    /// `VICTORY_READ_TRACK` on a pixel program that samples a texture its table
+    /// names: tracked with the early tests forced; one that discards a pixel is
+    /// lowered again without the store (the unordered write would end its early
+    /// culling, and forcing the tests would change what it draws).
+    #[test]
+    fn a_pixels_early_tests_decide_how_it_is_tracked() {
+        let program = |kill: bool, mrtz: Option<(u32, u8)>| {
+            let mut words = vec![
+                0xBE81_0380u32, // s_mov_b32 s1, 0
+                0xF40C_0000,
+                0xFA00_0000, // s_load_dwordx8 s[0:7], s[0:1], null
+                0xBE88_0380, // s_mov_b32 s8, 0
+                0xBE89_0380, // s_mov_b32 s9, 0
+                0xBE8A_0380, // s_mov_b32 s10, 0
+                0xBE8B_0380, // s_mov_b32 s11, 0
+                0x7E02_02F0, // v_mov_b32 v1, 0.5 (u)
+                0x7E04_02F0, // v_mov_b32 v2, 0.5 (v)
+                0xBF8C_0070, // s_waitcnt vmcnt(0) lgkmcnt(0)
+                0xF080_0108,
+                0x0040_0301, // image_sample v3, v[1:2], s[0:7], s[8:11]
+                0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            ];
+            if kill {
+                words.extend([
+                    0x7D02_0680u32, // v_cmpx_lt_f32 0, v3: the pixels that stay
+                    0xBF88_0002 + if mrtz.is_some() { 2 } else { 0 }, // s_cbranch_execz past the exports
+                ]);
+            }
+            if let Some((en, _)) = mrtz {
+                words.extend([
+                    0xF800_0080 | en, // exp mrtz (the channels `en`)
+                    0x0303_0303,
+                ]);
+            }
+            words.extend([
+                0xF800_180F,
+                0x0303_0303, // exp mrt0, v3, v3, v3, v3 done vm
+                0xBF81_0000,
+            ]);
+            let native = NativeProgram {
+                stage: HwStage::Ps,
+                wave64: false,
+                vgprs: 7,
+                layout: vec![crate::native::RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                }],
+                used: vec![crate::native::UsedResource {
+                    kind: crate::native::ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 8,
+                    user_data: 0,
+                    slot: 0,
+                }],
+                io: StageIo::Ps {
+                    inputs: vec![],
+                    input_addr: 0,
+                    db_shader_control: 0,
+                    patches: vec![],
+                },
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let output = SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 15,
+                half: false,
+            };
+            let mut elements = vec![output];
+            if let Some((_, kind)) = mrtz {
+                elements.push(SigElement {
+                    name: match kind {
+                        17 => "SV_Depth",
+                        20 => "SV_StencilRef",
+                        _ => "SV_Coverage",
+                    }
+                    .into(),
+                    index: 0,
+                    kind,
+                    comp: if kind == 17 { 9 } else { 5 },
+                    interp: 0,
+                    row: None,
+                    col: 0,
+                    cols: 1,
+                    usage: 1,
+                    half: false,
+                });
+            }
+            let osg1 = container::signature(&elements, false);
+            let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+            let c = Container::parse(&bytes).unwrap();
+            let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            super::lower::read_track::FORCED.set(false);
+            super::lower::read_track::READ_TRACK_HERE.set(Some(2));
+            let _ = take_read_track_stats();
+            let out = emit(&c, &native, &p, &st, &io, &res);
+            let stats = take_read_track_stats();
+            super::lower::read_track::READ_TRACK_HERE.set(None);
+            let out = out.unwrap();
+            #[cfg(windows)]
+            if let Some(path) = super::validator::Validator::default_path() {
+                let mut v = super::validator::Validator::load(Some(&path)).unwrap();
+                v.validate(&mut out.dxil.clone()).unwrap();
+            }
+            let forced = super::lower::read_track::FORCED.get();
+            (out, stats, forced)
+        };
+        let tracked = |s: &super::ReadTrackStats| (s.index_reads, s.tracked, s.dropped);
+        // Nothing else: tracked, with the early tests forced.
+        let (out, stats, forced) = program(false, None);
+        assert_eq!((tracked(&stats), stats.why), ((1, 1, false), 0));
+        assert!(out.root_uavs.contains(&SLOT_READS) && forced);
+        // A discard alone: the one hole, lowered again without stores.
+        let (out, stats, forced) = program(true, None);
+        assert_eq!((tracked(&stats), stats.why), ((1, 0, true), super::lower::read_track::WHY_DISCARD));
+        assert!(!out.root_uavs.contains(&SLOT_READS) && !forced);
+        // Depth, stencil reference or coverage: no early tests to lose, so tracked
+        // as it is, with or without a discard, and nothing forced.
+        for (en, kind, why) in [
+            (1, 17, super::lower::read_track::WHY_DEPTH),
+            (2, 20, super::lower::read_track::WHY_STENCIL),
+            (4, 14, super::lower::read_track::WHY_COVERAGE),
+        ] {
+            let (out, stats, forced) = program(false, Some((en, kind)));
+            assert_eq!((tracked(&stats), stats.why), ((1, 1, false), why), "export {en}");
+            assert!(out.root_uavs.contains(&SLOT_READS) && !forced, "export {en}");
+            let (out, stats, forced) = program(true, Some((en, kind)));
+            assert_eq!(
+                (tracked(&stats), stats.why),
+                ((1, 1, false), why | super::lower::read_track::WHY_DISCARD),
+                "export {en} and a discard"
+            );
+            assert!(out.root_uavs.contains(&SLOT_READS) && !forced, "export {en} and a discard");
+        }
+    }
+
     /// A wave64 compute program that writes only EXEC's high dword
     /// (`s_mov_b32 exec_hi, 0`) before a vector instruction. The new mask was
     /// opaque and keyed by the unchanged low dword, so building its lane bit
@@ -1946,6 +2128,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            reads: 0,
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -1958,6 +2141,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                reads: 0,
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2568,6 +2752,7 @@ mod tests {
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
+            reads: 0,
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -2704,6 +2889,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                reads: 0,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let views: Vec<super::host::View> = if raw {
@@ -2852,6 +3038,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                reads: 0,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3337,6 +3524,7 @@ mod barycentric_tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            reads: 0,
         };
         validate(&vs);
         vs

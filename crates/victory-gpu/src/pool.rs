@@ -544,6 +544,28 @@ pub(crate) fn refused() -> [u64; 3] {
     [REFUSED[0].load(Ordering::Relaxed), REFUSED[1].load(Ordering::Relaxed), lock(&STAGING).capped]
 }
 
+thread_local! {
+    /// Set while the texture of a hot slot admitted past the soft cap is made ([`HotScope`]).
+    static HOT_ADMIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, a new block of the pool for this thread may be made up to the hard cap
+/// (`VICTORY_READ_HOT_ADMIT`).
+pub(crate) struct HotScope;
+
+impl HotScope {
+    pub(crate) fn enter() -> Self {
+        HOT_ADMIT.set(true);
+        HotScope
+    }
+}
+
+impl Drop for HotScope {
+    fn drop(&mut self) {
+        HOT_ADMIT.set(false);
+    }
+}
+
 /// Whether the card has room for a new block of `bytes` without leaving
 /// `Normal`: the use with it stays under 92 % of the budget
 /// ([`crate::vram::budget::soft_cap`]). Past that a texture is a placed
@@ -556,8 +578,14 @@ fn room_for_block(bytes: u64) -> bool {
     if sample.budget == 0 {
         return true;
     }
-    if sample.used.saturating_add(bytes) >= budget::soft_cap(sample.budget) {
-        return false;
+    // A slot the card reads, admitted past the soft cap by `VICTORY_READ_HOT_ADMIT` ([`HotScope`]),
+    // may have its block up to the hard cap (the quota below still applies).
+    let past_soft = sample.used.saturating_add(bytes) >= budget::soft_cap(sample.budget);
+    if past_soft {
+        if !HOT_ADMIT.get() || sample.used.saturating_add(bytes) >= budget::hard_cap(sample.budget) {
+            return false;
+        }
+        crate::vram::read_stage::HOT_ADMIT[crate::vram::read_stage::BLOCKS].fetch_add(1, Ordering::Relaxed);
     }
     // And the textures there are (blocks and those made on their own, the
     // zombies among them) with it stay within the quota, which falls as the

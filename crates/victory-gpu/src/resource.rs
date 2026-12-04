@@ -2471,10 +2471,15 @@ fn clean_kept(by_age: &[(u64, usize)], idle_ms: u64) {
             unindexed.add(host.bytes);
         }
     }
-    let clean = kept::on() && crate::vram::budget::state_now() == crate::vram::budget::VramState::Critical;
+    let clean = (kept::on() || crate::vram::read_stage::clean_active())
+        && crate::vram::budget::state_now() == crate::vram::budget::VramState::Critical;
     let mut pass = crate::descriptor::with_view_heap(|heap| heap.clean_held(&held, clean, kept::PASS_TEXTURES)).unwrap_or_default();
     pass.unindexed.count += unindexed.count;
     pass.unindexed.bytes += unindexed.bytes;
+    // What the detector would have let go, whatever the stage (the simulation).
+    if crate::vram::read_stage::tracking() {
+        crate::vram::read_stage::note_would_clean(pass.would.count, pass.would_slots, pass.would.bytes);
+    }
     kept::note_pass(&pass);
 }
 

@@ -28,6 +28,9 @@ pub(crate) mod frame_ring;
 pub(crate) mod kept;
 pub(crate) mod ledger;
 pub(crate) mod origins;
+pub(crate) mod read_stage;
+pub(crate) mod read_waits;
+pub(crate) mod reads;
 pub(crate) mod residency;
 pub(crate) mod zombies;
 
@@ -35,6 +38,35 @@ pub(crate) mod zombies;
 /// and quota the regulators read, and how the frame rings fare: the line a run
 /// is judged by (the paging fence should be gone and no ring should overflow
 /// for good). Called once a second by the sweep.
+/// One look at the read detector (about once a second, before [`report`]): the window of the
+/// simulation, the gate, the stage, the governor.
+pub(crate) fn read_tick(now_ms: u64) {
+    use read_stage::{GateInputs, config, gate, tick, tracking};
+    if !tracking() {
+        return;
+    }
+    let c = config();
+    let mode = victory_shader::emit::read_track();
+    let ready = reads::all_ready(now_ms, c.period_ms, c.cold_s * 1000);
+    let total = reads::untracked_binds();
+    read_stage::note_window(now_ms, total, total.saturating_sub(crate::pipeline::untracked_hole_safe_binds()), ready);
+    let inputs = GateInputs { untracked_60s: read_stage::untracked_recent(now_ms, total), tracker_ready: ready, recall_table: None, recall_index: None };
+    let g = gate(c, mode, &inputs);
+    read_stage::set_gate(g);
+    tick(now_ms, mode, reads::totals().0, g);
+    let r = kept::report();
+    read_stage::governor(now_ms, r.neutralized[0], r.reactivated.0);
+    if let Some(w) = read_waits::tick(
+        now_ms,
+        crate::frame::current(),
+        crate::draw::drawn(),
+        crate::draw::HEAP_TEXTURES.load(std::sync::atomic::Ordering::Relaxed),
+        crate::draw::HEAP_TEXTURES_RECHECKED[1].load(std::sync::atomic::Ordering::Relaxed),
+    ) {
+        report_window(&w);
+    }
+}
+
 pub(crate) fn report(now_ms: u64) {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static LAST: AtomicU64 = AtomicU64::new(0);
@@ -45,6 +77,7 @@ pub(crate) fn report(now_ms: u64) {
     if LAST.compare_exchange(last, now_ms.max(1), Relaxed, Relaxed).is_err() {
         return;
     }
+    report_reads(now_ms);
     let sample = budget::sample();
     if sample.budget == 0 {
         return;
@@ -56,6 +89,7 @@ pub(crate) fn report(now_ms: u64) {
         state = ?budget::state_now(),
         used_mb = mb(sample.used),
         budget_mb = mb(sample.budget),
+        used_pct = format!("{:.1}", sample.used as f64 * 100.0 / sample.budget as f64),
         hard_cap_mb = mb(budget::hard_cap(sample.budget)),
         texture_quota_mb = mb(budget::tex_quota(sample)),
         targets_mb = mb(l.get(ledger::Class::Targets)),
@@ -81,6 +115,100 @@ pub(crate) fn report(now_ms: u64) {
     if REPORTS.fetch_add(1, Relaxed).is_multiple_of(3) {
         report_origins();
     }
+}
+
+/// A window of 60 s, for stage 2 (`DESIGN-DETECTOR-LEITURA.md` §6.2): the waits of the slots the card
+/// read lately (hot) against the control group kept out of the priority (holdout) and the rest,
+/// as `slots served/p50/p90` in ms, uploads a minute, the `changed after its upload` warnings, and
+/// how full the card was. Only a window rendering the world (over 1000 draws a frame) counts.
+fn report_window(w: &read_waits::Closed) {
+    let sample = budget::sample();
+    tracing::info!(
+        window_s = format!("{:.0}", w.seconds),
+        draws_per_frame = format!("{:.0}", w.draws_per_frame),
+        rendering = w.rendering,
+        stage = ?read_stage::stage(),
+        holdout = read_stage::config().hot_holdout,
+        uploads_per_min = format!("{:.0}", w.uploads_per_min),
+        warn_changed = w.warn_changed,
+        ready_waits_ms = read_waits::describe(&w.ready),
+        memory_waits_ms = read_waits::describe(&w.waited),
+        stage2_hot_p50_at_most_half_holdout = ?w.verdict(),
+        ready_waits_since_ms = read_waits::describe(&w.ready_since),
+        memory_waits_since_ms = read_waits::describe(&w.waited_since),
+        stage2_since_clock = ?w.verdict_since(),
+        used_mb = sample.used >> 20,
+        budget_mb = sample.budget >> 20,
+        used_pct = format!("{:.1}", if sample.budget == 0 { 0.0 } else { sample.used as f64 * 100.0 / sample.budget as f64 }),
+        "texture reads window (waits: served/p50/p90 ms from the last write; `since`: from the inherited start; ready: memory there at once)"
+    );
+}
+
+/// The read detector's line (every ten seconds, with the ledger's; nothing with the mode
+/// off): the stage and the gate, the read-backs, the stage-3 simulation with the gate
+/// closed (`DESIGN-DETECTOR-LEITURA.md` §10: what would have been cleaned and in what share
+/// of the 60 s windows the gate would have opened), and the shaders that picked textures
+/// by index without flags, by hash with the binds of each. The hashes are the title's data:
+/// only this log (`D:\victory-data\*.log`) carries them, never the sources (`AGENTS.md`
+/// rule 5).
+fn report_reads(now_ms: u64) {
+    use read_stage::{config, gate_open, gate_why, governor_paused, sim, stage, tracking};
+    if !tracking() {
+        return;
+    }
+    let (landings, skipped, rearmed, flagged_last) = reads::totals();
+    let (scan_mean_us, scan_max_us, scans) = reads::scan_us();
+    let s = sim();
+    let k = kept::report();
+    let u = crate::pipeline::untracked_report(8);
+    let top: Vec<String> = u.top.iter().map(|(hash, stage, binds, safe)| format!("{hash}.{stage}={binds}/{safe}")).collect();
+    let [unknown, variant, hole_safe, hole_unsafe, hole_other] = u.classes;
+    tracing::info!(
+        mode = victory_shader::emit::read_track(),
+        stage = ?stage(),
+        clean_allowed = config().clean != Some(false),
+        gate_open = gate_open(),
+        gate_why = gate_why(),
+        landings,
+        skipped,
+        rearmed,
+        flagged_last,
+        scans,
+        scan_mean_us,
+        scan_max_us,
+        untracked_binds = reads::untracked_binds(),
+        untracked_shaders = u.shaders,
+        untracked_top = ?top,
+        untracked_binds_unknown = unknown,
+        untracked_binds_variant = variant,
+        untracked_binds_hole_pso_safe = hole_safe,
+        untracked_binds_hole_pso_unsafe = hole_unsafe,
+        untracked_binds_hole_other_stage = hole_other,
+        untracked_holes_all_safe = u.holes_all_safe,
+        untracked_holes_none_safe = u.holes_none_safe,
+        untracked_holes_mixed = u.holes_mixed,
+        sim_would_clean_mb = s.bytes >> 20,
+        sim_would_clean_slots = s.slots,
+        sim_would_clean_textures = s.textures,
+        sim_would_clean_max_mb = s.max_bytes >> 20,
+        sim_windows = s.windows,
+        sim_windows_open = s.open,
+        gate_projected_with_early_variant = format!("{}/{} windows ({:.0}%)", s.projected_open, s.windows, s.projected_open_pct()),
+        sim_open_pct = format!("{:.0}", s.open_pct()),
+        asked_back = kept::asked_back_total(),
+        reactivated = k.reactivated.0,
+        governor_paused = governor_paused(),
+        root_headroom_min_dwords = crate::pipeline::host::ROOT_HEADROOM_MIN.load(std::sync::atomic::Ordering::Relaxed),
+        variants_without_flags = crate::pipeline::compiled_without_flags(),
+        hot_admit_on = config().hot_admit,
+        hot_admitted = read_stage::HOT_ADMIT[read_stage::ADMITTED].load(std::sync::atomic::Ordering::Relaxed),
+        hot_admitted_kib = read_stage::HOT_ADMIT[read_stage::ADMITTED_BYTES].load(std::sync::atomic::Ordering::Relaxed) >> 10,
+        hot_admit_blocks_past_soft_cap = read_stage::HOT_ADMIT[read_stage::BLOCKS].load(std::sync::atomic::Ordering::Relaxed),
+        hot_admit_used_max_mb = read_stage::HOT_ADMIT[read_stage::USED_MAX_MB].load(std::sync::atomic::Ordering::Relaxed),
+        hot_admit_refused_by_hard_cap = read_stage::HOT_ADMIT[read_stage::REFUSED_HARD].load(std::sync::atomic::Ordering::Relaxed),
+        uptime_s = now_ms / 1000,
+        "texture reads (flags by index; sim: what stage 3 would clean, gate closed)"
+    );
 }
 
 /// The pools of blocks of textures (the card's memory) and of their staging

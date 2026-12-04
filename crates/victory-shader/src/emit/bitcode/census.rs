@@ -9,7 +9,7 @@ use super::{Cast, Module, Op, Tag, Term, V};
 use std::cell::RefCell;
 
 /// The kinds, in the order of [`Census::counts`].
-pub const KINDS: [&str; 26] = [
+pub const KINDS: [&str; 27] = [
     "total",
     "arith",
     "math_call",
@@ -27,6 +27,10 @@ pub const KINDS: [&str; 26] = [
     "lds_store",
     "atomic",
     "handle",
+    // `createHandleFromHeap` (resource and sampler heaps): the descriptors a
+    // program picks at an index it computes, which a read-tracking store
+    // (`DESIGN-DETECTOR-LEITURA.md`) would sit beside.
+    "heap_handle",
     "annotate",
     "dimensions",
     "barrier",
@@ -96,7 +100,8 @@ fn kind(name: &str) -> usize {
         "cbufferLoadLegacy" | "cbufferLoad" => k("cbuffer_load"),
         "bufferStore" | "rawBufferStore" | "textureStore" => k("buffer_store"),
         "atomicBinOp" | "atomicCompareExchange" => k("atomic"),
-        "createHandle" | "createHandleFromBinding" | "createHandleFromHeap" => k("handle"),
+        "createHandle" | "createHandleFromBinding" => k("handle"),
+        "createHandleFromHeap" => k("heap_handle"),
         "annotateHandle" => k("annotate"),
         "getDimensions" => k("dimensions"),
         "barrier" => k("barrier"),

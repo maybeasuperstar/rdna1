@@ -549,6 +549,7 @@ fn sweep() {
     crate::residency::refresh();
     let video = host().and_then(|h| h.video_memory());
     crate::vram::budget::observe(video);
+    crate::vram::read_tick(now);
     crate::vram::report(now);
     let shared_high = shared_pressure::update(video);
     shared_pressure::maybe_log(now, video);
@@ -2504,6 +2505,14 @@ enum Step {
     Placed(place::Placed),
 }
 
+/// A request for the flags the card stored, taken by a list: what lands when it has run.
+struct ReadsLanding {
+    tracker: std::sync::Arc<crate::vram::reads::Tracker>,
+    gpu: std::sync::Arc<crate::readgpu::ReadsGpu>,
+    /// The title heap's address (`crate::descriptor::with_heap`).
+    heap: usize,
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -2545,6 +2554,8 @@ struct Deferred {
     back_wanted: Vec<crate::texback::Target>,
     /// Those copies, whose texels go to title memory once the list has run.
     texture_backs: Vec<crate::texback::Back>,
+    /// The read-backs of read flags the list carries (`crate::readgpu`), scanned once it has run.
+    reads: Vec<ReadsLanding>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -4198,6 +4209,13 @@ pub(crate) fn walls_trace() -> bool {
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
+    // The flags the card stored, copied by the list (`crate::readgpu`).
+    for landing in &list.deferred().reads {
+        let (now_ms, now_tenths) = (now_ms(), crate::vram::kept::coarse_tenths());
+        if let Some(flagged) = landing.gpu.with_copy(|data| landing.tracker.scan(data, now_ms, now_tenths)) {
+            let _ = crate::descriptor::with_heap(landing.heap, |heap| heap.host().map(|host| host.reads_landed(&flagged)));
+        }
+    }
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
     for back in &list.deferred().texture_backs {
@@ -7470,7 +7488,8 @@ impl HostList {
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
-                && deferred.texture_backs.is_empty())
+                && deferred.texture_backs.is_empty()
+                && deferred.reads.is_empty())
             {
                 return false;
             }
@@ -7618,6 +7637,16 @@ impl HostList {
     /// the list is reset.
     pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
+    }
+
+    /// The list took a request for the flags of the view heap at `heap`: scanned once it has run.
+    pub(crate) fn defer_reads_landing(
+        &self,
+        heap: usize,
+        tracker: std::sync::Arc<crate::vram::reads::Tracker>,
+        gpu: std::sync::Arc<crate::readgpu::ReadsGpu>,
+    ) {
+        self.deferred().reads.push(ReadsLanding { tracker, gpu, heap });
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.

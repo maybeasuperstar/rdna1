@@ -29,6 +29,10 @@ pub(super) mod intersect;
 mod dot;
 #[path = "nan_scrub.rs"]
 pub(super) mod nan_scrub;
+/// `VICTORY_READ_TRACK`: the store of a read flag beside each texture handle picked
+/// from the view heap (`DESIGN-DETECTOR-LEITURA.md`).
+#[path = "read_track.rs"]
+pub(super) mod read_track;
 
 type Why = &'static str;
 
@@ -64,6 +68,13 @@ pub(crate) struct Lowered {
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
+    /// A pixel program lowered with read-tracking stores that must not have them
+    /// (`read_track.rs`): [`lower_counted`] lowers it again without.
+    pub track_unsafe: bool,
+    /// [`Shader::early_forced`]: the program has `[earlydepthstencil]` because of its stores.
+    pub early_forced: bool,
+    /// What read tracking did (`read_track::Stats`).
+    pub tracking: read_track::Stats,
     /// Heap handles made with a non-uniform index.
     #[cfg(test)]
     pub nonuniform_handles: u32,
@@ -123,7 +134,19 @@ pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, Sha
     loop {
         super::bary_emul::forget();
         match Lower::new(parts, &bad).run(counted) {
-            Ok(l) => return Ok(l),
+            // A pixel program that discards with the early tests running is not tracked:
+            // once more without the stores.
+            Ok(l) if l.track_unsafe => {
+                let (index_reads, why) = (l.tracking.index_reads, l.tracking.why);
+                let mut again = read_track::without_tracking(|| lower_counted(parts, counted))?;
+                again.tracking = read_track::Stats { index_reads, tracked: 0, dropped: true, why };
+                read_track::note(again.tracking);
+                return Ok(again);
+            }
+            Ok(l) => {
+                read_track::note(l.tracking);
+                return Ok(l);
+            }
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
                     return Err(ShaderError::Unsupported {
@@ -2870,8 +2893,21 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        let tracking = read_track::Stats {
+            index_reads: self.s.index_reads,
+            tracked: self.s.tracked,
+            dropped: false,
+            why: read_track::why(&self.s),
+        };
+        // A discard where the early tests still run: a store would end them, and forcing
+        // them on would change what the program draws.
+        let track_unsafe =
+            self.s.pixel && self.s.tracked > 0 && self.s.kills > 0 && !self.s.early_off();
         Ok(Lowered {
             wave_size,
+            track_unsafe,
+            early_forced: self.s.early_forced(),
+            tracking,
             cmp_samplers,
             root_cbvs,
             root_srvs,
@@ -7955,6 +7991,7 @@ impl<'a> Lower<'a> {
                     return Ok(h);
                 }
                 let index = self.heap_index(*load, *first, sampler)?;
+                let title_index = index;
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
@@ -7962,6 +7999,7 @@ impl<'a> Lower<'a> {
                 let h = self
                     .s
                     .heap_handle_at(self.cur, index, sampler, per_lane, props, bounded);
+                self.track_read(src, title_index, sampler, props);
                 self.handles.insert(key, h);
                 Ok(h)
             }
@@ -8009,7 +8047,9 @@ impl<'a> Lower<'a> {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
                 let (index, bounded) = self.raw_twin(src, phi, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
+                let h = self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded);
+                self.track_read(src, phi, sampler, props);
+                Ok(h)
             }
             Source::Select { scc, args } => {
                 // The heap index of each choice, picked by SCC (uniform).
@@ -8027,16 +8067,22 @@ impl<'a> Lower<'a> {
                 let set = self.heap_index(a, fa, sampler)?;
                 let clear = self.heap_index(b, fb, sampler)?;
                 let index = self.s.m.select(self.cur, cond, set, clear);
+                let title_index = index;
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded))
+                let h = self.s.heap_handle_at(self.cur, index, sampler, false, props, bounded);
+                self.track_read(src, title_index, sampler, props);
+                Ok(h)
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
                 // reads it from the first active lane): each lane's heap
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
+                let title_index = index;
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);
-                Ok(self.s.heap_handle_at(self.cur, index, sampler, true, props, bounded))
+                let h = self.s.heap_handle_at(self.cur, index, sampler, true, props, bounded);
+                self.track_read(src, title_index, sampler, props);
+                Ok(h)
             }
         }
     }
@@ -12834,11 +12880,20 @@ impl<'a> Lower<'a> {
             }
             let t = self.s.m.bool(true);
             let kill = self.s.m.bin(c, Bin::Xor, g, t);
+            self.s.kills += 1;
             self.s
                 .op(c, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
         }
         if mesh && e.target == Target::Primitive {
             return self.emit_indices(e, guard);
+        }
+        // (What a pixel program exports decides how it is tracked: `read_track.rs`.)
+        if e.target == Target::Depth {
+            for (ch, bit) in [super::shader::EXPORT_DEPTH, super::shader::EXPORT_STENCIL, super::shader::EXPORT_COVERAGE].into_iter().enumerate() {
+                if e.values[ch].is_some() {
+                    self.s.exports |= bit;
+                }
+            }
         }
         let param_row = |usage: Usage, row: u8| match usage {
             // The 2020 compiler leaves a mesh program's first entry zeroed
@@ -13240,6 +13295,7 @@ impl<'a> Lower<'a> {
             LaneExit::End => {
                 if self.s.pixel && !self.exported[b] && !self.has_done_export(b) {
                     // A lane leaving without its final export was killed.
+                    self.s.kills += 1;
                     let t = self.s.m.bool(true);
                     self.s
                         .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);

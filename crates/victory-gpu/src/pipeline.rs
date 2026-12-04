@@ -75,6 +75,21 @@ pub(crate) struct Shader {
     /// Whether its mesh program outputs more than D3D12 allows a mesh shader.
     #[cfg(windows)]
     mesh_over_limit: OnceLock<bool>,
+    /// Translated without the stores of read flags (a variant, `no_flags`: for a pipeline that
+    /// cannot hold the flags' root parameter or has alpha to coverage).
+    #[cfg(windows)]
+    no_flags: bool,
+    /// Its variant without the stores, made on first use.
+    #[cfg(windows)]
+    variant: OnceLock<Option<Arc<Shader>>>,
+    /// Binds of it that may have read textures by index without storing flags
+    /// ([`Shader::note_reads_bind`]); logged by hash, only in the run log.
+    #[cfg(windows)]
+    untracked_binds: std::sync::atomic::AtomicU64,
+    /// Of those, the binds of a pixel program in a pipeline that cannot write depth or stencil
+    /// (`HostPipeline::depth_writes` false): where `[earlydepthstencil]` would be exact.
+    #[cfg(windows)]
+    untracked_safe_binds: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for Shader {
@@ -133,6 +148,14 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 mesh_fallback: OnceLock::new(),
                 #[cfg(windows)]
                 mesh_over_limit: OnceLock::new(),
+                #[cfg(windows)]
+                no_flags: false,
+                #[cfg(windows)]
+                variant: OnceLock::new(),
+                #[cfg(windows)]
+                untracked_binds: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(windows)]
+                untracked_safe_binds: std::sync::atomic::AtomicU64::new(0),
             })
         })
         .clone()
@@ -165,7 +188,7 @@ impl Shader {
             .get_or_init(|| {
                 let done = {
                     let _translation = crate::timeline::span("pipeline: translate a shader");
-                    translate(&self.container)
+                    translate(&self.container, self.no_flags)
                 };
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
@@ -202,13 +225,63 @@ impl Shader {
             .as_ref()
     }
 
+    /// This shader translated without the stores of read flags (`no_flags`), made on first
+    /// use: what a pipeline uses when it cannot hold the flags' root parameter or has alpha
+    /// to coverage (`DESIGN-DETECTOR-LEITURA.md` §2.1b, §2.2). A shader that stores no flags
+    /// is its own variant. `None`: it does not translate.
+    pub(crate) fn without_flags(self: &Arc<Self>) -> Option<Arc<Shader>> {
+        use victory_shader::emit::READS_TRACKED;
+        if self.no_flags || self.translated()?.host.reads & READS_TRACKED == 0 {
+            return Some(self.clone());
+        }
+        self.variant
+            .get_or_init(|| {
+                COMPILED_WITHOUT_FLAGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let v = Arc::new(Shader {
+                    stage: self.stage,
+                    hash: self.hash.clone(),
+                    container: self.container.clone(),
+                    ambient: self.ambient,
+                    probe: self.probe,
+                    translated: OnceLock::new(),
+                    mesh_fallback: OnceLock::new(),
+                    mesh_over_limit: OnceLock::new(),
+                    no_flags: true,
+                    variant: OnceLock::new(),
+                    untracked_binds: std::sync::atomic::AtomicU64::new(0),
+                    untracked_safe_binds: std::sync::atomic::AtomicU64::new(0),
+                });
+                v.translated()?;
+                Some(v)
+            })
+            .clone()
+    }
+
+    /// A draw bound this shader, translated with `reads` (`HostShader::reads`): counts it if
+    /// it may pick textures by index and stores no flags (or nothing is known of it).
+    /// Only the run log names such shaders ([`untracked_report`]).
+    pub(crate) fn note_reads_bind(self: &Arc<Self>, reads: u8, depth_writes: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(class) = classify_untracked(reads, self.no_flags, self.stage == "pixel", depth_writes) else {
+            return;
+        };
+        crate::vram::reads::note_untracked_bind();
+        UNTRACKED_CLASSES[class as usize].fetch_add(1, Relaxed);
+        if class == Untracked::HoleSafe {
+            self.untracked_safe_binds.fetch_add(1, Relaxed);
+        }
+        if self.untracked_binds.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+            UNTRACKED_SHADERS.lock().unwrap_or_else(|e| e.into_inner()).push(self.clone());
+        }
+    }
+
     /// The mesh program run as compute and drawn by a vertex shader, made on
     /// first use (or read from the shader cache); one that does not
     /// translate is logged once.
     pub(crate) fn mesh_fallback(&self) -> Option<&victory_shader::emit::MeshFallback> {
         self.mesh_fallback
             .get_or_init(|| {
-                let done = crate::shader_cache::mesh_fallback(&self.container);
+                let done = crate::shader_cache::mesh_fallback(&self.container, self.no_flags);
                 match &done {
                     Ok(f) => tracing::info!(
                         hash = %self.hash,
@@ -367,7 +440,7 @@ impl Shader {
 }
 
 #[cfg(windows)]
-fn translate(container: &[u8]) -> Result<Translated, String> {
+fn translate(container: &[u8], no_flags: bool) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -376,7 +449,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    let host = crate::shader_cache::host_shader(container, no_flags)?;
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
@@ -1050,7 +1123,28 @@ pub fn save_pipeline_cache() {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
+    /// A bind is counted at the read gate unless the shader stores flags or picks nothing by
+    /// index; a hole is told apart by its stage and by what its pipeline may write.
+    #[cfg(windows)]
+    #[test]
+    fn untracked_binds_are_classified_by_stage_and_what_the_pipeline_writes() {
+        use super::{Untracked::*, classify_untracked as c};
+        use victory_shader::emit::{READS_BY_INDEX as IDX, READS_KNOWN as K, READS_TRACKED as T};
+        // Nothing known: counted, whatever else is said.
+        assert_eq!(c(0, false, true, false), Some(Unknown));
+        // Tracked, or no texture picked by index: not counted.
+        assert_eq!(c(K | IDX | T, false, true, false), None);
+        assert_eq!(c(K, false, true, true), None);
+        // A hole (picks by index, stores nothing): by pipeline in a pixel program.
+        assert_eq!(c(K | IDX, false, true, false), Some(HoleSafe));
+        assert_eq!(c(K | IDX, false, true, true), Some(HoleUnsafe));
+        assert_eq!(c(K | IDX, false, false, false), Some(HoleOtherStage));
+        // The variant made without the stores is its own class, never a safe hole.
+        assert_eq!(c(K | IDX, true, true, false), Some(Variant));
+    }
+
     #[cfg(windows)]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
@@ -1171,4 +1265,116 @@ mod tests {
             );
         }
     }
+}
+
+/// Why a bind of a shader that may pick textures by index stored no flags ([`classify_untracked`]).
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Untracked {
+    /// Nothing is known of the shader (a cache entry without the word, or not translated).
+    Unknown = 0,
+    /// Translated without the stores on purpose (alpha to coverage, or the root signature is full).
+    Variant = 1,
+    /// A pixel program that only discards (or otherwise could not be flagged), in a pipeline that
+    /// cannot write depth or stencil: `[earlydepthstencil]` would be exact there.
+    HoleSafe = 2,
+    /// The same, in a pipeline that may write depth or stencil.
+    HoleUnsafe = 3,
+    /// A hole in a stage that is not a pixel program.
+    HoleOtherStage = 4,
+}
+
+/// How a bind of a shader translated with `reads` is to be counted at the read gate, or `None`
+/// if it stores flags or picks no texture by index. `depth_writes`: the pipeline may write depth
+/// or stencil ([`crate::pipeline::host::writes_depth_stencil`]).
+#[cfg(windows)]
+pub(crate) fn classify_untracked(reads: u8, no_flags: bool, pixel: bool, depth_writes: bool) -> Option<Untracked> {
+    use victory_shader::emit::{READS_BY_INDEX, READS_KNOWN, READS_TRACKED};
+    if reads & READS_KNOWN == 0 {
+        return Some(Untracked::Unknown);
+    }
+    if reads & READS_BY_INDEX == 0 || reads & READS_TRACKED != 0 {
+        return None;
+    }
+    Some(if no_flags {
+        Untracked::Variant
+    } else if !pixel {
+        Untracked::HoleOtherStage
+    } else if depth_writes {
+        Untracked::HoleUnsafe
+    } else {
+        Untracked::HoleSafe
+    })
+}
+
+/// Binds by class, since the start ([`Untracked`] as the index).
+#[cfg(windows)]
+static UNTRACKED_CLASSES: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Shaders drawn that may pick textures by index and store no flags (once each).
+#[cfg(windows)]
+static UNTRACKED_SHADERS: Mutex<Vec<Arc<Shader>>> = Mutex::new(Vec::new());
+
+/// Variants without the stores made since the start.
+#[cfg(windows)]
+static COMPILED_WITHOUT_FLAGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What the log says of the shaders that picked textures by index without flags.
+#[cfg(windows)]
+pub(crate) struct UntrackedReport {
+    /// The `n` with the most binds: (hash, stage, binds, of them in pipelines that cannot write
+    /// depth or stencil).
+    pub top: Vec<(String, &'static str, u64, u64)>,
+    pub shaders: usize,
+    /// Of the holes in pixel programs: every bind, none, or only some in such a pipeline.
+    pub holes_all_safe: usize,
+    pub holes_none_safe: usize,
+    pub holes_mixed: usize,
+    /// Binds by [`Untracked`] class.
+    pub classes: [u64; 5],
+}
+
+/// The shaders with the most binds that picked textures by index without flags, and how the
+/// pipelines they were bound in could carry `[earlydepthstencil]` (`DESIGN-DETECTOR-LEITURA.md`
+/// §15). For the run log; the hashes are game data and go nowhere else (`AGENTS.md` rule 5).
+#[cfg(windows)]
+pub(crate) fn untracked_report(n: usize) -> UntrackedReport {
+    use std::sync::atomic::Ordering::Relaxed;
+    let all = UNTRACKED_SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut r = UntrackedReport {
+        top: Vec::new(),
+        shaders: all.len(),
+        holes_all_safe: 0,
+        holes_none_safe: 0,
+        holes_mixed: 0,
+        classes: std::array::from_fn(|i| UNTRACKED_CLASSES[i].load(Relaxed)),
+    };
+    for s in all.iter() {
+        let (binds, safe) = (s.untracked_binds.load(Relaxed), s.untracked_safe_binds.load(Relaxed));
+        if s.stage == "pixel" && !s.no_flags && s.translated().is_some_and(|t| t.host.reads & victory_shader::emit::READS_KNOWN != 0) {
+            match safe {
+                0 => r.holes_none_safe += 1,
+                s if s == binds => r.holes_all_safe += 1,
+                _ => r.holes_mixed += 1,
+            }
+        }
+        r.top.push((s.hash.clone(), s.stage, binds, safe));
+    }
+    r.top.sort_by_key(|a| std::cmp::Reverse(a.2));
+    r.top.truncate(n);
+    r
+}
+
+/// Variants without the stores made since the start (`read_track_fallback_compiled`).
+#[cfg(windows)]
+pub(crate) fn compiled_without_flags() -> u64 {
+    COMPILED_WITHOUT_FLAGS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Binds of pixel programs that only discard, in pipelines that cannot write depth or stencil,
+/// since the start: the ones a `[earlydepthstencil]` variant could flag. The gate counts them as
+/// untracked; only the projection leaves them out (`vram::read_stage::Sim::projected_open`).
+#[cfg(windows)]
+pub(crate) fn untracked_hole_safe_binds() -> u64 {
+    UNTRACKED_CLASSES[Untracked::HoleSafe as usize].load(std::sync::atomic::Ordering::Relaxed)
 }

@@ -74,6 +74,7 @@ fn build(words: &[u32], srv: (u8, u32)) -> Result<HostShader, ShaderError> {
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: Vec::new(),
+        reads: 0,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         v.validate(&mut shader.dxil.clone())
@@ -369,4 +370,74 @@ fn a_tables_raw_buffer_is_read_at_its_raw_twin() {
     for (label, got) in run(&shader, &views) {
         assert_eq!(got[..2], [0, 6], "{label}");
     }
+}
+
+/// `image_load v[2:5], v[0:1], s[8:15]` of the descriptor in s[8:15], its first
+/// channel to s4 (so the load is needed), 0 in s5.
+const LOAD: &[u32] = &[
+    0x7E00_0280, // v_mov_b32 v0, 0
+    0x7E02_0280, // v_mov_b32 v1, 0
+    0xF000_0F08, // image_load v[2:5], v[0:1], s[8:15] dmask:0xf 2D
+    0x0002_0200,
+    0x7E08_0502, // v_readfirstlane_b32 s4, v2
+    0xBE85_0380, // s_mov_b32 s5, 0
+];
+
+/// `s_load_dwordx8 s[8:15], s[2:3], 0`: entry 0 of the table.
+const FROM_TABLE: &[u32] = &[
+    0xF40C_0201,
+    0xFA00_0000,
+];
+
+/// What `VICTORY_READ_TRACK` made of a program: the shader, the handles the mode
+/// covers, the stores it emitted, and whether it fell back to no stores.
+fn tracked(mode: u8, words: &[u32]) -> (HostShader, super::ReadTrackStats) {
+    super::lower::read_track::READ_TRACK_HERE.set(Some(mode));
+    let _ = super::take_read_track_stats();
+    let shader = build(words, (8, 0));
+    let stats = super::take_read_track_stats();
+    super::lower::read_track::READ_TRACK_HERE.set(None);
+    (shader.expect("translates"), stats)
+}
+
+/// Mode 0 is the translation of before: no root UAV, no store.
+#[test]
+fn read_tracking_off_adds_nothing() {
+    let words = [TABLE, FROM_HEAP, LOAD, STORE].concat();
+    let (shader, stats) = tracked(0, &words);
+    assert_eq!(stats, super::ReadTrackStats::default());
+    assert!(!shader.root_uavs.contains(&super::SLOT_READS));
+    // And the same bytes as with the mode never set.
+    super::lower::read_track::READ_TRACK_HERE.set(None);
+    let plain = build(&words, (8, 0)).expect("translates");
+    assert_eq!(plain.dxil, shader.dxil);
+}
+
+/// Mode 1 stores the read flag of a texture picked by an index the shader
+/// computes; one a table names is the mode 2's.
+#[test]
+fn read_tracking_stores_one_flag_per_picked_texture() {
+    let heap = [TABLE, FROM_HEAP, LOAD, STORE].concat();
+    let table = [TABLE, FROM_TABLE, LOAD, STORE].concat();
+
+    let (shader, stats) = tracked(1, &heap);
+    assert_eq!((stats.index_reads, stats.tracked, stats.dropped), (1, 1, false));
+    assert!(shader.root_uavs.contains(&super::SLOT_READS));
+    let (_, stats) = tracked(1, &table);
+    assert_eq!((stats.index_reads, stats.tracked), (0, 0));
+
+    let (shader, stats) = tracked(2, &table);
+    assert_eq!((stats.index_reads, stats.tracked, stats.dropped), (1, 1, false));
+    assert!(shader.root_uavs.contains(&super::SLOT_READS));
+    let (_, stats) = tracked(2, &heap);
+    assert_eq!((stats.index_reads, stats.tracked), (1, 1));
+}
+
+/// The size of a texture is made through a handle like any read: it marks the slot
+/// (a flag too many costs a texture kept, never one dropped).
+#[test]
+fn read_tracking_marks_a_size_query_too() {
+    let words = [TABLE, FROM_HEAP, SIZES, STORE].concat();
+    let (_, stats) = tracked(2, &words);
+    assert_eq!((stats.index_reads, stats.tracked), (1, 1));
 }

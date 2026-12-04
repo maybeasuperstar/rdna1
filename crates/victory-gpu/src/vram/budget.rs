@@ -294,6 +294,30 @@ fn admits(state: VramState, budget: u64, used: u64, held: u64, bytes: u64, quota
     held.saturating_add(bytes) <= quota && used.saturating_add(bytes) < hard_cap(budget)
 }
 
+/// [`admits`] for a slot the card reads when `VICTORY_READ_HOT_ADMIT` is on: `Tight` is not a
+/// reason to refuse below the hard cap (97 %); `Critical`, the quota and the hard cap still are.
+fn admits_hot(state: VramState, budget: u64, used: u64, held: u64, bytes: u64, quota: u64) -> bool {
+    if state == VramState::Critical {
+        return false;
+    }
+    held.saturating_add(bytes) <= quota && used.saturating_add(bytes) < hard_cap(budget)
+}
+
+/// Whether a hot slot's texture of `bytes` may be made past the soft cap: `extra` is what this pass
+/// already admitted so by the key (the sample is the last look at the card), and the answer is the
+/// card's use with it if so.
+pub(crate) fn admit_hot_texture(sample: Sample, extra: u64, bytes: u64) -> Option<u64> {
+    if sample.budget == 0 {
+        return None;
+    }
+    let state = VramState::from_u8(STATE.load(Relaxed));
+    let l = ledger::snapshot();
+    let free = crate::pool::texture_room();
+    let used = sample.used.saturating_sub(free).saturating_add(extra);
+    let held = l.textures().saturating_sub(free).saturating_add(extra);
+    admits_hot(state, sample.budget, used, held, bytes, tex_quota(sample)).then_some(used.saturating_add(bytes))
+}
+
 /// Whether a card copy of a title buffer (or another frame buffer) of `size`
 /// bytes may be made: the card is not `Critical` and its use with the copy
 /// stays under the hard cap.
@@ -466,6 +490,23 @@ mod tests {
             }
         }
         assert_eq!(next_state(Critical, 92, b), Critical);
+    }
+
+    /// The key for the slots the card reads (`VICTORY_READ_HOT_ADMIT`): `Tight` admits up to the hard cap
+    /// (97 %), where the ordinary rule stops at the soft cap (92 %); `Critical`, the quota and the hard
+    /// cap refuse all the same.
+    #[test]
+    fn the_hot_rule_admits_past_the_soft_cap_but_not_past_the_hard_one() {
+        use VramState::*;
+        let q = u64::MAX;
+        // 930 of 1000 is past the soft cap (920) and under the hard cap (970).
+        assert!(!admits(Tight, B, 930, 300, 10, q));
+        assert!(admits_hot(Tight, B, 930, 300, 10, q));
+        assert!(admits_hot(Tight, B, 960, 300, 9, q));
+        assert!(!admits_hot(Tight, B, 960, 300, 10, q), "the hard cap");
+        assert!(!admits_hot(Critical, B, 100, 0, 1, q), "critical");
+        assert!(!admits_hot(Tight, B, 930, 995, 10, 1000), "the quota");
+        assert!(admits_hot(Normal, B, 800, 300, 100, q));
     }
 
     #[test]
