@@ -3351,7 +3351,13 @@ impl Shadow {
     /// kernel would refuse (and with it the ranges asked about together).
     pub(crate) fn asked_ahead(&self) -> bool {
         let watched = self.watched.load(Ordering::Relaxed);
-        watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
+        watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light() || crate::watch::batch::on())
+    }
+
+    /// Whether the copy was last found to be view memory, which the guards
+    /// watch (`crate::watch::batch`).
+    pub(crate) fn guarded_view(&self) -> bool {
+        self.watched.load(Ordering::Relaxed) == GUARDED
     }
 
     /// The copy's own number (see the field).
@@ -4259,6 +4265,7 @@ impl Shadow {
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
         if self.place.is_some() {
+            crate::watch::classes::known(crate::watch::classes::Class::InPlace, len);
             return true;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -4266,15 +4273,23 @@ impl Shadow {
         if from >= to {
             return true;
         }
+        let class = self.kind(from, to - from);
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+            crate::watch::classes::must_ask(class);
             return false;
         }
         // Around ranges shaders are writing the refresh asks gap by gap.
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
+            crate::watch::classes::must_ask(class);
             return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
+        if same {
+            crate::watch::classes::known(class, to - from);
+        } else {
+            crate::watch::classes::must_ask(class);
+        }
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -4291,9 +4306,27 @@ impl Shadow {
         ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
     }
 
+    /// The kind of memory the copy's range `[at, at + len)` is, by what is
+    /// known of it now (`crate::watch::classes`, instruments only).
+    fn kind(&self, at: usize, len: usize) -> crate::watch::classes::Class {
+        use crate::watch::classes::{Class, watched_class};
+        match self.watched.load(Ordering::Relaxed) {
+            GUARDED => Class::Pool,
+            NOT_WATCHED => Class::Whole,
+            _ => watched_class(at, len),
+        }
+    }
+
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
-    /// shader writes.
+    /// shader writes; counted by the kind of memory (`crate::watch::classes`).
     fn update_free(&self, from: usize, to: usize) -> usize {
+        let began = std::time::Instant::now();
+        let copied = self.update_free_of(from, to);
+        crate::watch::classes::refreshed(self.kind(from, to - from), to - from, copied, began.elapsed());
+        copied
+    }
+
+    fn update_free_of(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             if let Some((now, written)) = crate::watch::writes(from, to, true) {
                 // (A range whose blocks rest after a write has no guard now.)

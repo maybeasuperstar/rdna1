@@ -126,6 +126,8 @@ pub mod titlewrite;
 #[cfg(windows)]
 mod upload;
 #[cfg(windows)]
+mod meters;
+#[cfg(windows)]
 mod watch;
 #[cfg(windows)]
 mod wc;

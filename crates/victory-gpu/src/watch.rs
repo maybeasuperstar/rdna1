@@ -30,6 +30,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Bound, RangeBounds};
 use std::sync::{Condvar, Mutex, RwLock};
 
+pub(crate) mod batch;
+pub(crate) mod classes;
+
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
 /// big buffers cost more than the copies they saved.
@@ -695,7 +698,6 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             found.resize(count, 0);
         }
         let mut granularity = 0;
-        #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let keep = no_reset();
         // SAFETY: the answer buffer holds `count` entries.
@@ -715,6 +717,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             tally(11, started.elapsed().as_nanos() as u64);
         }
         if failed {
+            classes::kernel_ask(first * PAGE, (last - first) * PAGE, started.elapsed(), 0, true);
             // (On the timeline: how many askings the kernel refuses.)
             crate::timeline::span("asking refused").end();
             return None;
@@ -740,6 +743,7 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
                 _ => pages.push((page, part)),
             }
         }
+        classes::kernel_ask(first * PAGE, (last - first) * PAGE, started.elapsed(), pages.len(), false);
         Some(pages)
     })
 }
@@ -763,17 +767,29 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
 
 /// [`ask_ahead`]; `held`: the caller holds everything ([`Asking::hold_all`]).
 fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
+    // `VICTORY_GUARD_BATCH`: the ranges of view memory known as such are
+    // guarded here, in one pass ([`batch`]), not left to each refresh.
+    let batch = batch::on();
+    let mut views: Vec<(usize, usize)> = Vec::new();
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
         // asking (and, asked together with others, theirs).
-        .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1))
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .filter(|&(first, last)| {
+            if batch && batch::is_known_view(first, last) {
+                views.push((first, last));
+                return false;
+            }
+            !refused_as_view(first * PAGE, last * PAGE)
+        })
         .collect();
-    if pieces.len() < 2 {
+    if pieces.len() < 2 && views.is_empty() {
         return;
     }
     pieces.sort_unstable();
+    views.sort_unstable();
     // The submission's one asking stands ([`ask_once`]): what it does not
     // hold is left to `writes`.
     if journal().kept {
@@ -806,6 +822,16 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
         written.extend(w);
     }
     note_hot(&written);
+    // View memory guarded in one pass ([`batch`]): its pages found written
+    // are noted with the others', and the blocks made clean are known by
+    // their bits after (as in `writes`).
+    let mut clean = Vec::new();
+    if !views.is_empty() {
+        let guarded = batch::guard_views(&views);
+        asked.extend(guarded.asked);
+        written.extend(guarded.written);
+        clean = guarded.clean;
+    }
     if port_journal() {
         // Renderer port #7: the pages noted shared, under their parts; then
         // the number and the ranges, alone (no shared holder with a lower
@@ -814,6 +840,10 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
         let mut j = journal_mut();
         j.ahead_asked = now;
         j.ahead.set(asked);
+        drop(j);
+        if !clean.is_empty() {
+            publish(&clean);
+        }
         return;
     }
     let mut j = journal_mut();
@@ -822,6 +852,10 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
     let now = j.ahead_asked;
     for (page, parts) in written {
         j.notes.note(page, parts, now);
+    }
+    drop(j);
+    if !clean.is_empty() {
+        publish(&clean);
     }
 }
 
@@ -994,6 +1028,7 @@ fn ask_early(every: std::time::Duration) {
 
 /// The submission's refreshes are done: `writes` asks the kernel again.
 pub(crate) fn ask_ahead_done() {
+    batch::finish();
     // Renderer port #7: nothing to change is seen shared.
     if port_journal() {
         let j = journal();
@@ -1162,6 +1197,7 @@ pub(crate) fn alone_line(frames: f64) {
 /// The submission's one asking stands no longer: its refreshes are done,
 /// or title memory was written in a way the journal was not told.
 pub(crate) fn ask_once_end() {
+    batch::finish();
     // Renderer port #7: none standing is seen shared.
     if port_journal() && !journal().kept {
         port7_count(P7_SKIPPED, 1);
@@ -1302,9 +1338,11 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             if !guarded {
                 return None;
             }
-            #[cfg(feature = "diagnostics")]
             let guarding = std::time::Instant::now();
             let mut written = guard(first * PAGE, last * PAGE).map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
+            if let Some(written) = &written {
+                classes::guard_pass(guarding.elapsed(), written.len());
+            }
             if written.is_none() && viewed {
                 // Not a view after all (other memory there now): forgotten as
                 // one, and the kernel asked as before.
@@ -1491,9 +1529,14 @@ pub(crate) fn light() -> bool {
 ///   title writes again soon after each time it was taken rests longer.
 ///   Measured worse (run guard-6: 45.6 -> 47.8 ms a frame): off.
 pub(crate) fn port_guard() -> bool {
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_PORT_GUARD") {
-        return on;
+    // (`ab` too, `VICTORY_AB=<s>,VICTORY_PORT_GUARD` in a release build: the
+    // switch's number is looked up once, this is asked a great many times.)
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    {
+        static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_PORT_GUARD")) {
+            return crate::ab::on(bit);
+        }
     }
     #[cfg(test)]
     if PORT_GUARD_IN_TEST.get() {
@@ -1949,6 +1992,7 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
         let opened = open(&g, at, at + 1);
         if opened != 0 {
             g.opened(block);
+            classes::fault(waited);
         }
         return (opened, waited);
     }
@@ -1982,6 +2026,7 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
         if opened != 0 {
             g.opened(block);
             port6_count(P6_FAULTS, 1);
+            classes::fault(waited);
         }
         return (opened, waited);
     }
@@ -1989,6 +2034,7 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
 
 /// An asking made blocks of `pages` clean and noted them in the journal.
 fn publish(pages: &[usize]) {
+    classes::published(pages.len());
     if port_guard() {
         // A block's claim while its bit is set: a fault opening it meanwhile
         // clears the bit after this sets it, never before.
@@ -2061,6 +2107,7 @@ fn placeholder(block: usize) -> bool {
     const MEMORY_REGION_INFORMATION_EX: u32 = 7;
     const PLACEHOLDER_RESERVATION: u32 = 1 << 8;
     let mut region = Region::default();
+    classes::kernel_call();
     // SAFETY: the answer's room and its size.
     let status = unsafe {
         NtQueryVirtualMemory(
@@ -2166,7 +2213,8 @@ pub(crate) fn asks() -> [u64; 13] {
 }
 
 /// The guards' lock, the wait for it counted.
-fn guards_timed() -> std::sync::RwLockWriteGuard<'static, Guards> {
+#[track_caller]
+fn guards_timed() -> classes::Owned {
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     let g = guards();
@@ -2457,11 +2505,24 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
 });
 
 /// The guards, alone.
-fn guards() -> std::sync::RwLockWriteGuard<'static, Guards> {
+///
+/// Timed ([`classes::Owned`]): how long it is held alone and by what line.
+/// `VICTORY_GUARD_SPIN=<us>` tries again for that long before sleeping.
+#[track_caller]
+fn guards() -> classes::Owned {
+    let line = std::panic::Location::caller().line();
     if let Ok(g) = GUARDS.try_write() {
-        return g;
+        return classes::Owned::new(g, line, std::time::Duration::ZERO);
     }
-    waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner()))
+    let began = std::time::Instant::now();
+    let spin = classes::spin();
+    if !spin.is_zero()
+        && let Some(g) = classes::spun(&GUARDS, spin)
+    {
+        return classes::Owned::new(g, line, began.elapsed());
+    }
+    let g = waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner()));
+    classes::Owned::new(g, line, began.elapsed())
 }
 
 /// The guards, shared (renderer port #6): what changes a block's state holds
@@ -2926,6 +2987,7 @@ fn is_view(start: usize, end: usize) -> bool {
     loop {
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        classes::kernel_call();
         // SAFETY: a valid out pointer of the right size.
         let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
         if n == 0 {
@@ -3035,6 +3097,7 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
     let mut old = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
+    classes::kernel_call();
     // SAFETY: title view memory; only its protection changes.
     let done = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } != 0;
     #[cfg(feature = "diagnostics")]
@@ -3064,6 +3127,7 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
         let mut old = 0;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        classes::kernel_call();
         // SAFETY: title view memory; only its protection changes.
         let mut done = unsafe {
             VirtualProtect(
@@ -3124,6 +3188,7 @@ fn uncommitted_end(block: usize) -> usize {
     use windows_sys::Win32::System::Memory::{
         MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery,
     };
+    classes::kernel_call();
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
@@ -3729,7 +3794,8 @@ fn forget_views(first: usize, last: usize) {
 
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
-fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'static, Guards> {
+#[track_caller]
+fn title_memory_changed(at: usize, len: usize) -> classes::Owned {
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);

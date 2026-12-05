@@ -4013,6 +4013,9 @@ fn late_line(frames: f64) {
     crate::port::log(frames);
     crate::port_cbv::log(frames);
     crate::watch::port_guard_line(frames);
+    crate::watch::classes::line(frames);
+    crate::watch::batch::line(frames);
+    crate::meters::line(frames);
     crate::port_journal::line(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
@@ -6091,11 +6094,18 @@ impl Host {
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
             let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+            // (`VICTORY_GUARD_BATCH`: a copy of view memory is guarded where
+            // its refreshes are, not over the span between them.)
+            let (batch, mut exact) = (crate::watch::batch::on(), Vec::new());
             for list in runs {
                 for step in &list.deferred().copies {
                     if let Step::Refresh(shadow, address, len) = step
                         && shadow.asked_ahead()
                     {
+                        if batch && shadow.guarded_view() {
+                            exact.push((*address, *address + *len));
+                            continue;
+                        }
                         let span = spans
                             .entry(std::sync::Arc::as_ptr(shadow) as usize)
                             .or_insert((*address, *address + *len));
@@ -6103,7 +6113,8 @@ impl Host {
                     }
                 }
             }
-            let ranges: Vec<(usize, usize)> = spans.into_values().collect();
+            let mut ranges: Vec<(usize, usize)> = spans.into_values().collect();
+            ranges.append(&mut exact);
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
@@ -6147,7 +6158,10 @@ impl Host {
         for (_run, list) in runs.iter().enumerate() {
             let uploads = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude(&uploads) {
+            let prelude_began = std::time::Instant::now();
+            let prelude = list.prelude(&uploads);
+            crate::meters::prelude(prelude_began.elapsed(), prelude.is_some());
+            if let Some(prelude) = prelude {
                 #[cfg(feature = "diagnostics")]
                 marks.push((lists.len(), crate::copystat::Timed::Prelude));
                 lists.push(Some(prelude));
@@ -10044,6 +10058,9 @@ impl Meter {
             if !five {
                 return;
             }
+            // (The windows of the lines the runs are read from: the counters are
+            // taken each second, the line is said every five.)
+            crate::meters::copies_window(copy_ms, draws);
                 let mesh = crate::mesh_scratch::chunk_bytes();
                 if mesh.total > 0 || mesh.made > 0 {
                     let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
