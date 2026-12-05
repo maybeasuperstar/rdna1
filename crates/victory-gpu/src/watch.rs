@@ -1995,6 +1995,10 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
         let opened = open(&g, at, at + 1);
         if opened != 0 {
             g.opened(block);
+        }
+        // (Counted with the lock let go: [`classes::Owned`].)
+        drop(g);
+        if opened != 0 {
             classes::fault(waited);
         }
         return (opened, waited);
@@ -2003,10 +2007,10 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
     let waited = began.elapsed();
     port6_count(P6_FAULT_WAIT_NS, waited.as_nanos() as u64);
     let mut views: Vec<usize> = vec![block];
-    loop {
+    let opened = 'opening: loop {
         let _claims = Claims::wait_for(&views);
         if !g.protected.contains(block) {
-            return (0, waited);
+            break 'opening 0;
         }
         let given = if g.aliased.contains(block) {
             // (The views as the table has them now, as `open` looks them up;
@@ -2029,10 +2033,15 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
         if opened != 0 {
             g.opened(block);
             port6_count(P6_FAULTS, 1);
-            classes::fault(waited);
         }
-        return (opened, waited);
+        break 'opening opened;
+    };
+    // Counted with the lock (and the claims) let go.
+    drop(g);
+    if opened != 0 {
+        classes::fault(waited);
     }
+    (opened, waited)
 }
 
 /// An asking made blocks of `pages` clean and noted them in the journal.
@@ -2540,19 +2549,21 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
 /// `VICTORY_GUARD_SPIN=<us>` tries again for that long before sleeping.
 #[track_caller]
 fn guards() -> classes::Owned {
-    let line = std::panic::Location::caller().line();
+    // The table's row of this line is found before the lock is taken, not
+    // while it is held ([`classes::Owned`]).
+    let site = classes::site(std::panic::Location::caller().line());
     if let Ok(g) = GUARDS.try_write() {
-        return classes::Owned::new(g, line, std::time::Duration::ZERO);
+        return classes::Owned::new(g, site, std::time::Duration::ZERO);
     }
     let began = std::time::Instant::now();
     let spin = classes::spin();
     if !spin.is_zero()
         && let Some(g) = classes::spun(&GUARDS, spin)
     {
-        return classes::Owned::new(g, line, began.elapsed());
+        return classes::Owned::new(g, site, began.elapsed());
     }
     let g = waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner()));
-    classes::Owned::new(g, line, began.elapsed())
+    classes::Owned::new(g, site, began.elapsed())
 }
 
 /// The guards, shared (renderer port #6): what changes a block's state holds

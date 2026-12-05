@@ -11,6 +11,8 @@ mod run;
 mod shader;
 #[cfg(windows)]
 mod title_hooks;
+#[cfg(windows)]
+mod title_map;
 mod translate;
 #[cfg(windows)]
 mod warm;

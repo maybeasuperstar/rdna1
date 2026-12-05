@@ -26,11 +26,21 @@
 //! `finals`' registry and atomics. Ranges are kept only if all three are in
 //! place ([`victory_hle::finals::hooks_installed`]): a placement without the
 //! releases would leave ranges final after their release.
+//!
+//! What a hook reads of the title's memory (the map it is passed) is read so
+//! as not to fault and refused if it is not the layout it was written for
+//! ([`crate::title_map`]): then the hooks stop telling `finals` anything,
+//! `finals` switches off ([`victory_hle::finals::hooks_failed`]) and the
+//! hooks only run the title's functions as they were, for the rest of the
+//! run. The pager's globals are in the title's image: their addresses are
+//! checked to lie inside it, once, at install.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use victory_hle::finals::{self, Release, Windows};
+use victory_hle::finals::{self, Failure, Release, Windows};
 use victory_loader::hooks::{Known, Report, apply_asked};
+
+use crate::title_map::{self, Bad, Map};
 
 /// The title's functions as they were, for the hooks below.
 static PLACE: AtomicUsize = AtomicUsize::new(0);
@@ -39,6 +49,35 @@ static RELEASE_MAP: AtomicUsize = AtomicUsize::new(0);
 /// The addresses of the pager's globals: window A's base, the windows' size,
 /// window B's base (0: not known, the windows read as none).
 static GLOBALS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+
+/// A hook found the title's memory not as it knows it: nothing is told to
+/// `finals` from now on.
+static OFF: AtomicBool = AtomicBool::new(false);
+
+fn off() -> bool {
+    OFF.load(Ordering::Relaxed)
+}
+
+/// Switches the hooks' part off (what they tell `finals`) and `finals` too.
+fn give_up(why: Bad) {
+    OFF.store(true, Ordering::Relaxed);
+    finals::hooks_failed(match why {
+        Bad::Unreadable => Failure::MapUnreadable,
+        Bad::Layout => Failure::MapLayout,
+    });
+}
+
+/// The map at `map` as the hooks know it; gives the hooks up if it is not.
+fn read_map(map: *const u8) -> Option<Map> {
+    let w = windows();
+    match title_map::read(map as usize, (w.cpu, w.size), finals::read_title) {
+        Ok(m) => Some(m),
+        Err(why) => {
+            give_up(why);
+            None
+        }
+    }
+}
 
 /// The pager's windows as the title's globals hold them now.
 fn windows() -> Windows {
@@ -51,36 +90,16 @@ fn windows() -> Windows {
     Windows { cpu: read(0), size: read(1), gpu: read(2) }
 }
 
-/// The physical chunks of a resource map as the title lays it out: counts of
-/// virtual and physical chunks at +0 and +1, chunks of 24 bytes `{source,
-/// destination, size}` from +16, the physical ones after the virtual ones;
-/// (destination, size) of each.
-///
-/// # Safety
-/// `map` is a resource map the title passed to one of its functions, alive
-/// for the call.
-unsafe fn physical_chunks(map: *const u8) -> Vec<(usize, usize)> {
-    // SAFETY: by the contract, the header and the chunks it counts.
-    unsafe {
-        let (virtuals, physicals) = (usize::from(map.read()), usize::from(map.add(1).read()));
-        (virtuals..virtuals + physicals)
-            .map(|i| {
-                let chunk = map.add(16 + 24 * i).cast::<u64>();
-                (chunk.add(1).read_unaligned() as usize, chunk.add(2).read_unaligned() as usize)
-            })
-            .collect()
-    }
-}
-
 /// In place of `xmem_pager_writeback_ranges_if_unaliased_q(map)`: the map's
-/// physical chunks are final, then the function as it was (it has no result
-/// the title reads; what it leaves in the register is passed back as it
-/// comes).
+/// physical chunks are final (unless the map is not as the hooks know it),
+/// then the function as it was (it has no result the title reads; what it
+/// leaves in the register is passed back as it comes).
 extern "system" fn placed(map: *const u8) -> u64 {
-    if !map.is_null() {
-        // SAFETY: the map the title passed, alive for this call.
-        let chunks = unsafe { physical_chunks(map) };
-        finals::placed(windows(), &chunks);
+    if !off()
+        && !map.is_null()
+        && let Some(map) = read_map(map)
+    {
+        finals::placed(windows(), &map.chunks);
     }
     // SAFETY: the function as it was, one argument; the hook was put in place
     // by `detour`, which stored the way to it before the first call.
@@ -93,7 +112,7 @@ extern "system" fn placed(map: *const u8) -> u64 {
 /// it back (from then on it can be handed out again).
 extern "system" fn chunk_released(address: u64, size: u64, is_physical: u64) -> u64 {
     // A byte, in the low byte of its register.
-    if is_physical & 0xff != 0 {
+    if !off() && is_physical & 0xff != 0 {
         finals::released(windows(), address as usize, size as usize, Release::Chunk);
     }
     // SAFETY: as above, three arguments.
@@ -106,9 +125,10 @@ extern "system" fn chunk_released(address: u64, size: u64, is_physical: u64) -> 
 /// bytes, to the tiny slab; all of a map with a page count at +2) stop being
 /// final, then the function releases the map.
 extern "system" fn map_released(manager: usize, map: *const u8) -> u64 {
-    if !map.is_null() {
-        // SAFETY: the map the title passed, alive for this call.
-        let (whole, chunks) = unsafe { (map.add(2).cast::<u16>().read_unaligned() != 0, physical_chunks(map)) };
+    if !off()
+        && !map.is_null()
+        && let Some(Map { whole, chunks }) = read_map(map)
+    {
         let windows = windows();
         for (address, size) in chunks {
             if address != 0 && (whole || size < 0x801) {
@@ -140,7 +160,9 @@ pub(crate) unsafe fn install(build: &str, base: usize, size: usize) -> Option<Re
     // SAFETY: by the caller; each hook of `known` has its function's signature.
     let report = unsafe { apply_asked(build, base, size, &known()) }?;
     let streamed = ["place", "release", "release_map"].iter().all(|n| report.installed(n));
-    let globals = ["window_a", "window_size", "window_b"].map(|name| report.globals.iter().find(|g| g.0 == name).map(|g| g.1));
+    // A global is eight bytes in the image: an address outside it is not one.
+    let in_image = |at: usize| at >= base && at - base <= size.saturating_sub(8);
+    let globals = ["window_a", "window_size", "window_b"].map(|name| report.globals.iter().find(|g| g.0 == name).map(|g| g.1).filter(|&at| in_image(at)));
     if let [Some(a), Some(s), Some(b)] = globals {
         for (slot, at) in GLOBALS.iter().zip([a, s, b]) {
             slot.store(at, Ordering::Relaxed);

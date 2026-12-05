@@ -13,6 +13,7 @@
 //! whole at every refresh. Counters are relaxed atomics, taken at the frame
 //! line ([`line`]). Nothing here changes what the code does.
 
+use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -132,7 +133,7 @@ const SITES: usize = 32;
 /// By the line (of `watch.rs`) that took the lock alone: times taken, the
 /// nanoseconds held and the longest, kernel calls made while held, the
 /// nanoseconds waited and the longest wait.
-struct Site {
+pub(super) struct Site {
     line: AtomicU32,
     taken: AtomicU64,
     held_ns: AtomicU64,
@@ -154,12 +155,22 @@ static OWNERS: [Site; SITES] = [const {
     }
 }; SITES];
 
-fn site(line: u32) -> &'static Site {
+/// The table's row of the line that takes the lock, found (or made) BEFORE
+/// the lock is taken: a miss was a failed compare-and-swap per row, a
+/// read-for-ownership of a shared cache line, and that was spent holding the
+/// lock. Rows are only read here unless the line is new.
+pub(super) fn site(line: u32) -> &'static Site {
     for owner in &OWNERS {
-        match owner.line.compare_exchange(0, line, Relaxed, Relaxed) {
-            Ok(_) => return owner,
-            Err(l) if l == line => return owner,
-            Err(_) => {}
+        let l = owner.line.load(Relaxed);
+        if l == line {
+            return owner;
+        }
+        if l == 0 {
+            match owner.line.compare_exchange(0, line, Relaxed, Relaxed) {
+                Ok(_) => return owner,
+                Err(l) if l == line => return owner,
+                Err(_) => {}
+            }
         }
     }
     &OWNERS[SITES - 1]
@@ -167,23 +178,25 @@ fn site(line: u32) -> &'static Site {
 
 /// The guards' lock held alone, timed: how long, by whom (the line that took
 /// it), and how many kernel calls it made meanwhile.
+///
+/// What it costs is kept out of the time the lock is held, as the lock is
+/// what it measures: while held it reads the clock once on each end and the
+/// thread's own count of kernel calls (no shared memory is written); the
+/// lock is let go BEFORE the totals are added to the table's row, and the
+/// row was found before the lock was taken ([`site`]).
 pub(super) struct Owned {
-    guard: std::sync::RwLockWriteGuard<'static, super::Guards>,
+    guard: ManuallyDrop<std::sync::RwLockWriteGuard<'static, super::Guards>>,
     site: &'static Site,
     since: Instant,
     calls: u32,
+    waited: Duration,
 }
 
 impl Owned {
-    /// `guard` was taken at `line` after waiting `waited` (zero: at once).
-    pub(super) fn new(guard: std::sync::RwLockWriteGuard<'static, super::Guards>, line: u32, waited: Duration) -> Owned {
-        let site = site(line);
-        if !waited.is_zero() {
-            let ns = waited.as_nanos() as u64;
-            site.wait_ns.fetch_add(ns, Relaxed);
-            site.wait_max.fetch_max(ns, Relaxed);
-        }
-        Owned { guard, site, since: Instant::now(), calls: KERNEL_CALLS.with(|c| c.get()) }
+    /// `guard` was taken (`site`: the row of the line that took it, from
+    /// [`site`]) after waiting `waited` (zero: at once).
+    pub(super) fn new(guard: std::sync::RwLockWriteGuard<'static, super::Guards>, site: &'static Site, waited: Duration) -> Owned {
+        Owned { guard: ManuallyDrop::new(guard), site, since: Instant::now(), calls: KERNEL_CALLS.with(|c| c.get()), waited }
     }
 }
 
@@ -202,12 +215,24 @@ impl DerefMut for Owned {
 
 impl Drop for Owned {
     fn drop(&mut self) {
+        // The two reads that need the lock held: when it ends, and the calls
+        // made up to then.
         let ns = self.since.elapsed().as_nanos() as u64;
         let calls = KERNEL_CALLS.with(|c| c.get()).wrapping_sub(self.calls);
-        self.site.taken.fetch_add(1, Relaxed);
-        self.site.held_ns.fetch_add(ns, Relaxed);
-        self.site.held_max.fetch_max(ns, Relaxed);
-        self.site.kernel.fetch_add(u64::from(calls), Relaxed);
+        // SAFETY: dropped here once, never used after (`guard` is not read
+        // again, and `Owned` has no other drop of it).
+        unsafe { ManuallyDrop::drop(&mut self.guard) };
+        // Lock let go: now the table's row.
+        let site = self.site;
+        if !self.waited.is_zero() {
+            let w = self.waited.as_nanos() as u64;
+            site.wait_ns.fetch_add(w, Relaxed);
+            site.wait_max.fetch_max(w, Relaxed);
+        }
+        site.taken.fetch_add(1, Relaxed);
+        site.held_ns.fetch_add(ns, Relaxed);
+        site.held_max.fetch_max(ns, Relaxed);
+        site.kernel.fetch_add(u64::from(calls), Relaxed);
     }
 }
 

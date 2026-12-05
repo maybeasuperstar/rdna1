@@ -38,10 +38,20 @@
 //! checksum of each final range's title bytes at its first copy and each time
 //! a copy passes over it (once a frame per range); a difference is counted and
 //! said once per range. 0 differences over six minutes of scene is what
-//! passes ([`check`]).
+//! passes ([`check`]). It looks only where copies use final ranges, so it
+//! turns them on itself ([`on`]: `VICTORY_FINALS_CHECK=1` is `VICTORY_FINALS=1`
+//! too, in a build that has the check); and where it cannot look (no hooks, or
+//! a build without the check) the frame line says so ([`check_unmet`]).
+//!
+//! **Hooks that fail.** What a hook reads of the title's memory is read so as
+//! not to fault, and refused if it is not the layout it was written for;
+//! then, or if anything else says the title's statement cannot be trusted,
+//! [`hooks_failed`] switches final ranges off for the rest of the run (the
+//! registry is emptied, nothing is final, copies are as without hooks) and the
+//! frame line says why. The hooks go on running the title's functions.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock};
 
 #[cfg(feature = "diagnostics")]
@@ -82,9 +92,80 @@ fn alias(at: usize) -> Option<usize> {
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
-/// The hooks are in the title (`title_hooks`): ranges are kept from now on.
+/// Why the hooks were switched off, 0 while they were not.
+static FAILED: AtomicU8 = AtomicU8::new(0);
+static FAILED_SAID: AtomicBool = AtomicBool::new(false);
+
+/// Why a hook stopped trusting what it reads of the title's memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Failure {
+    /// A page of the resource map the title passed could not be read.
+    MapUnreadable = 1,
+    /// The map was read and is not the layout the hook knows.
+    MapLayout = 2,
+}
+
+const FAILURES: [&str; 2] = ["a page of a resource map the title passed was not readable", "a resource map the title passed is not the layout the hook knows"];
+
+/// The hooks are in the title (`title_hooks`): ranges are kept from now on
+/// (unless they failed before).
 pub fn hooks_installed(yes: bool) {
-    INSTALLED.store(yes, Relaxed);
+    INSTALLED.store(yes && FAILED.load(Relaxed) == 0, Relaxed);
+}
+
+/// A hook found the title's memory not as it knows it: no range is kept or
+/// used from now on, the registry is emptied and the frame line says why.
+/// Safe from a hook (it takes the registry, a leaf, and touches atomics; the
+/// log is left to the frame line). Returns whether this was the first failure.
+pub fn hooks_failed(why: Failure) -> bool {
+    let first = FAILED.compare_exchange(0, why as u8, Relaxed, Relaxed).is_ok();
+    // Before the registry is emptied: nothing new is made after it.
+    INSTALLED.store(false, Relaxed);
+    if first {
+        clear(&mut finals_mut());
+    }
+    first
+}
+
+/// Every range stops being final.
+fn clear(map: &mut BTreeMap<usize, Arc<Final>>) {
+    #[cfg(feature = "diagnostics")]
+    for f in map.values() {
+        check::ended(f);
+    }
+    map.clear();
+}
+
+/// Reads title memory at `at` into `dst`, failing instead of faulting: false
+/// if a page of it is not readable. For the hooks, which read what the
+/// title passes them.
+pub fn read_title(at: usize, dst: &mut [u8]) -> bool {
+    crate::host::read_into(at as *const u8, dst)
+}
+
+/// Whether `VICTORY_FINALS_CHECK=1` asks for the check, whether or not this
+/// build has it.
+fn check_asked() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| std::env::var_os("VICTORY_FINALS_CHECK").is_some_and(|v| v == "1"))
+}
+
+/// Why `VICTORY_FINALS_CHECK=1` checks nothing in this run, if it does not.
+fn check_unmet() -> Option<&'static str> {
+    if !check_asked() {
+        return None;
+    }
+    if !cfg!(feature = "diagnostics") {
+        return Some("this build has no check (a `diagnostics` build has it)");
+    }
+    if FAILED.load(Relaxed) != 0 {
+        return Some("the hooks were switched off");
+    }
+    if !installed() {
+        return Some("the hooks are not installed (VICTORY_HOOKS_FILE with a table for this build, three hooks and three globals)");
+    }
+    None
 }
 
 /// Whether a range has ever been final: the layer's writes are told of
@@ -122,7 +203,10 @@ pub(crate) fn on() -> bool {
         if let Some(bit) = crate::ab::bit("VICTORY_FINALS") {
             return Err(bit);
         }
-        Ok(std::env::var_os("VICTORY_FINALS").is_some_and(|v| v == "1"))
+        // The check looks only where copies use final ranges: asking for it
+        // is asking for them (in a build that has it; `check_unmet` says the
+        // rest).
+        Ok(std::env::var_os("VICTORY_FINALS").is_some_and(|v| v == "1") || (cfg!(feature = "diagnostics") && check_asked()))
     });
     match *asked {
         Ok(on) => on,
@@ -519,6 +603,20 @@ fn now() -> (usize, usize) {
 /// For the frame lines: per frame since the last. Nothing until a hook has
 /// been told of an event.
 pub(crate) fn line(frames: f64) {
+    // Said once each, whatever else the line has.
+    let failed = FAILED.load(Relaxed);
+    if failed != 0 && !FAILED_SAID.swap(true, Relaxed) {
+        tracing::warn!(
+            "title hooks switched off for the rest of the run: {}; no range is final from now on and copies are as without hooks (VICTORY_HOOKS_FILE)",
+            FAILURES[usize::from(failed) - 1]
+        );
+    }
+    static UNMET_SAID: AtomicBool = AtomicBool::new(false);
+    if let Some(why) = check_unmet()
+        && !UNMET_SAID.swap(true, Relaxed)
+    {
+        tracing::warn!("VICTORY_FINALS_CHECK=1 checks nothing in this run: {why}");
+    }
     let n: Vec<f64> = COUNT.iter().map(|c| c.swap(0, Relaxed) as f64).collect();
     if !installed() && n.iter().all(|&v| v == 0.0) {
         return;
@@ -569,6 +667,22 @@ mod tests {
 
     fn setup() {
         IN_TEST.set(true);
+    }
+
+    /// What a failed hook does to the registry (on a registry of its own:
+    /// the global one is shared with the tests running beside this).
+    #[test]
+    fn a_failed_hook_empties_the_registry() {
+        let mut map = BTreeMap::new();
+        for n in [20, 21, 22] {
+            let (start, end) = chunk(n);
+            map.insert(start, Arc::new(Final { start, end, generation: n as u64, origin: start }));
+        }
+        clear(&mut map);
+        assert!(map.is_empty());
+        // The failures are all said, and distinctly.
+        assert_eq!(FAILURES.len(), Failure::MapLayout as usize);
+        assert_ne!(FAILURES[Failure::MapUnreadable as usize - 1], FAILURES[Failure::MapLayout as usize - 1]);
     }
 
     #[test]
