@@ -295,6 +295,20 @@ fn report_process(now_ms: u64) {
         uptime_s = now_ms / 1000,
         "process memory (private commit, resident, page faults since the last line)"
     );
+    // The Phase 3 switches (`host/defer.rs`): with one asked for, a line of
+    // zeros says its path did not run (`VICTORY_WAIT_DEFER`: a wait left to the
+    // next submission and made by it; `VICTORY_SWEEP_NO_SETTLE`: sweeps made
+    // with the flights in the air).
+    let ([owed, made, waited_us, sweeps], asked) = crate::host::defer_counts();
+    if asked || owed + made + sweeps > 0 {
+        tracing::info!(
+            waits_left_to_the_next_submission = owed,
+            waits_made_by_the_next_submission = made,
+            ms_waited_by_them = format!("{:.1}", waited_us as f64 / 1000.0),
+            sweeps_without_a_settle = sweeps,
+            "phase 3 switches since the last line (VICTORY_WAIT_DEFER, VICTORY_SWEEP_NO_SETTLE)"
+        );
+    }
 }
 
 /// The pools of blocks of textures (the card's memory) and of their staging

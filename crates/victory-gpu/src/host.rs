@@ -2707,7 +2707,8 @@ fn late_exact() -> bool {
 /// (diagnostics; it reads the frame back at once). A frame that is saved
 /// or listed is presented the old way. Once every second and a half a
 /// submission settles the flights all the same, for the sweep that lets
-/// idle host objects go (it needs nothing in the air).
+/// idle host objects go (it needs nothing in the air; with
+/// `VICTORY_SWEEP_NO_SETTLE=1` it is not made: `host/defer.rs`).
 pub(crate) fn late_free_present() -> bool {
     late_stage() > 2
 }
@@ -4046,6 +4047,12 @@ pub(crate) mod budgets;
 pub(crate) mod awake;
 mod card_steps;
 mod close_report;
+mod defer;
+
+/// The Phase 3 switches' counters since the last call (`host/defer.rs`).
+pub(crate) fn defer_counts() -> ([u64; 4], bool) {
+    defer::take_counts()
+}
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 pub(crate) mod local;
@@ -5698,8 +5705,14 @@ impl Host {
         } else if sizes {
             self.settle(&mut submitted, WHY_READ);
         } else if most && relay_exact() {
-            // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < late_most());
+            if defer::wait_deferred() {
+                // The next submission waits for it, after preparing
+                // (`VICTORY_WAIT_DEFER`, `host/defer.rs`).
+                defer::owe();
+            } else {
+                // Until there are fewer, not until there are none.
+                relay_wait(WHY_MOST, |line| line.lists < late_most());
+            }
         } else if most {
             self.settle(&mut submitted, WHY_MOST);
         } else {
@@ -5978,6 +5991,8 @@ impl Host {
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
         if !late {
+            // (Everything is settled below: nothing is owed any more.)
+            defer::take();
             self.settle(&mut submitted, WHY_SYNC);
         } else if own.is_none()
             && let Some(why) = late_blocked(runs)
@@ -6027,14 +6042,24 @@ impl Host {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
-            // With the present sent ahead nothing else brings a moment
-            // with nothing in the air: one is made for the sweep.
-            self.settle(&mut submitted, WHY_SYNC);
-            if upcheck::on() {
-                upcheck::at_rest(self);
+            if defer::sweep_without_settle() {
+                // Phase 3 (`VICTORY_SWEEP_NO_SETTLE`): the sweep runs with the
+                // flights in the air (what it lets go of goes through
+                // `retire` or is named by no list: `host/defer.rs`), so the
+                // card is not left to drain every 1.5 s.
+                defer::swept();
+                sweep();
+                SWEPT.store(now_ms(), Ordering::Relaxed);
+            } else {
+                // With the present sent ahead nothing else brings a moment
+                // with nothing in the air: one is made for the sweep.
+                self.settle(&mut submitted, WHY_SYNC);
+                if upcheck::on() {
+                    upcheck::at_rest(self);
+                }
+                sweep();
+                SWEPT.store(now_ms(), Ordering::Relaxed);
             }
-            sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
         }
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
@@ -6197,6 +6222,16 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         split.part(15);
         let prepared = std::time::Instant::now();
+        // The wait for fewer lists in the air that the submission before this
+        // one left to it (`VICTORY_WAIT_DEFER`): made after the preparing, so
+        // that it ran while the card worked, and before this one is sent, so
+        // that the lists in the air stay under the limit as they did.
+        if late && defer::take() && relay_exact() {
+            stage.next("submit: waiting for lists in the air (left by the one before)");
+            let waiting = std::time::Instant::now();
+            relay_wait(WHY_MOST, |line| line.lists < late_most());
+            defer::made(waiting.elapsed());
+        }
         stage.next("submit: sending");
         // When it runs on the card, for the timeline.
         #[cfg(feature = "diagnostics")]

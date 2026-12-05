@@ -1525,6 +1525,17 @@ fn spin(there: impl Fn() -> bool) {
     if most == 0 {
         return;
     }
+    // Named in `VICTORY_AB`: the value above in the phases where it is on, 0
+    // (asleep at once) in the others, so that one run measures both.
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    {
+        static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_WIDE_SPIN"))
+            && !crate::ab::on(bit)
+        {
+            return;
+        }
+    }
     let began = std::time::Instant::now();
     while !there() && (began.elapsed().as_micros() as u64) < most {
         for _ in 0..16 {
