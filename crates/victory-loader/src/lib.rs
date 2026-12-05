@@ -26,6 +26,10 @@ mod console_insn;
 mod crash;
 pub mod detail;
 #[cfg(windows)]
+pub mod detour;
+#[cfg(windows)]
+pub mod hooks;
+#[cfg(windows)]
 pub mod descriptor_sites;
 pub mod frame_rate;
 pub mod prepare;
