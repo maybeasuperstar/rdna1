@@ -48,6 +48,8 @@ pub(crate) struct Shadow {
     /// a range holds in part cannot say so in `copied`. Locked inside
     /// `copied`'s lock.
     ranged: Mutex<[(usize, usize, u64); 2]>,
+    /// What the copy holds of the title's final ranges (`crate::finals`).
+    held: crate::finals::Held,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -3420,6 +3422,7 @@ impl Shadow {
             len,
             copied: Mutex::new(vec![0; pages as usize]),
             ranged: Mutex::default(),
+            held: Default::default(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             flights: Mutex::default(),
@@ -4283,6 +4286,11 @@ impl Shadow {
             crate::watch::classes::must_ask(class);
             return false;
         }
+        // Wholly in final ranges this copy holds: nothing to ask (`crate::finals`).
+        if crate::finals::on() && crate::finals::all_held(&self.held, from, to) {
+            crate::watch::classes::known(class, to - from);
+            return true;
+        }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
         if same {
@@ -4321,9 +4329,21 @@ impl Shadow {
     /// shader writes; counted by the kind of memory (`crate::watch::classes`).
     fn update_free(&self, from: usize, to: usize) -> usize {
         let began = std::time::Instant::now();
-        let copied = self.update_free_of(from, to);
+        let copied = self.update_final(from, to).unwrap_or_else(|| self.update_free_of(from, to));
         crate::watch::classes::refreshed(self.kind(from, to - from), to - from, copied, began.elapsed());
         copied
+    }
+
+    /// [`Shadow::update_free`] where the title's final ranges lie
+    /// (`crate::finals`): what is final is taken once per generation and
+    /// never asked about; the rest of the range as `update_free_of` does.
+    /// `None` (nothing done) if the switch is off or no final range meets it.
+    fn update_final(&self, from: usize, to: usize) -> Option<usize> {
+        if !crate::finals::on() || !crate::finals::touches(from, to) {
+            return None;
+        }
+        let (plain, copied) = crate::finals::refresh(&self.held, from, to, |a, b| self.copy(a, b))?;
+        Some(copied + plain.into_iter().map(|(a, b)| self.update_free_of(a, b)).sum::<usize>())
     }
 
     fn update_free_of(&self, from: usize, to: usize) -> usize {

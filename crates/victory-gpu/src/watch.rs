@@ -1214,6 +1214,7 @@ pub(crate) fn ask_once_end() {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    finals_written(at, len);
     // Renderer port #7: with no asking standing there is nothing to note,
     // which is seen shared. (Standing, its number moves: alone, as before.)
     if port_journal() && (len == 0 || !journal().kept) {
@@ -1950,6 +1951,7 @@ pub(crate) fn put_beside(block: usize, weight: u32, put: impl FnOnce(usize)) -> 
     let Some((page, shown)) = crate::inplace::beside_page(block * BLOCK) else {
         return Beside::Cannot;
     };
+    finals_written(block * BLOCK, BLOCK);
     put(page.wrapping_sub(block * BLOCK));
     count.fetch_add(weight, Relaxed);
     for view in shown.iter().filter(|&&view| view != 0) {
@@ -1972,6 +1974,7 @@ pub(crate) fn nothing_put(block: usize) -> bool {
 
 /// The title is about to write block by block around `at`: as by a fault.
 pub(crate) fn opened_for_writing(at: usize) {
+    finals_written(at, 1);
     open_faulted(at);
 }
 
@@ -2171,6 +2174,33 @@ pub(crate) fn look_at_holes() {
                     );
                 });
             }
+        }
+    }
+}
+
+/// Tells the final ranges (`crate::finals`) of our write into `[at, at + len)`
+/// and at every other address that shows the same pages.
+fn finals_written(at: usize, len: usize) {
+    if !crate::finals::armed() {
+        return;
+    }
+    crate::finals::written(at, len);
+    for (_, others) in elsewhere(at, len) {
+        for other in others {
+            crate::finals::written(other & !(BLOCK - 1), BLOCK);
+        }
+    }
+}
+
+/// [`finals_written`] for what shaders wrote put back into title memory.
+fn finals_copied_back(at: usize, len: usize) {
+    if !crate::finals::armed() {
+        return;
+    }
+    crate::finals::copied_back(at, len);
+    for (_, others) in elsewhere(at, len) {
+        for other in others {
+            crate::finals::copied_back(other & !(BLOCK - 1), BLOCK);
         }
     }
 }
@@ -2620,6 +2650,7 @@ impl std::hash::Hasher for PageHash {
 
 /// What shaders wrote is about to go into title memory at `[at, at + len)`.
 pub(crate) fn landing(at: usize, len: usize) {
+    finals_copied_back(at, len);
     {
         let frame = crate::frame::current();
         let (first, last) = (at / KERNEL_PAGE, (at + len.max(1) - 1) / KERNEL_PAGE);
@@ -2654,6 +2685,9 @@ pub(crate) fn landing(at: usize, len: usize) {
 /// Returns the note's number, and for each 64 KiB block noted the number of
 /// the block's last write before (0: none is known).
 pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, Vec<(usize, u64)>) {
+    for &(at, len) in spans {
+        finals_copied_back(at, len);
+    }
     let mut before = Vec::with_capacity(spans.len());
     let noted;
     // The same pages at other addresses: copies of the memory there have not
@@ -3285,6 +3319,7 @@ fn unguard(g: &Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    finals_written(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -3312,6 +3347,7 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    finals_written(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
         let mut g = guards_timed();
@@ -3395,6 +3431,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
+    finals_written(at, len);
     let mode = page_writes();
     let end = at.saturating_add(len);
     if pages {
@@ -3687,6 +3724,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    crate::finals::remapped(at, len);
     crate::vmem::remapped(at, len);
     crate::texback::remapped(at, len);
     open(&title_memory_changed(at, len), at, at.saturating_add(len));
@@ -3698,6 +3736,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    crate::finals::remapped(at, len);
     crate::vmem::remapped(at, len);
     crate::texback::remapped(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -3724,6 +3763,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    crate::finals::remapped(at, len);
     crate::vmem::freed(at, len);
     crate::wc::freed(at, len);
     if len != 0 {

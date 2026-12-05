@@ -12,9 +12,11 @@
 //! # comments and blank lines are left out
 //! build <blake3 of the original executable, hexadecimal; 16 digits or more>
 //! hook <name> <rva, hexadecimal> <the function's first bytes, hexadecimal> [rip <offset> <offset>..]
+//! global <name> <rva, hexadecimal>
 //! ```
 //!
-//! The `build` line gates the table: with another build, or none, nothing is
+//! A `global` is a variable of the title's that a hook reads (its address is
+//! `base + rva`, given in the [`Report`]). The `build` line gates the table: with another build, or none, nothing is
 //! installed. The first bytes are those the detour displaces (whole
 //! instructions, five or more; the offsets after `rip` say where a
 //! RIP-relative displacement lies in them, [`crate::detour::detour`]).
@@ -43,6 +45,7 @@ pub struct Spec {
 pub struct Table {
     pub build: Option<String>,
     pub hooks: Vec<Spec>,
+    pub globals: Vec<(String, usize)>,
     pub bad: usize,
 }
 
@@ -71,6 +74,13 @@ pub fn parse(text: &str) -> Table {
                 _ => false,
             },
             Some("hook") => hook_line(&mut table, words),
+            Some("global") => match (words.next(), words.next().map(|r| usize::from_str_radix(r.trim_start_matches("0x"), 16)), words.next()) {
+                (Some(name), Some(Ok(rva)), None) => {
+                    table.globals.push((name.to_string(), rva));
+                    true
+                }
+                _ => false,
+            },
             _ => false,
         };
         if !ok {
@@ -133,6 +143,8 @@ pub struct Report {
     pub outcomes: Vec<(&'static str, Outcome)>,
     /// The table's hooks no code of ours knows.
     pub unknown: Vec<String>,
+    /// The table's globals (name, address in the image at `base`), if it is for this build.
+    pub globals: Vec<(String, usize)>,
     /// Lines of the table that were not understood.
     pub bad: usize,
     /// Whether the table is for this build.
@@ -166,6 +178,9 @@ pub unsafe fn apply(text: &str, build: &str, base: usize, size: usize, known: &[
     report.unknown = table.hooks.iter().filter(|h| !known.iter().any(|k| k.name == h.name)).map(|h| h.name.clone()).collect();
     let build = build.to_ascii_lowercase();
     report.for_this_build = table.build.as_deref().is_some_and(|b| build.starts_with(b));
+    if report.for_this_build {
+        report.globals = table.globals.iter().map(|(name, rva)| (name.clone(), base + rva)).collect();
+    }
     let mut chosen: Vec<(&Known, &Spec)> = Vec::new();
     for k in known {
         let outcome = match table.hooks.iter().find(|h| h.name == k.name) {
@@ -259,14 +274,15 @@ mod tests {
     #[test]
     fn the_table_is_read_line_by_line() {
         let table = parse(
-            "# for one build\nbuild ABCDEF0123456789ab\nhook place 0x50f0 4157415641 rip\nhook place2 50f1 48 8d 05\nhook one 10 b805000000c3 rip 1\n\nhook x 1\nnonsense\nbuild short\n",
+            "# for one build\nbuild ABCDEF0123456789ab\nhook place 0x50f0 4157415641 rip\nhook place2 50f1 48 8d 05\nhook one 10 b805000000c3 rip 1\nglobal window_a 9e0\nglobal x\n\nhook x 1\nnonsense\nbuild short\n",
         );
         assert_eq!(table.build.as_deref(), Some("abcdef0123456789ab"));
         assert_eq!(table.hooks.len(), 2);
+        assert_eq!(table.globals, vec![("window_a".to_string(), 0x9e0)]);
         assert_eq!(table.hooks[0], Spec { name: "place".into(), rva: 0x50f0, displaced: vec![0x41, 0x57, 0x41, 0x56, 0x41], rip_relative: vec![] });
         assert_eq!(table.hooks[1].rip_relative, vec![1]);
-        // `hook place2 50f1 48 8d 05` (too short, and words), `hook x 1`, `nonsense`, a short build.
-        assert_eq!(table.bad, 4);
+        // `hook place2 50f1 48 8d 05` (too short, and words), `global x`, `hook x 1`, `nonsense`, a short build.
+        assert_eq!(table.bad, 5);
     }
 
     fn functions() -> (usize, usize) {
@@ -297,6 +313,12 @@ mod tests {
         let report = unsafe { apply(table, "00112233445566778899aabbccdd", base, size, &known()) };
         assert!(report.all_installed(), "{report:?}");
         assert_eq!(report.unknown, vec!["gamma".to_string()]);
+        assert!(report.globals.is_empty());
+        let (other, other_size) = functions();
+        let report = unsafe { apply("build 00112233445566778899\nglobal w 10\n", "00112233445566778899", other, other_size, &known()) };
+        assert_eq!(report.globals, vec![("w".to_string(), other + 0x10)]);
+        let report = unsafe { apply("build ffffffffffffffffffff\nglobal w 10\n", "00112233445566778899", other, other_size, &known()) };
+        assert!(report.globals.is_empty());
         let run = |at: usize| unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(u64) -> u64>(base + at)(0) };
         assert_eq!((run(0), run(0x40)), (77, 88));
         let original = unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(u64) -> u64>(ORIGINAL_A.load(Ordering::Acquire)) };

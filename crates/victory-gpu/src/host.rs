@@ -4014,6 +4014,7 @@ fn late_line(frames: f64) {
     crate::port_cbv::log(frames);
     crate::watch::port_guard_line(frames);
     crate::watch::classes::line(frames);
+    crate::finals::line(frames);
     crate::watch::batch::line(frames);
     crate::meters::line(frames);
     crate::port_journal::line(frames);
