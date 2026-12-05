@@ -2192,7 +2192,9 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
             let back = if scratch_pool() {
                 let limit = shared_pressure::scratch_spare_limit(
                     keep_freed(),
-                    crate::residency::limited_host_ram(),
+                    // A PC of 32 GiB or less keeps the idle chunks to SPARE_MOST (128 MiB, not
+                    // the 1 GiB of SPARE_KEPT) with no need of `VICTORY_RESIDENCY=1`: Phase 2.
+                    crate::residency::limited_host_ram() || crate::residency::small_host_ram(),
                     shared_pressure::active(),
                     SPARE_KEPT,
                     SPARE_MOST,
@@ -3677,6 +3679,19 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     blamed(why, us);
+}
+
+/// The size of a buffer the card's pieces are fetched into: `total` bytes in steps of 16 MiB,
+/// with 32 MiB at least.
+fn fetch_buffer_size(total: u64) -> u64 {
+    total.next_multiple_of(16 << 20).max(32 << 20)
+}
+
+/// Whether a fetch buffer of `held` bytes is no good for `total`: too small, or (Phase 2,
+/// §3.3) over 64 MiB and more than eight times what is asked, which the buffer only grew to
+/// and kept for the life of the process.
+fn fetch_buffer_wrong(held: u64, total: u64) -> bool {
+    held < total || (held > 64 << 20 && total < held / 8)
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -5185,8 +5200,8 @@ impl Host {
         let Some(f) = fetch.as_mut() else {
             fail(format_args!("no list, fence or event to fetch what shaders wrote to the card's memory (VICTORY_RELAY=1)"));
         };
-        if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
-            let size = total.next_multiple_of(16 << 20);
+        if f.buffer.as_ref().is_none_or(|b| fetch_buffer_wrong(b.2, total)) {
+            let size = fetch_buffer_size(total);
             f.buffer = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
         }
         let Some((buffer, data, _)) = f.buffer.clone() else {
@@ -5502,8 +5517,8 @@ impl Host {
         }
         let mut written = vec![0usize; plan.ranges.len()];
         if !pieces.is_empty() {
-            if work.fetched.as_ref().is_none_or(|f| f.2 < total) {
-                let size = total.next_multiple_of(16 << 20);
+            if work.fetched.as_ref().is_none_or(|f| fetch_buffer_wrong(f.2, total)) {
+                let size = fetch_buffer_size(total);
                 work.fetched = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
             }
             let Some((fetched, data, _)) = &work.fetched else {
@@ -11210,7 +11225,21 @@ mod trail {
 
 #[cfg(test)]
 mod spare {
-    use super::Spare;
+    use super::{Spare, fetch_buffer_size, fetch_buffer_wrong};
+
+    /// A fetch buffer is replaced when too small, or when it is a big one (over 64 MiB) that
+    /// the work no longer needs an eighth of; a small one is never shrunk.
+    #[test]
+    fn fetch_buffer_grows_and_shrinks_only_when_far_off() {
+        assert_eq!(fetch_buffer_size(1), 32 << 20);
+        assert_eq!(fetch_buffer_size(33 << 20), 48 << 20);
+        assert!(fetch_buffer_wrong(32 << 20, 40 << 20));
+        assert!(!fetch_buffer_wrong(32 << 20, 1 << 20));
+        assert!(!fetch_buffer_wrong(128 << 20, 100 << 20));
+        assert!(!fetch_buffer_wrong(128 << 20, 16 << 20));
+        assert!(fetch_buffer_wrong(128 << 20, 15 << 20));
+        assert!(!fetch_buffer_wrong(64 << 20, 1));
+    }
 
     /// Kept things come back by size, the last given first, and nothing is
     /// kept past the limit.

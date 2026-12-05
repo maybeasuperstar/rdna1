@@ -3863,7 +3863,8 @@ impl Shadow {
             // the snapshot's.)
             kept.0.clear();
         }
-        if let Some(bytes) = self.before.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let taken = self.before.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(bytes) = taken {
             give_back(bytes);
         }
     }

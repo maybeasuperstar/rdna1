@@ -125,8 +125,24 @@ fn kept() -> u64 {
     } else if super::shared_pressure::active() {
         64 << 20
     } else {
-        768 << 20
+        // 544 MiB were kept at 768 (Phase 2, §3.3). A submission sends 73-93 MB (run card-3):
+        // under that a buffer of that size would be freed and made anew at every
+        // submission, so the floor is two of them, not the design's 64-128 MiB.
+        // `VICTORY_SEND_KEEP_MB` sets it by hand.
+        static KEEP: OnceLock<u64> = OnceLock::new();
+        *KEEP.get_or_init(|| {
+            std::env::var("VICTORY_SEND_KEEP_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(192) << 20
+        })
     }
+}
+
+/// Granularity of a new send buffer: submissions send some tens of MiB that differ from frame
+/// to frame, and rounding to the next power of two wasted up to half of each.
+const MEMORY_STEP: u64 = 4 << 20;
+
+/// The size made for a send of `size` bytes.
+fn memory_size(size: u64) -> u64 {
+    size.max(8 << 20).next_multiple_of(MEMORY_STEP)
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -149,9 +165,8 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
             return Some(spare.swap_remove(i));
         }
     }
-    // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    // In steps of 4 MiB, so that the next of about this size finds it.
+    let size = memory_size(size);
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
@@ -357,5 +372,20 @@ impl Own {
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A send buffer is made in steps of 4 MiB (8 MiB at least), not in powers of two.
+    #[test]
+    fn send_memory_is_sized_in_steps_not_powers_of_two() {
+        assert_eq!(memory_size(1), 8 << 20);
+        assert_eq!(memory_size(8 << 20), 8 << 20);
+        assert_eq!(memory_size((8 << 20) + 1), 12 << 20);
+        assert_eq!(memory_size(93 << 20), 96 << 20);
+        assert_eq!(memory_size(130 << 20), 132 << 20);
     }
 }

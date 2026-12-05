@@ -121,6 +121,19 @@ pub(crate) fn limited_host_ram() -> bool {
     })
 }
 
+/// Whether the PC has 32 GiB of RAM or less, whatever `VICTORY_RESIDENCY` says: the caps of
+/// idle memory (spare upload buffers, staging) tighten on such a PC by default, as the title
+/// alone takes 16-18 GB of private commit and the rest is paged out (`#126`).
+/// `VICTORY_SMALL_RAM=0|1` decides it by hand.
+pub(crate) fn small_host_ram() -> bool {
+    static SMALL: OnceLock<bool> = OnceLock::new();
+    *SMALL.get_or_init(|| match std::env::var("VICTORY_SMALL_RAM").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB),
+    })
+}
+
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     if was {
         physical < 5 * GIB || commit < 6 * GIB

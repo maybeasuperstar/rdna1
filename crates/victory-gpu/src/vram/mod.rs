@@ -79,6 +79,7 @@ pub(crate) fn report(now_ms: u64) {
         return;
     }
     report_reads(now_ms);
+    report_process(now_ms);
     let sample = budget::sample();
     if sample.budget == 0 {
         return;
@@ -234,6 +235,21 @@ fn report_reads(now_ms: u64) {
 /// The process's private committed bytes, in MiB (the zone of `#126`: over 16 GB the maps and unmaps
 /// slow down by a factor of 100).
 fn process_private_mb() -> u64 {
+    process_memory().private_bytes >> 20
+}
+
+/// What the system says of this process's memory.
+#[derive(Default, Clone, Copy)]
+struct ProcessMemory {
+    /// Committed private bytes (`PagefileUsage`).
+    private_bytes: u64,
+    /// Resident bytes (`WorkingSetSize`).
+    working_set: u64,
+    /// Page faults since the process started, hard and soft.
+    page_faults: u64,
+}
+
+fn process_memory() -> ProcessMemory {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
@@ -241,12 +257,44 @@ fn process_private_mb() -> u64 {
         let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
         // SAFETY: our own process and a sized structure.
         unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-        (c.PagefileUsage as u64) >> 20
+        ProcessMemory {
+            private_bytes: c.PagefileUsage as u64,
+            working_set: c.WorkingSetSize as u64,
+            page_faults: u64::from(c.PageFaultCount),
+        }
     }
     #[cfg(not(windows))]
     {
-        0
+        ProcessMemory::default()
     }
+}
+
+/// The process's memory, every ten seconds with the ledger's and whatever the read tracking is
+/// (`VICTORY_READ_TRACK=0` in a run): private commit, working set, page faults in the interval
+/// (the soft ones too: a hard fault is a slice of them), and the card's shared (non-local) use.
+/// Phase 2 reads its result off this line from the boot on.
+fn report_process(now_ms: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static FAULTS: AtomicU64 = AtomicU64::new(0);
+    static AT_MS: AtomicU64 = AtomicU64::new(0);
+    let m = process_memory();
+    let before = FAULTS.swap(m.page_faults, Relaxed);
+    let at = AT_MS.swap(now_ms, Relaxed);
+    let (faults, seconds) = if at == 0 {
+        (m.page_faults, now_ms as f64 / 1000.0)
+    } else {
+        (m.page_faults.saturating_sub(before), now_ms.saturating_sub(at) as f64 / 1000.0)
+    };
+    tracing::info!(
+        process_private_mb = m.private_bytes >> 20,
+        working_set_mb = m.working_set >> 20,
+        page_faults_total = m.page_faults,
+        page_faults_interval = faults,
+        page_faults_per_s = format!("{:.0}", faults as f64 / seconds.max(0.001)),
+        non_local_used_mb = budget::sample().shared_used >> 20,
+        uptime_s = now_ms / 1000,
+        "process memory (private commit, resident, page faults since the last line)"
+    );
 }
 
 /// The pools of blocks of textures (the card's memory) and of their staging

@@ -58,12 +58,13 @@ const TEXTURE_KEPT: usize = 1;
 const STAGING_KEPT: usize = 2;
 /// The most blocks of staging buffers there are (the pool is asked for no
 /// more past it, and a staging buffer is made on its own as without the pool):
-/// 1 GiB, or `VICTORY_STAGING_POOL_MB`.
+/// 1 GiB, or 512 MiB on a PC of 32 GiB or less (Phase 2, §3.4: it is the PC's memory, and the
+/// title takes 16-18 GB of it), or `VICTORY_STAGING_POOL_MB`.
 fn staging_most() -> usize {
     static BLOCKS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *BLOCKS.get_or_init(|| {
         let mb = std::env::var("VICTORY_STAGING_POOL_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        (mb.unwrap_or(1024).max(STAGING_BLOCK >> 20) / (STAGING_BLOCK >> 20)) as usize
+        (mb.unwrap_or(if crate::residency::small_host_ram() { 512 } else { 1024 }).max(STAGING_BLOCK >> 20) / (STAGING_BLOCK >> 20)) as usize
     })
 }
 /// How many are kept now.
