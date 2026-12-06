@@ -8718,6 +8718,12 @@ pub(crate) fn ahead_of_writes() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_AHEAD").is_none_or(|v| v != "0") && wide_refresh() && crate::watch::light())
 }
 
+/// Whether the sweep runs behind flights without settling the card first
+/// (`VICTORY_SWEEP_NO_SETTLE`), for the boot line.
+pub(crate) fn sweep_no_settle_on() -> bool {
+    defer::sweep_without_settle()
+}
+
 /// Whether everything a submission refreshes is brought up to date in one go,
 /// on several threads, ahead of its steps (`VICTORY_REFRESH_FRONT=1`, and with
 /// `VICTORY_JOIN_PARTS`, which needs it; else in groups where the steps ask

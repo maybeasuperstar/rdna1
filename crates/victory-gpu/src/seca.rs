@@ -244,10 +244,13 @@ pub(crate) fn boot_line() {
     let list: Vec<String> = states.iter().map(|(name, v)| format!("{name} {}", on(*v))).collect();
     tracing::info!(
         "switches fixed for the whole run (read once, never toggled by VICTORY_AB): {}; VICTORY_REFRESH_FRONT {} (refresh_ahead {}); \
+         VICTORY_SWEEP_NO_SETTLE {}, VICTORY_LET_GO_FAST {} (resource::let_go_idle's short ways); \
          VICTORY_UNDER_FUSED {} (words_under {}, the compare of VICTORY_UPCOPY_CHECK {}: the fused compare-and-put runs only when the first is on, the second is on, and the third is off, and on a copy in the card's memory)",
         list.join(", "),
         on(crate::host::refresh_front()),
         on(crate::host::ahead_of_writes()),
+        on(crate::host::sweep_no_settle_on()),
+        on(crate::resource::let_go_fast()),
         on(crate::shadow::under_fused()),
         on(crate::host::words_under()),
         on(crate::host::upcheck::on()),

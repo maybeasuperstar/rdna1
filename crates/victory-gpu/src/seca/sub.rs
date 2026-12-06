@@ -50,6 +50,13 @@ names! {
     SweepLetTexture "texture::let_go_idle",
     SweepLetResource "resource::let_go_idle",
     SweepSettle "settle(WHY_SYNC) for the sweep",
+    // resource::let_go_idle's parts (VICTORY_LET_GO_FAST), timed whole: one look a sweep.
+    LetPrep "replaced + video memory + keep policy",
+    LetScan "scan of the textures + sort",
+    LetClean "clean_kept",
+    LetBlocks "pool blocks' idle count",
+    LetMain "main loop",
+    LetLow "low_batch + residency",
     // The batch's flushes (only the ones that had something to do are timed).
     FlushLoop "flush in the steps' loop (title_written)",
     FlushFinal "final flush",
@@ -103,6 +110,12 @@ names! {
     C, C_NAMES:
     SweepQuick "sweep returns at the 1 s clock",
     SweepNoSettle "sweeps behind flights without settling",
+    LetAll "textures the scan walked",
+    LetNoHost "of them used once with no host copy now (left out)",
+    LetAged "idle with a host copy (by_age)",
+    LetCleanSkipped "clean_kept skipped",
+    LetLooked "looked at in the main loop",
+    LetWent "host copies let go",
     Submits "submissions",
     FlushLoopTrivial "title_written with nothing to flush",
     FlushRefreshes "refreshes in the flushes",
@@ -399,6 +412,7 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     sweep_line(&a, frames);
+    let_line(&a, frames);
     flush_line(&a, frames);
     wide_line(&a, frames);
     steps_line(&a, frames);
@@ -432,6 +446,28 @@ fn sweep_line(a: &All, frames: f64) {
         full.ns / full.n.max(1.0) / 1e6,
         full.max / 1e6,
         a.runs(&[SweepResidency, SweepVideo, SweepShared, SweepTrim, SweepMeshTrim, SweepPoolRoom, SweepPipeTrim, SweepLetShadow, SweepLetTexture, SweepLetResource, SweepSettle]),
+    );
+}
+
+fn let_line(a: &All, frames: f64) {
+    use T::*;
+    let runs = a.t(LetScan);
+    if runs.n == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "resource::let_go_idle per frame (Pacote 2.0, the fix of the 2C run): {:.2} looks with a limit ({:.0} a second); per look: {}; \
+         per look, textures walked {:.0}, used once with no host copy now {:.0} (left out), idle with a host copy {:.0}, looked at in the main loop {:.0}, host copies let go {:.1}, clean_kept skipped {:.0} of {:.0}",
+        runs.n / frames,
+        runs.n,
+        a.runs(&[LetPrep, LetScan, LetClean, LetBlocks, LetMain, LetLow]),
+        a.c(C::LetAll) / runs.n,
+        a.c(C::LetNoHost) / runs.n,
+        a.c(C::LetAged) / runs.n,
+        a.c(C::LetLooked) / runs.n,
+        a.c(C::LetWent) / runs.n,
+        a.c(C::LetCleanSkipped),
+        runs.n,
     );
 }
 

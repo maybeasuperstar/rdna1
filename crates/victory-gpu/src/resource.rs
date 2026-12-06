@@ -1337,6 +1337,12 @@ struct Hosted {
     twin_tried: std::sync::atomic::AtomicBool,
     /// Its host copy was let go as idle once.
     gone: std::sync::atomic::AtomicBool,
+    /// The host copy is there now (`made` is `Some`): set where it is made and
+    /// cleared where it is taken, both under `made`'s lock, read without it.
+    /// Only a pre-filter: [`let_go_idle`] looks at a texture whose flag is
+    /// down no further (`gone` is no use for that: it is never cleared, and a
+    /// copy made again after it was let go is to be let go again).
+    has_host: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
     /// The lowest level a view asked for since it had no host copy
@@ -1540,6 +1546,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     crate::texture::unstage(this);
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
+    r.host.has_host.store(false, Relaxed);
     if let Some(old) = made.take() {
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
@@ -1817,6 +1824,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             KINDS[5].fetch_add(host.bytes, Relaxed);
         }
         KINDS[6].fetch_add(1, Relaxed);
+        r.host.has_host.store(true, Relaxed);
         *made = Some((std::sync::Arc::new(host), twin));
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
@@ -2192,12 +2200,15 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
 #[cfg(windows)]
 pub(crate) fn let_go_idle() {
+    use crate::seca::sub::{C, T, count, span};
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
+    let fast = let_go_fast();
+    let prep = span(T::LetPrep);
     // Copies replaced by ones with more levels, as any let go.
     {
         let mut replaced = REPLACED.lock().unwrap_or_else(|e| e.into_inner());
@@ -2231,6 +2242,7 @@ pub(crate) fn let_go_idle() {
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
+    drop(prep);
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -2240,15 +2252,29 @@ pub(crate) fn let_go_idle() {
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     if most != u64::MAX {
+        let scan = span(T::LetScan);
+        let mut no_host = 0u64;
         for &at in all.iter() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
+            // (A texture whose host copy is not there now has nothing to let
+            // go: it stayed here at every look, a play's tens of thousands of
+            // them, and each cost the lock of `HOST_WRITTEN` twice.)
+            if fast && used != 0 && !r.host.has_host.load(Relaxed) {
+                no_host += 1;
+                continue;
+            }
             if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
                 by_age.push((used & 0xffff_ffff, at));
             }
         }
         by_age.sort_unstable();
+        count(C::LetAll, all.len() as u64);
+        count(C::LetNoHost, no_host);
+        count(C::LetAged, by_age.len() as u64);
+        drop(scan);
+        let _clean = span(T::LetClean);
         low_cands = clean_kept(&by_age, idle_ms);
     }
     // With a limit and the pool of blocks on (the card is `Tight` or
@@ -2259,7 +2285,12 @@ pub(crate) fn let_go_idle() {
     // piece is free and none rests ([`RECYCLE_PIECES`] a look), and it is not
     // counted as a reduction ([`let_go_idle`] looked for what it could not
     // lower, every second, in run fase2a).
+    let blocks_span = span(T::LetBlocks);
     let in_blocks = most != u64::MAX && crate::pool::textures_on();
+    // The block of each host copy the loop below looked up, by the copy's
+    // texture (a copy made again since is another texture: its block is
+    // asked anew), for the main loop (`fast`).
+    let mut block_seen: std::collections::HashMap<usize, (usize, Option<usize>)> = std::collections::HashMap::new();
     const RECYCLE_PIECES: u32 = 64;
     let mut idle_in: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
     let held_in = if in_blocks { crate::pool::blocks_held() } else { Vec::new() };
@@ -2282,7 +2313,7 @@ pub(crate) fn let_go_idle() {
         for &(_, at) in &by_age {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
-            if crate::texture::host_wrote(at) {
+            if !fast && crate::texture::host_wrote(at) {
                 continue;
             }
             let Ok(made) = r.host.made.try_lock() else { continue };
@@ -2290,12 +2321,24 @@ pub(crate) fn let_go_idle() {
             if !crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES) {
                 continue;
             }
+            // (`fast`: after the cheap checks, with the lock of `made` held, the
+            // order `targets_census` takes them in; the last word on a copy is
+            // said again where it is let go.)
+            if fast && crate::texture::host_wrote(at) {
+                continue;
+            }
             if std::sync::Arc::strong_count(host) > 1 {
                 by_lists = (by_lists.0 + 1, by_lists.1 + host.bytes);
             } else if crate::host::references(&host.texture) > 1 {
                 by_slots = (by_slots.0 + 1, by_slots.1 + host.bytes);
-            } else if let Some(block) = crate::pool::block_of(&host.texture) {
-                *idle_in.entry(block).or_default() += 1;
+            } else {
+                let block = crate::pool::block_of(&host.texture);
+                if fast {
+                    block_seen.insert(at, (windows::core::Interface::as_raw(&host.texture) as usize, block));
+                }
+                if let Some(block) = block {
+                    *idle_in.entry(block).or_default() += 1;
+                }
             }
         }
         crate::vram::zombies::note_idle_but_held(by_lists, by_slots);
@@ -2329,6 +2372,18 @@ pub(crate) fn let_go_idle() {
         // Not `Tight` or `Critical` any more: the blocks take pieces again.
         crate::pool::drain_only(&[]);
     }
+    drop(blocks_span);
+    // The block of a host copy: as the loop above found it, if that copy is
+    // still the one asked about.
+    let block_for = |at: usize, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource| -> Option<usize> {
+        if fast
+            && let Some(&(raw, block)) = block_seen.get(&at)
+            && raw == windows::core::Interface::as_raw(texture) as usize
+        {
+            return block;
+        }
+        crate::pool::block_of(texture)
+    };
     // Without one, while textures are kept for minutes, a part of them at
     // each look, the next one at the next: a play has over 100,000
     // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before).
@@ -2346,6 +2401,7 @@ pub(crate) fn let_go_idle() {
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     let began = std::time::Instant::now();
+    let main = span(T::LetMain);
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
             break;
@@ -2359,7 +2415,13 @@ pub(crate) fn let_go_idle() {
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
+        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
+            continue;
+        }
+        // Not `fast`: the written ones first, as before. `fast`: only a copy
+        // that is there, and the written ones in the lock below, once it is
+        // clear that this one would go (the quotas are not spent on them).
+        if if fast { !r.host.has_host.load(Relaxed) } else { crate::texture::host_wrote(at) } {
             continue;
         }
         // Whether what goes counts toward the reduction `most` asks for.
@@ -2371,9 +2433,12 @@ pub(crate) fn let_go_idle() {
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
             });
+            if fast && idle && crate::texture::host_wrote(at) {
+                idle = false;
+            }
             if idle
                 && in_blocks
-                && let Some(block) = made.as_ref().and_then(|(host, _)| crate::pool::block_of(&host.texture))
+                && let Some(block) = made.as_ref().and_then(|(host, _)| block_for(at, &host.texture))
             {
                 let whole = idle_in.get(&block).copied().unwrap_or(0) >= held_in.get(block).copied().unwrap_or(u32::MAX);
                 if draining.contains(&block) {
@@ -2410,7 +2475,7 @@ pub(crate) fn let_go_idle() {
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
             went += 1;
-            crate::vram::kept::returned(at, host.bytes, crate::pool::block_of(&host.texture).is_some());
+            crate::vram::kept::returned(at, host.bytes, block_for(at, &host.texture).is_some());
             if lowers {
                 bytes += host.bytes;
             }
@@ -2420,6 +2485,9 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(host);
         }
     }
+    drop(main);
+    count(C::LetLooked, looked as u64);
+    count(C::LetWent, went);
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
@@ -2434,9 +2502,21 @@ pub(crate) fn let_go_idle() {
     }
     // The priorities: decided and resolved here (the table's lock is still held, as the
     // title texture's address is only good under it), told to the system after it is let go.
+    let _low = span(T::LetLow);
     let batch = low_batch(&all, &low_cands);
     drop(all);
     crate::vram::residency::set_many(&batch);
+}
+
+/// Whether [`let_go_idle`] takes the short ways (`VICTORY_LET_GO_FAST`; on
+/// unless `0`; read once, fixed for the run): the textures with no host copy
+/// are not looked at, [`clean_kept`] does not run when nothing reads what it
+/// finds, and the global locks (`HOST_WRITTEN`, the pool's pieces) are taken
+/// for what goes, not for every idle texture. What is let go is the same.
+#[cfg(windows)]
+pub(crate) fn let_go_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LET_GO_FAST").is_none_or(|v| v != "0"))
 }
 
 /// What [`crate::vram::low`] makes of this look: with `VICTORY_READ_LOW` on and the card
@@ -2511,6 +2591,24 @@ fn low_batch(
 fn clean_kept(by_age: &[(u64, usize)], idle_ms: u64) -> Vec<crate::vram::low::Cand> {
     use crate::vram::kept;
     const IDLE_FRAMES: u64 = 4;
+    // Nothing cleans (`clean` below), nothing counts what it would have
+    // cleaned, and `vram::low` neither plans nor has anything low to put back:
+    // the look would only fill the `kept` line of the memory report. One look
+    // in 64 still does, so that the line stays (its `looks` count falls 64 times).
+    if let_go_fast() {
+        static LOOKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let clean = (kept::on() || crate::vram::read_stage::clean_active())
+            && crate::vram::budget::state_now() == crate::vram::budget::VramState::Critical;
+        if !clean
+            && !crate::vram::read_stage::tracking()
+            && !crate::vram::low::enabled()
+            && !crate::vram::low::any_low()
+            && !LOOKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(64)
+        {
+            crate::seca::sub::count(crate::seca::sub::C::LetCleanSkipped, 1);
+            return Vec::new();
+        }
+    }
     let mut held: Vec<kept::Held> = Vec::new();
     let mut unindexed = kept::Tally::default();
     for &(_, at) in by_age {
@@ -3184,6 +3282,7 @@ fn hand_out_resource(
             refused: std::sync::atomic::AtomicBool::new(false),
             twin_tried: std::sync::atomic::AtomicBool::new(false),
             gone: std::sync::atomic::AtomicBool::new(false),
+            has_host: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
