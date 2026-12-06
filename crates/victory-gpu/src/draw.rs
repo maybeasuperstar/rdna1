@@ -520,6 +520,10 @@ struct MeshBatch {
     /// The command buffers the passes wrote, each once.
     commands: Vec<ID3D12Resource>,
     passes: Vec<BatchedPass>,
+    /// The passes reserve their output with an atomic add on the header's
+    /// counter, zeroed when the batch opened, and no UAV barrier stands
+    /// between them (`VICTORY_MESH_ATOMIC`, `crate::mesh_indirect::atomic_on`).
+    atomic: bool,
 }
 
 /// Indirect mesh passes batched and batches closed since the frame line
@@ -529,6 +533,18 @@ static MESH_BATCHED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 /// Indirect mesh passes batched and batches closed since the last call.
 pub(crate) fn take_mesh_batched() -> [u64; 2] {
     [0, 1].map(|i| MESH_BATCHED[i].swap(0, Ordering::Relaxed))
+}
+
+/// Of the batches opened in atomic mode (`VICTORY_MESH_ATOMIC`) since the
+/// frame line: the batches, their passes, and the UAV barriers between
+/// passes left out. Then the batches opened in atomic mode that could not
+/// have their counter zeroed by the list (no `WriteBufferImmediate`): they
+/// run as before.
+static MESH_ATOMIC: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// [`MESH_ATOMIC`] since the last call.
+pub(crate) fn take_mesh_atomic() -> [u64; 4] {
+    [0, 1, 2, 3].map(|i| MESH_ATOMIC[i].swap(0, Ordering::Relaxed))
 }
 
 /// `VICTORY_MESH_BATCH=<K>`: the most indirect mesh passes in one batch
@@ -709,6 +725,28 @@ fn uav_barrier(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
             }),
         },
     }
+}
+
+/// Zeroes the counter (the first word of the header at `header`) of the
+/// output buffer `data` with `WriteBufferImmediate`, as the budget's words
+/// are zeroed ([`crate::host::HostList`]'s `zero_card_budget`), leaving
+/// `data` in UNORDERED_ACCESS: from `from`, through COPY_DEST, with the
+/// transition back as the wait that puts the write before the batch's passes.
+/// False, nothing recorded, if the list cannot (it has no
+/// `ID3D12GraphicsCommandList2`): the batch then runs as before.
+fn zero_counter(list: &HostList, data: &ID3D12Resource, header: u64, from: D3D12_RESOURCE_STATES) -> bool {
+    let Ok(list2) = list.list.cast::<ID3D12GraphicsCommandList2>() else {
+        return false;
+    };
+    let zero = D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: header, Value: 0 };
+    // SAFETY: an open list and a live buffer, in `from`; the parameter is
+    // read during the call.
+    unsafe {
+        list.list.ResourceBarrier(&[transition(data, from, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        list2.WriteBufferImmediate(1, &zero, None);
+        list.list.ResourceBarrier(&[transition(data, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+    }
+    true
 }
 
 /// An experiment on mesh draws (`VICTORY_MESH_TEST`): 1 for `skip` (none
@@ -3882,6 +3920,18 @@ impl State {
         !joins
     }
 
+    /// The passes in the open batch (0 without one), for the count of what
+    /// ended it ([`crate::list::FlushWhy`]).
+    pub(crate) fn mesh_batch_passes(&self) -> usize {
+        self.mesh_batch.as_ref().map_or(0, |b| b.passes.len())
+    }
+
+    /// Whether the open batch has no room for another pass
+    /// ([`mesh_batch_limit`]).
+    pub(crate) fn mesh_batch_full(&self) -> bool {
+        self.mesh_batch_passes() >= mesh_batch_limit() as usize
+    }
+
     /// The open batch, given up unrecorded (the title's list is reset).
     pub(crate) fn drop_mesh_batch(&mut self) {
         self.mesh_batch = None;
@@ -4003,7 +4053,18 @@ impl State {
             None => {
                 let data = list.mesh_scratch(crate::mesh_indirect::bytes(), ScratchPool::Data)?;
                 list.keep(&data.buffer);
-                if data.first {
+                // Atomic mode: the counter is zeroed by the list itself
+                // (`WriteBufferImmediate`, as the budget words are), once,
+                // before the first pass; the pass then needs no `reset`
+                // and none stands between two passes.
+                let mut atomic = crate::mesh_indirect::atomic_on() && crate::mesh_indirect::atomic_fits(mesh_batch_limit());
+                if atomic {
+                    // SAFETY: the buffer is live; its GPU address names the header.
+                    let header = unsafe { data.buffer.GetGPUVirtualAddress() } + data.offset;
+                    atomic = zero_counter(list, &data.buffer, header, if data.first { common } else { uav });
+                    MESH_ATOMIC[if atomic { 0 } else { 3 }].fetch_add(1, Ordering::Relaxed);
+                }
+                if data.first && !atomic {
                     // SAFETY: an open list and a live buffer, in COMMON at
                     // its first use in the list.
                     unsafe { list.list.ResourceBarrier(&[transition(&data.buffer, common, uav)]) };
@@ -4013,6 +4074,7 @@ impl State {
                     data_offset: data.offset,
                     commands: Vec::new(),
                     passes: Vec::new(),
+                    atomic,
                 })
             }
         };
@@ -4039,7 +4101,13 @@ impl State {
             before.push(transition(&commands.buffer, common, uav));
         }
         if !batch.passes.is_empty() {
-            before.push(uav_barrier(&batch.data));
+            if batch.atomic {
+                // The passes add to the counter atomically: no wait for the
+                // one before (the commands of each are its own).
+                MESH_ATOMIC[2].fetch_add(1, Ordering::Relaxed);
+            } else {
+                before.push(uav_barrier(&batch.data));
+            }
         }
         if !before.is_empty() {
             // SAFETY: an open list and live buffers.
@@ -4053,6 +4121,7 @@ impl State {
             base,
             draws,
             batch.passes.is_empty(),
+            batch.atomic,
         );
         mesh_stage(list, "convert");
         phase!(
@@ -4072,6 +4141,9 @@ impl State {
             index: (!f.expanded).then(|| crate::mesh_indirect::index_view(base, &regions)),
         });
         MESH_BATCHED[0].fetch_add(1, Ordering::Relaxed);
+        if batch.atomic {
+            MESH_ATOMIC[1].fetch_add(1, Ordering::Relaxed);
+        }
         self.mesh_batch = Some(batch);
         Some(true)
     }
@@ -4149,6 +4221,7 @@ impl State {
             draws32,
             // Its own buffer: the stretches start after the header.
             true,
+            false,
         );
         let read =
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_INDEX_BUFFER;

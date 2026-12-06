@@ -172,6 +172,79 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     with_state_keep(this, f);
 }
 
+/// What ended a batch of indirect mesh passes (`crate::draw::MeshBatch`):
+/// the call of the title that came while it was open, counted by
+/// [`flush_mesh`] (instrumentation only: the batch ends as it always did).
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(crate) enum FlushWhy {
+    /// Any other call that records into the list (copies, barriers,
+    /// clears, descriptor writes, the list closing).
+    Other,
+    /// `OMSetRenderTargets` (`State::set_targets`).
+    Targets,
+    /// `RSSetViewports` or `RSSetScissorRects`.
+    ViewScissor,
+    /// `IASetPrimitiveTopology`.
+    Topology,
+    /// Blend factor, stencil reference, depth bounds.
+    StateOther,
+    /// A draw, a dispatch or a mesh dispatch of the title's.
+    Draw,
+    /// An indirect execution that is not a mesh pass that batches.
+    IndirectKind,
+    /// An indirect mesh pass that batches, but the batch had no room
+    /// (`mesh_batch_limit`).
+    IndirectFull,
+    /// The list cut at a wait or split in parts.
+    Cut,
+}
+
+/// The names of [`FlushWhy`], in order, for the frame line.
+#[cfg(windows)]
+pub(crate) const FLUSH_WHY_NAMES: [&str; 9] = [
+    "other",
+    "set_targets",
+    "viewport_scissor",
+    "topology",
+    "blend_stencil_bounds",
+    "draw_dispatch",
+    "indirect_other_kind",
+    "indirect_mesh_batch_full",
+    "list_cut",
+];
+
+#[cfg(windows)]
+thread_local! {
+    /// What the call being made is, for [`flush_mesh`] (set by
+    /// [`with_state_why`] and the few places that flush on their own; back
+    /// to `Other` once the flush has counted it or the call returns).
+    static FLUSH_WHY: std::cell::Cell<FlushWhy> = const { std::cell::Cell::new(FlushWhy::Other) };
+}
+
+/// Batches of indirect mesh passes ended since the frame line, by what ended
+/// them: how many, and how many passes they held ([`take_flushes`]).
+#[cfg(windows)]
+static FLUSHES: [[std::sync::atomic::AtomicU64; 2]; FLUSH_WHY_NAMES.len()] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; FLUSH_WHY_NAMES.len()];
+
+/// [`FLUSHES`] since the last call: per cause, the batches ended and the
+/// passes in them.
+#[cfg(windows)]
+pub(crate) fn take_flushes() -> [[u64; 2]; FLUSH_WHY_NAMES.len()] {
+    std::array::from_fn(|i| [0, 1].map(|j| FLUSHES[i][j].swap(0, std::sync::atomic::Ordering::Relaxed)))
+}
+
+/// [`with_state`] for a call whose cause is known to [`flush_mesh`] (the
+/// counter of batches ended by cause).
+#[cfg(windows)]
+pub(crate) fn with_state_why(this: This, why: FlushWhy, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    FLUSH_WHY.with(|w| w.set(why));
+    with_state(this, f);
+    FLUSH_WHY.with(|w| w.set(FlushWhy::Other));
+}
+
 /// [`with_state`] for a call that only changes what the title set and
 /// records nothing: an open batch of indirect mesh passes stays open.
 #[cfg(windows)]
@@ -252,9 +325,21 @@ pub(crate) fn flush_mesh(this: This) {
         list.mesh_open.store(false, Relaxed);
         return;
     };
+    let why = FLUSH_WHY.with(|w| w.replace(FlushWhy::Other));
+    let counted = |passes: usize| {
+        FLUSHES[why as usize][0].fetch_add(1, Relaxed);
+        FLUSHES[why as usize][1].fetch_add(passes as u64, Relaxed);
+    };
     match list.state.try_lock() {
-        Ok(mut state) => state.close_mesh_batch(current),
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().close_mesh_batch(current),
+        Ok(mut state) => {
+            counted(state.mesh_batch_passes());
+            state.close_mesh_batch(current)
+        }
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            let mut state = e.into_inner();
+            counted(state.mesh_batch_passes());
+            state.close_mesh_batch(current)
+        }
         Err(std::sync::TryLockError::WouldBlock) => {
             // The state is held up the stack: ended by a later call.
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -460,7 +545,9 @@ fn cut(this: This, wait: ValueWait) {
     if this.is_null() {
         return;
     }
+    FLUSH_WHY.with(|w| w.set(FlushWhy::Cut));
     flush_mesh(this);
+    FLUSH_WHY.with(|w| w.set(FlushWhy::Other));
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time and is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -517,7 +604,9 @@ pub(crate) fn part_here(
     if this.is_null() {
         return Err(extra);
     }
+    FLUSH_WHY.with(|w| w.set(FlushWhy::Cut));
     flush_mesh(this);
+    FLUSH_WHY.with(|w| w.set(FlushWhy::Other));
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time and is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -1739,7 +1828,7 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     count_dispatch(this);
     #[cfg(windows)]
-    with_state(this, |list, s| s.dispatch(list, x, y, z, flags));
+    with_state_why(this, FlushWhy::Draw, |list, s| s.dispatch(list, x, y, z, flags));
     #[cfg(not(windows))]
     let _ = (this, x, y, z, flags);
 }
@@ -1915,7 +2004,7 @@ extern "system" fn ignored_state(_: This) {}
 /// set on the host list at once. Without a host GPU these do nothing.
 #[cfg(windows)]
 mod state {
-    use super::{This, state_only, with_state};
+    use super::{FlushWhy, This, state_only, with_state_why};
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -1930,7 +2019,7 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
-        with_state(this, |list, s| s.set_topology(list, topology));
+        with_state_why(this, FlushWhy::Topology, |list, s| s.set_topology(list, topology));
     }
     pub(super) extern "system" fn viewports(
         this: This,
@@ -1939,22 +2028,22 @@ mod state {
     ) {
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
-        with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
+        with_state_why(this, FlushWhy::ViewScissor, |list, s| s.set_viewports(list, items(viewports, count)));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
-        with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
+        with_state_why(this, FlushWhy::ViewScissor, |list, s| s.set_scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
-        with_state(this, |list, s| {
+        with_state_why(this, FlushWhy::StateOther, |list, s| {
             // SAFETY: the title passes four floats or null.
             s.set_blend_factor(list, unsafe { factor.as_ref() })
         });
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
-        with_state(this, |list, s| s.set_stencil_ref(list, reference));
+        with_state_why(this, FlushWhy::StateOther, |list, s| s.set_stencil_ref(list, reference));
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
-        with_state(this, |list, s| s.set_depth_bounds(list, min, max));
+        with_state_why(this, FlushWhy::StateOther, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
         state_only(this, |s| s.set_heaps(items(heaps, count)));
@@ -2041,7 +2130,7 @@ mod state {
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state(this, |list, s| s.set_targets(list, &handles, depth));
+        with_state_why(this, FlushWhy::Targets, |list, s| s.set_targets(list, &handles, depth));
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -2051,13 +2140,13 @@ mod state {
         first_instance: u32,
     ) {
         super::count_draw(this);
-        with_state(this, |list, s| {
+        with_state_why(this, FlushWhy::Draw, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         super::count_dispatch(this);
-        with_state(this, |list, s| s.dispatch(list, x, y, z, 0));
+        with_state_why(this, FlushWhy::Draw, |list, s| s.dispatch(list, x, y, z, 0));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
@@ -2067,7 +2156,7 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state_why(this, FlushWhy::Draw, |list, s| s.dispatch_mesh(list, x));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -2085,7 +2174,7 @@ mod state {
             ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state_why(this, FlushWhy::Draw, |list, s| s.dispatch_mesh(list, x));
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -2096,7 +2185,7 @@ mod state {
         first_instance: u32,
     ) {
         super::count_draw(this);
-        with_state(this, |list, s| {
+        with_state_why(this, FlushWhy::Draw, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
     }
@@ -2190,12 +2279,16 @@ extern "system" fn execute_indirect(
         use std::sync::atomic::Ordering::Relaxed;
         // SAFETY: the title passes one of our lists (the state's lock is let
         // go before the batch is ended, which takes it).
-        if unsafe { (*this.cast::<List>()).mesh_open.load(Relaxed) }
-            && unsafe { (*this.cast::<List>()).state.lock() }
-                .unwrap_or_else(|e| e.into_inner())
-                .mesh_batch_blocks(kind)
-        {
+        let blocked = if unsafe { (*this.cast::<List>()).mesh_open.load(Relaxed) } {
+            let state = unsafe { (*this.cast::<List>()).state.lock() }.unwrap_or_else(|e| e.into_inner());
+            state.mesh_batch_blocks(kind).then(|| state.mesh_batch_full())
+        } else {
+            None
+        };
+        if let Some(full) = blocked {
+            FLUSH_WHY.with(|w| w.set(if full { FlushWhy::IndirectFull } else { FlushWhy::IndirectKind }));
             flush_mesh(this);
+            FLUSH_WHY.with(|w| w.set(FlushWhy::Other));
         }
         let mut open = false;
         with_state_keep(this, |list, s| {

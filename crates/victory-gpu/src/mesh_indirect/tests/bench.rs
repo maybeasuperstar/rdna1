@@ -317,7 +317,7 @@ fn bench_draw_signatures() {
                 for s in 0..n {
                     let d = data_gpu + s as u64 * SLOT;
                     let c = commands_gpu + s as u64 * command_slot;
-                    let constants = plan((1, 16, false), &layout, &regions, false, d, draws as u32, true);
+                    let constants = plan((1, 16, false), &layout, &regions, false, d, draws as u32, true, false);
                     record(
                         &list,
                         &convert,

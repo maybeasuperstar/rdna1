@@ -21,6 +21,16 @@
 //! The pass is HLSL compiled by the system's compiler, like the argument
 //! clamp ([`crate::indirect`]).
 //!
+//! Atomic mode (`VICTORY_MESH_ATOMIC=1`, [`atomic_on`], §4.2.1 of the phase
+//! 3 design): in a batch ([`crate::draw`]'s `MeshBatch`) a pass does not read
+//! the counter and store it back, which makes the passes of a batch run one
+//! after another with a UAV barrier between each; it reserves its stretch
+//! with one `InterlockedAdd` on `header[0]` (zeroed once, when the batch
+//! opens), so the passes of a batch may overlap on the card with no barrier
+//! between them. The order the stretches are given in is then the order the
+//! passes reach the add, not the title's: nothing reads it (every record
+//! names its own addresses).
+//!
 //! shortcut: the buffer holds [`bytes`] of output; records past it run
 //! empty (counted: the list's budget words, see [`record`]). The pass runs
 //! in one thread, so very long record lists cost.
@@ -52,6 +62,31 @@ pub(crate) fn bytes() -> u64 {
         mb << 20
     })
 }
+/// `VICTORY_MESH_ATOMIC=1`: the passes of a batch reserve their output with
+/// an atomic add on the header's counter and no UAV barrier stands between
+/// them (the counter is zeroed once, when the batch opens). 0 (default): as
+/// before, one pass after another. Read once: a switch changed in the middle
+/// of a run is not a measurement (alternating batching switches in a run
+/// showed black vehicles, so this one is not part of `VICTORY_AB`).
+pub(crate) fn atomic_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_MESH_ATOMIC").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("indirect mesh batches reserve their output atomically, no barrier between passes (VICTORY_MESH_ATOMIC=1)");
+        }
+        on
+    })
+}
+
+/// Whether the counter of a batch of up to `passes` passes cannot wrap its
+/// 32 bits: each pass adds at most [`bytes`] (a pass's `limit` is below it),
+/// and one more is read past the last. (With 64 MiB or more and 64 passes it
+/// can: the batch is then not atomic.)
+pub(crate) fn atomic_fits(passes: u32) -> bool {
+    bytes().saturating_mul(u64::from(passes) + 1) < 1 << 32
+}
+
 /// Bytes per compute command: three root UAV addresses, a dispatch, and
 /// padding to keep addresses 8-byte aligned.
 pub(crate) const COMPUTE_STRIDE: u32 = 40;
@@ -93,7 +128,8 @@ RWByteAddressBuffer commands : register(u0);
 // dispatch asked for, at 24 (word 6) the groups past `limit`, not drawn.
 RWByteAddressBuffer notes : register(u1);
 // The output buffer's header: at 0 the bytes of `area` used, at 4 where
-// this pass started.
+// this pass started (not written in atomic mode: passes overlap, and only
+// the counter at 0 is theirs).
 RWByteAddressBuffer header : register(u2);
 uint2 at(uint2 base, uint offset) {
     uint lo = base.x + offset;
@@ -103,16 +139,39 @@ uint2 at(uint2 base, uint offset) {
 [numthreads(1, 1, 1)]
 void main() {
     uint n = counted != 0 ? min(count.Load(0), records) : records;
-    // Bytes of `area` so far: where the next record's output starts.
-    uint used = reset != 0 ? 0u : header.Load(0);
-    uint start = used;
     uint per_group = max(vertex_bytes + primitives * 12 + prim_bytes, 1u);
+    // Bytes of `area` so far: where the next record's output starts, and
+    // where this pass's output ends at most (`limit`, or, in atomic mode,
+    // what it reserved).
+    uint used;
+    uint start;
+    uint stop = limit;
+    if ((pad0 & 1u) != 0) {
+        // Atomic mode (bit 0 of pad0): the bytes the records that fit one
+        // by one ask for (at most `limit`), taken from the counter at once.
+        uint cap = limit / per_group;
+        uint want = 0;
+        for (uint j = 0; j < records; j++) {
+            uint h = j < n ? args.Load(j * stride) : 0u;
+            if (h <= cap) {
+                want = min(want + h * per_group, limit);
+            }
+        }
+        uint taken;
+        header.InterlockedAdd(0, want, taken);
+        start = taken;
+        used = min(taken, limit);
+        stop = min(limit, taken + want);
+    } else {
+        used = reset != 0 ? 0u : header.Load(0);
+        start = used;
+    }
     uint asked = 0;
     uint dropped = 0;
     for (uint i = 0; i < records; i++) {
         uint g = i < n ? args.Load(i * stride) : 0u;
         asked += g;
-        uint left = limit > used ? limit - used : 0u;
+        uint left = stop > used ? stop - used : 0u;
         if (g > left / per_group) {
             dropped += g;
             g = 0;
@@ -145,7 +204,9 @@ void main() {
         }
         used += g * per_group;
     }
-    header.Store2(0, uint2(used, start));
+    if ((pad0 & 1u) == 0) {
+        header.Store2(0, uint2(used, start));
+    }
     if (noted != 0) {
         uint was;
         notes.InterlockedMax(20, asked, was);
@@ -341,7 +402,9 @@ fn regions_in(layout: &victory_shader::emit::MeshLayout, bytes: u64) -> Regions 
 
 /// The pass's root constants (see `SOURCE`'s `Plan`): its output's records
 /// go after the header of the buffer at `data`, from the start (`reset`) or
-/// after the passes before it in that buffer.
+/// after the passes before it in that buffer; with `atomic` (batches only,
+/// [`atomic_on`]) its stretch is taken from the counter with one atomic add,
+/// the counter having been zeroed before the batch.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan(
     (records, stride, counted): (u32, u32, bool),
@@ -351,6 +414,7 @@ pub(crate) fn plan(
     data: u64,
     draws: u32,
     reset: bool,
+    atomic: bool,
 ) -> [u32; 16] {
     let [v, _, p] = layout.bytes(1);
     let area = data + HEADER;
@@ -366,7 +430,9 @@ pub(crate) fn plan(
         area as u32,
         (area >> 32) as u32,
         u32::from(reset),
-        0,
+        // pad0, bit 0: atomic mode (`reset` is then ignored: the counter
+        // was zeroed before the batch's first pass).
+        u32::from(atomic),
         0,
         0,
         draws,

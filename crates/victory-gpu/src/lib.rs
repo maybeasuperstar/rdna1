@@ -130,6 +130,8 @@ pub mod finals;
 #[cfg(windows)]
 mod meters;
 #[cfg(windows)]
+mod seca;
+#[cfg(windows)]
 mod watch;
 #[cfg(windows)]
 mod wc;

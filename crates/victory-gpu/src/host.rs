@@ -791,6 +791,7 @@ fn working(on: bool) -> bool {
     if since != 0 {
         WORKING[0].fetch_add(now.saturating_sub(since), Ordering::Relaxed);
     }
+    crate::seca::working(on);
     since != 0
 }
 
@@ -812,7 +813,7 @@ struct CardClock {
     fence: ID3D12Fence,
     /// Signals sent so far; and, while the card has reached the last of
     /// them, since when and what [`worked`] said then.
-    state: Mutex<(u64, Option<(std::time::Instant, u64)>)>,
+    state: Mutex<(u64, Option<(std::time::Instant, u64, crate::seca::Snap)>)>,
     sent: std::sync::Condvar,
 }
 
@@ -846,7 +847,7 @@ fn card_clock_watch(clock: &'static CardClock) {
         seen = target;
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.0 == target && state.1.is_none() {
-            state.1 = Some((std::time::Instant::now(), worked()));
+            state.1 = Some((std::time::Instant::now(), worked(), crate::seca::snap()));
         }
     }
 }
@@ -855,6 +856,7 @@ fn card_clock_watch(clock: &'static CardClock) {
 /// frame's time.
 fn card_clock_line(frames: f64, ms: f64) {
     let [idle, behind, stood] = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+    crate::seca::line(frames, behind);
     tracing::info!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
          {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
@@ -3658,6 +3660,9 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_STATS[1].fetch_add(1, Ordering::Relaxed);
     LATE_STATS[why].fetch_add(1, Ordering::Relaxed);
     let was_working = working(false);
+    if why == WHY_MOST {
+        crate::seca::parking(true);
+    }
     let waiting = std::time::Instant::now();
     let _waiting = crate::timeline::span(match why {
         WHY_SYNC => "waiting for landings: everything (a present, the sweep)",
@@ -3672,6 +3677,9 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
     }
     drop(line);
+    if why == WHY_MOST {
+        crate::seca::parking(false);
+    }
     stood(waiting);
     working(was_working);
     let us = waiting.elapsed().as_micros() as u64;
@@ -4621,9 +4629,10 @@ impl Host {
         state.0 += 1;
         // SAFETY: our queue and the clock's fence.
         let _ = unsafe { self.queue.Signal(&clock.fence, state.0) };
-        if let Some((since, worked_then)) = state.1.take() {
+        if let Some((since, worked_then, snap)) = state.1.take() {
             CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
             CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
+            crate::seca::idle_ended(&snap);
         }
         drop(state);
         clock.sent.notify_one();
@@ -5449,6 +5458,7 @@ impl Host {
         self.log_messages();
         crate::land::spent(crate::land::stat::REST, telling);
         RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
+        crate::seca::landing(landing.elapsed().as_micros() as u64);
         {
             let mut line = line();
             let Line {
@@ -5826,9 +5836,15 @@ impl Host {
                     match self.fence.SetEventOnCompletion(*submitted, self.event) {
                         Ok(()) => {
                             working(false);
+                            if why == WHY_MOST {
+                                crate::seca::parking(true);
+                            }
                             #[cfg(feature = "diagnostics")]
                             let _card = crate::timeline::card_wait(Some(*submitted));
                             WaitForSingleObject(self.event, INFINITE);
+                            if why == WHY_MOST {
+                                crate::seca::parking(false);
+                            }
                             stood(waiting);
                             working(true);
                         }
@@ -5980,12 +5996,13 @@ impl Host {
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let was_working = working(true);
+        crate::seca::enter(crate::seca::Stage::Lock);
         submitting(1, runs.len());
         #[cfg(feature = "diagnostics")]
         let ahead = Split::begin();
         #[cfg(feature = "diagnostics")]
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        stage.next("submit: steps given to the card");
+        stage.next("submit: steps given to the card"); crate::seca::enter(crate::seca::Stage::Lock);
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
@@ -5993,7 +6010,7 @@ impl Host {
         let own = if late { self.card_steps(runs) } else { None };
         #[cfg(feature = "diagnostics")]
         ahead.part(12);
-        stage.next("submit: waiting for flights it reads from");
+        stage.next("submit: waiting for flights it reads from"); crate::seca::enter(crate::seca::Stage::Flights);
         if !late {
             // (Everything is settled below: nothing is owed any more.)
             defer::take();
@@ -6017,6 +6034,7 @@ impl Host {
         // command lists that index those slots are submitted.
         // Renderer port #7 (from renderer patch #4): the round asked for when
         // the title submitted it, if that is known (`crate::port_journal`).
+        crate::seca::enter(crate::seca::Stage::Heaps);
         let heaps_on = crate::port_journal::on();
         let heaps_synced = match crate::port_journal::needed() {
             0 => crate::descriptor::begin_sync_heaps(),
@@ -6032,7 +6050,7 @@ impl Host {
             None => runs,
         };
         let parts: Vec<usize> = parts.iter().map(|&n| n + usize::from(own.is_some())).collect();
-        stage.next("submit: the sweep");
+        stage.next("submit: the sweep"); crate::seca::enter(crate::seca::Stage::Sweep);
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
         // of is named by no list, and nothing runs now (behind flights the
@@ -6066,7 +6084,7 @@ impl Host {
             }
         }
         let behind = late && flying();
-        stage.next("submit: gathering what to ask about");
+        stage.next("submit: gathering what to ask about"); crate::seca::enter(crate::seca::Stage::Gather);
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
@@ -6118,11 +6136,11 @@ impl Host {
             ranges.append(&mut exact);
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
-            stage.next("submit: asking the write watch");
+            stage.next("submit: asking the write watch"); crate::seca::enter(crate::seca::Stage::Gather);
             crate::watch::ask_once(&ranges);
             #[cfg(feature = "diagnostics")]
             split.part(0);
-            stage.next("submit: title bytes under flights' writes");
+            stage.next("submit: title bytes under flights' writes"); crate::seca::enter(crate::seca::Stage::Gather);
             // Behind flights: the title wrote memory that a flight's shaders
             // may write too, and this submission refreshes it. The flights
             // are settled, and the asking made again: the copy-back wrote
@@ -6148,13 +6166,13 @@ impl Host {
         split.part(1);
         // What flights in the air may write.
         let air = line().written.clone();
-        stage.next("submit: refreshes ahead of writes");
+        stage.next("submit: refreshes ahead of writes"); crate::seca::enter(crate::seca::Stage::Ahead);
         if refresh_front() {
             batch.refresh_front(runs, &parts);
         } else if ahead_of_writes() {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
-        stage.next("submit: the lists' steps");
+        stage.next("submit: the lists' steps"); crate::seca::enter(crate::seca::Stage::Steps);
         #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
         for (_run, list) in runs.iter().enumerate() {
             let uploads = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
@@ -6179,12 +6197,12 @@ impl Host {
             lists.push(list.list.runnable());
         }
         batch.fill();
-        stage.next("submit: the last refreshes");
+        stage.next("submit: the last refreshes"); crate::seca::enter(crate::seca::Stage::Last);
         batch.flush();
         crate::watch::ask_once_end();
         #[cfg(feature = "diagnostics")]
         split.part(2);
-        stage.next("submit: snapshots");
+        stage.next("submit: snapshots"); crate::seca::enter(crate::seca::Stage::Snapshots);
         // The snapshots of the ranges shaders may write, if they were left
         // for now (`crate::shadow::wide_back`): the refreshes are done, the
         // lists have not gone to the card.
@@ -6197,7 +6215,7 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         split.part(3);
-        stage.next("submit: copies in the card's memory");
+        stage.next("submit: copies in the card's memory"); crate::seca::enter(crate::seca::Stage::CardCopies);
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists, and a compare of what the shaders may
         // write follows them in the same submission.
@@ -6227,7 +6245,7 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         split.part(4);
-        stage.next("submit: waiting for the heaps' records");
+        stage.next("submit: waiting for the heaps' records"); crate::seca::enter(crate::seca::Stage::HeapsWait);
         let heaps_began = std::time::Instant::now();
         drop(heaps_synced);
         crate::port_journal::heaps_waited(heaps_began.elapsed().as_nanos() as u64, heaps_on);
@@ -6242,12 +6260,12 @@ impl Host {
         // that it ran while the card worked, and before this one is sent, so
         // that the lists in the air stay under the limit as they did.
         if late && defer::take() && relay_exact() {
-            stage.next("submit: waiting for lists in the air (left by the one before)");
+            stage.next("submit: waiting for lists in the air (left by the one before)"); crate::seca::enter(crate::seca::Stage::HeapsWait);
             let waiting = std::time::Instant::now();
             relay_wait(WHY_MOST, |line| line.lists < late_most());
             defer::made(waiting.elapsed());
         }
-        stage.next("submit: sending");
+        stage.next("submit: sending"); crate::seca::enter(crate::seca::Stage::Send);
         // When it runs on the card, for the timeline.
         #[cfg(feature = "diagnostics")]
         let stamp = stamps::take();
@@ -6284,7 +6302,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
             self.card_sent();
-            stage.next("submit: noting what is in the air");
+            stage.next("submit: noting what is in the air"); crate::seca::enter(crate::seca::Stage::Send);
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
@@ -6308,6 +6326,7 @@ impl Host {
                 texture_back_ranges,
                 writes,
             };
+            crate::seca::enter(crate::seca::Stage::Outside);
             working(was_working);
             return Some((submitted, sent));
         }
@@ -6422,7 +6441,7 @@ impl Host {
             ));
         }
         submitting(3, runs.len());
-        stage.next("submit: copying back");
+        stage.next("submit: copying back"); crate::seca::enter(crate::seca::Stage::Back);
         // What shaders wrote goes back before the bottom-of-pipe writes,
         // which tell the title the GPU is done; each range once per
         // submission, however many dispatches declared it (the world's
@@ -6470,6 +6489,7 @@ impl Host {
         if relay() {
             crate::shadow::relay_fetched(*QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
         }
+        crate::seca::enter(crate::seca::Stage::Outside);
         working(was_working);
         None
     }

@@ -134,6 +134,19 @@ fn run(
     passes: &[(u64, [u32; 16])],
     out_dwords: usize,
 ) -> Out {
+    run_with(device, args, count, passes, out_dwords, true)
+}
+
+/// [`run`], with a UAV barrier between two passes only if `barriers` (the
+/// atomic mode needs none).
+fn run_with(
+    device: &ID3D12Device,
+    args: &[u32],
+    count: Option<u32>,
+    passes: &[(u64, [u32; 16])],
+    out_dwords: usize,
+    barriers: bool,
+) -> Out {
     let c = make(device).expect("the pass compiles and the device takes it");
     let mut input = args.to_vec();
     let count_at = input.len() * 4;
@@ -188,7 +201,7 @@ fn run(
         let base = data.GetGPUVirtualAddress();
         let at = out.GetGPUVirtualAddress();
         for (k, (offset, constants)) in passes.iter().enumerate() {
-            if k > 0 {
+            if k > 0 && barriers {
                 // The next pass reads the counter this one wrote.
                 list.ResourceBarrier(&[uav_barrier(&out)]);
             }
@@ -346,6 +359,7 @@ fn check_in(expanded: bool, count: Option<u32>, capacity: Option<u64>) {
         data,
         draws,
         true,
+        false,
     );
     let out = run(&device, &ARGS, count, &[(0, constants)], out_dwords);
     let n = count.unwrap_or(records) as usize;
@@ -397,7 +411,7 @@ fn passes_share_a_buffer_by_the_counter() {
         let per_pass = u64::from(draws + records * draw_stride(expanded)).next_multiple_of(256);
         let passes: Vec<_> = (0..3u64)
             .map(|k| {
-                let constants = plan((records, 16, false), &layout, &regions, expanded, data, draws, k == 0);
+                let constants = plan((records, 16, false), &layout, &regions, expanded, data, draws, k == 0, false);
                 (k * per_pass, constants)
             })
             .collect();
@@ -417,6 +431,71 @@ fn passes_share_a_buffer_by_the_counter() {
         // Written of the drop rule's own words: what fits is the room left
         // in whole groups, as when each pass had a buffer of its own.
         assert_eq!(start, 16 * regions.per_group);
+    }
+}
+
+/// Atomic mode (`VICTORY_MESH_ATOMIC`): the three passes of
+/// [`passes_share_a_buffer_by_the_counter`], with no barrier between them and
+/// no `reset` (the buffer starts zeroed, as the batch's counter is by
+/// `WriteBufferImmediate`). On WARP the passes run in the order recorded, so
+/// the stretches come out as before; on a card they may overlap, so what is
+/// asserted of the stretches is only what holds in any order: none overlaps
+/// another's, none starts past the room, and the counter holds the bytes
+/// the passes reserved. Passes of records that fit never lose a group.
+#[test]
+fn atomic_passes_share_a_buffer_without_barriers() {
+    let Some(device) = device() else {
+        eprintln!("no D3D12 device; skipped");
+        return;
+    };
+    for expanded in [false, true] {
+        let layout = layout(if expanded { 4 } else { 0 });
+        let regions = regions_for(&layout, Some(16));
+        let data = 0x3_0000_0000u64;
+        let records = 3;
+        let draws = records * COMPUTE_STRIDE;
+        let per_pass = u64::from(draws + records * draw_stride(expanded)).next_multiple_of(256);
+        let passes: Vec<_> = (0..3u64)
+            .map(|k| {
+                let constants = plan((records, 16, false), &layout, &regions, expanded, data, draws, false, true);
+                (k * per_pass, constants)
+            })
+            .collect();
+        let out = run_with(&device, &ARGS, None, &passes, (3 * per_pass / 4) as usize, false);
+        let address = |w: &[u32]| u64::from(w[0]) | u64::from(w[1]) << 32;
+        let mut spans: Vec<(u64, u64)> = Vec::new();
+        let mut drops = 0;
+        let mut drawn = 0;
+        for (k, (offset, _)) in passes.iter().enumerate() {
+            let at = (offset / 4) as usize;
+            for (i, &asked) in GROUPS.iter().enumerate() {
+                let c = &out.words[at + i * 10..at + i * 10 + 10];
+                let g = u64::from(c[6]);
+                assert!(g == asked || g == 0, "pass {k} record {i}: {g} groups of {asked}");
+                if g == 0 && asked > 0 {
+                    drops += asked;
+                }
+                if g > 0 {
+                    let first = address(&c[0..2]) - (data + HEADER);
+                    assert!(first + g * regions.per_group <= regions.limit, "pass {k} record {i} past the room");
+                    spans.push((first, first + g * regions.per_group));
+                    drawn += g;
+                }
+            }
+        }
+        spans.sort_unstable();
+        assert!(spans.windows(2).all(|w| w[0].1 <= w[1].0), "stretches overlap: {spans:?}");
+        // Room for 16 groups; three passes ask 7 each.
+        assert_eq!(drawn + drops, 21);
+        assert!(drawn <= 16);
+        // The counter holds what the passes reserved (the whole of each
+        // pass's records that fit one by one: 7 groups, bytes).
+        assert_eq!(u64::from(out.header[0]), 21 * regions.per_group);
+        // Word 1 is not written in atomic mode.
+        assert_eq!(out.header[1], 0);
+        // On WARP, in order: the first two passes fit (14 groups), the third
+        // gets 2 of its 7 (the 5-group record is past the room).
+        assert_eq!(drops, 5, "the third pass's last record");
     }
 }
 
@@ -487,7 +566,7 @@ fn check_live(count: Option<u32>, capacity: Option<u64>) {
         ]);
         let base = data.GetGPUVirtualAddress();
         let at = out.GetGPUVirtualAddress();
-        let constants = plan((records, 16, count.is_some()), &layout, &regions, false, at, records * COMPUTE_STRIDE, true);
+        let constants = plan((records, 16, count.is_some()), &layout, &regions, false, at, records * COMPUTE_STRIDE, true, false);
         record_live(&list, &c, &constants, base, count.map(|_| base + count_at as u64), at, at + notes_at);
         list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
         list.CopyResource(&readback, &out);
@@ -749,7 +828,7 @@ float4 main(uint id : SV_VertexID) : SV_Position {{
         ]);
         // The pass, as `draw.rs` records it: its own buffer, from the start.
         let base = data.GetGPUVirtualAddress();
-        let constants = plan((records, 16, false), &layout, &regions, expanded, base, draws, true);
+        let constants = plan((records, 16, false), &layout, &regions, expanded, base, draws, true, false);
         let commands_gpu = commands.GetGPUVirtualAddress();
         record(&list, &c, &constants, input.GetGPUVirtualAddress(), None, commands_gpu, None, base);
         list.ResourceBarrier(&[
@@ -1051,7 +1130,7 @@ void main() {{
             if k > 0 {
                 a.ResourceBarrier(&[uav_barrier(&data)]);
             }
-            let constants = plan((1, 16, false), &layout, &regions, expanded, base, draws, k == 0);
+            let constants = plan((1, 16, false), &layout, &regions, expanded, base, draws, k == 0, false);
             record(
                 &a,
                 &c,
