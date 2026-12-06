@@ -2465,6 +2465,7 @@ pub(crate) fn let_go_idle() {
                 // state of the texture let go (it says "uploaded").
                 crate::texture::unstage(at as This);
                 r.host.wanted.store(u32::MAX, Relaxed);
+                r.host.has_host.store(false, Relaxed);
                 made.take()
             } else {
                 None
