@@ -277,13 +277,16 @@ pub(crate) fn mesh_between(data: &ID3D12Resource) -> D3D12_BUFFER_BARRIER {
     buffer(data, (CS, CS), (UAV, UAV))
 }
 
-/// The converts' writes before the executions: the commands (read as
-/// arguments by the CP, then by the dispatches they launch) and the header
-/// of `data` (the dispatches write after it).
+/// The converts' writes before the executions: the commands, read as
+/// arguments by the CP (the dispatches they launch read none of them: only
+/// the converts bind `commands`). The sync after is EXECUTE_INDIRECT alone:
+/// the Debug Layer refuses (id 1331) a sync bit no access bit goes with, and
+/// COMPUTE_SHADING has none with INDIRECT_ARGUMENT. The header of `data`,
+/// which the dispatches write after it, is [`mesh_between`]'s.
 pub(crate) fn mesh_to_arguments(commands: &ID3D12Resource) -> D3D12_BUFFER_BARRIER {
     buffer(
         commands,
-        (CS, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT | CS),
+        (CS, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT),
         (UAV, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT),
     )
 }
@@ -301,14 +304,16 @@ pub(crate) fn mesh_data_to_draw(data: &ID3D12Resource) -> D3D12_BUFFER_BARRIER {
 
 /// Back to unordered access, for the next batch's converts: after the draws'
 /// vertex stage and index input have read `data`, and after the executions
-/// have read `commands`. What may come next is a pass of ours (compute) or a
-/// copy; the pixel stage of the draws is not waited for.
+/// have read `commands`. What comes next is a pass of ours (compute): the sync
+/// after is COMPUTE_SHADING alone (COPY with UNORDERED_ACCESS is refused, id
+/// 1331; the scratch buffers get no copy in a list). The pixel stage of the
+/// draws is not waited for.
 pub(crate) fn mesh_back_data(data: &ID3D12Resource) -> D3D12_BUFFER_BARRIER {
     buffer(
         data,
         (
             D3D12_BARRIER_SYNC_VERTEX_SHADING | D3D12_BARRIER_SYNC_INDEX_INPUT,
-            CS | D3D12_BARRIER_SYNC_COPY,
+            CS,
         ),
         (D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_INDEX_BUFFER, UAV),
     )
@@ -318,7 +323,7 @@ pub(crate) fn mesh_back_data(data: &ID3D12Resource) -> D3D12_BUFFER_BARRIER {
 pub(crate) fn mesh_back_commands(commands: &ID3D12Resource) -> D3D12_BUFFER_BARRIER {
     buffer(
         commands,
-        (D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, CS | D3D12_BARRIER_SYNC_COPY),
+        (D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, CS),
         (D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT, UAV),
     )
 }
