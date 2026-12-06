@@ -8149,10 +8149,20 @@ impl HostList {
     /// unordered access between a list's draws).
     fn rings_common(&self) {
         let rings = self.mesh_scratch.lock().unwrap_or_else(|e| e.into_inner()).ring_to_common();
-        let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = rings
-            .iter()
-            .map(|ring| transition(ring, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON))
-            .collect();
+        // With enhanced barriers on (`VICTORY_MESH_ENHANCED_BARRIER`) the
+        // scratch buffers get no legacy transition: the next list's first use
+        // of one waits for everything before it and takes it out of COMMON
+        // itself (`crate::ebarrier::mesh_first`).
+        let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = if crate::ebarrier::mesh_on() {
+            crate::ebarrier::count(crate::ebarrier::site::MESH_RINGS, rings.len() as u64);
+            Vec::new()
+        } else {
+            crate::ebarrier::count(crate::ebarrier::site::MESH_RINGS, rings.len() as u64);
+            rings
+                .iter()
+                .map(|ring| transition(ring, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON))
+                .collect()
+        };
         // Every use of the copy ring ends with its bytes readable by copies.
         if std::mem::take(&mut self.deferred().between_ring)
             && let Some(ring) = crate::vram::frame_ring::buffer(crate::vram::frame_ring::Class::CopyBetween)
@@ -10167,6 +10177,7 @@ impl Meter {
             card_clock_line(frames, ms);
             upq::line(frames);
             rec::line(frames);
+            crate::ebarrier::line(frames);
             #[cfg(feature = "diagnostics")]
             spans::line(frames);
             crate::shadow::back_line(frames);

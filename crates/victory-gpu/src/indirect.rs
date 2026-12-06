@@ -522,6 +522,7 @@ fn record_clamp_as(
     // earlier execution's reads of the scratch buffer; nothing else writes it.
     // Diagnostics: counted; `VICTORY_BARRIER_TEST=indirect` leaves the two
     // waits for every earlier shader write out (the state changes stay).
+    crate::ebarrier::count(crate::ebarrier::site::CLAMP, 2);
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
     #[cfg(feature = "diagnostics")]
@@ -608,6 +609,7 @@ pub(crate) fn open_batch(
             (ids[i + 1], sources[i + 1]) = (*id, at);
         }
     }
+    crate::ebarrier::count(crate::ebarrier::site::CLAMP, 1);
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
     phase!("ob: record", batch::record(c, &list.list, (&dst, before), budget, sources, jobs));

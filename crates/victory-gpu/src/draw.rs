@@ -800,6 +800,38 @@ fn zero_counter(list: &HostList, data: &ID3D12Resource, header: u64, from: D3D12
     true
 }
 
+/// Records the barriers of one site of the mesh fallback's scratch buffers
+/// (`commands`, `data`): the scoped buffer barriers `enhanced` makes if
+/// `VICTORY_MESH_ENHANCED_BARRIER` is on (and none of them legacy: a buffer is
+/// not given both kinds), else the legacy ones `legacy` makes. Counted
+/// ([`crate::ebarrier`]); legacy ones go through `HostList::barriers`
+/// (`VICTORY_JOIN_BARRIERS` joins them, §4.2.5).
+fn mesh_barriers(
+    list: &HostList,
+    site: usize,
+    enhanced: impl FnOnce() -> Vec<D3D12_BUFFER_BARRIER>,
+    legacy: impl FnOnce() -> Vec<D3D12_RESOURCE_BARRIER>,
+) {
+    if crate::ebarrier::mesh_on()
+        && let Some(l7) = list.list.enhanced()
+    {
+        let items = enhanced();
+        if !items.is_empty() {
+            list.list.mark(site);
+            crate::ebarrier::made_enhanced(site);
+            // SAFETY: an open list and live buffers the list keeps.
+            unsafe { crate::ebarrier::buffers(l7, &items) };
+        }
+        return;
+    }
+    let items = legacy();
+    if !items.is_empty() {
+        list.list.mark(site);
+        // SAFETY: an open list and live buffers the list keeps.
+        unsafe { list.list.barriers(&items) };
+    }
+}
+
 /// An experiment on mesh draws (`VICTORY_MESH_TEST`): 1 for `skip` (none
 /// is issued), 2 for `scissor` (each runs its shaders but rasterises one
 /// pixel), 0 otherwise. It tells a card hung by a mesh shader from one hung
@@ -4003,9 +4035,17 @@ impl State {
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_INDEX_BUFFER,
         );
         let l = &list.list;
-        let to_arguments: Vec<_> = batch.commands.iter().map(|c| transition(c, uav, argument)).collect();
-        // SAFETY: an open list; the argument passes wrote the commands.
-        unsafe { l.ResourceBarrier(&to_arguments) };
+        // The argument passes wrote the commands (and the header of `data`).
+        mesh_barriers(
+            list,
+            crate::ebarrier::site::MESH_TO_ARGS,
+            || {
+                let mut items: Vec<_> = batch.commands.iter().map(crate::ebarrier::mesh_to_arguments).collect();
+                items.push(crate::ebarrier::mesh_between(&batch.data));
+                items
+            },
+            || batch.commands.iter().map(|c| transition(c, uav, argument)).collect(),
+        );
         let now = self.bound_now();
         let mut ran = vec![false; batch.passes.len()];
         mesh_stage(list, "batch compute");
@@ -4026,8 +4066,12 @@ impl State {
             }
         }
         mesh_stage(list, "batch databarrier");
-        // SAFETY: an open list and a live buffer.
-        unsafe { l.ResourceBarrier(&[transition(&batch.data, uav, read)]) };
+        mesh_barriers(
+            list,
+            crate::ebarrier::site::MESH_DATA_READ,
+            || vec![crate::ebarrier::mesh_data_to_draw(&batch.data)],
+            || vec![transition(&batch.data, uav, read)],
+        );
         mesh_stage(list, "batch draw");
         let mut drew_any = false;
         for (pass, &ran) in batch.passes.iter().zip(&ran) {
@@ -4067,12 +4111,21 @@ impl State {
             self.set_topology(list, self.topology);
         }
         // Back in UNORDERED_ACCESS, where the list's chunks rest.
-        let back: Vec<_> = std::iter::once(transition(&batch.data, read, uav))
-            .chain(batch.commands.iter().map(|c| transition(c, argument, uav)))
-            .collect();
         mesh_stage(list, "batch backbarrier");
-        // SAFETY: an open list and live buffers.
-        unsafe { l.ResourceBarrier(&back) };
+        mesh_barriers(
+            list,
+            crate::ebarrier::site::MESH_BACK,
+            || {
+                std::iter::once(crate::ebarrier::mesh_back_data(&batch.data))
+                    .chain(batch.commands.iter().map(crate::ebarrier::mesh_back_commands))
+                    .collect()
+            },
+            || {
+                std::iter::once(transition(&batch.data, read, uav))
+                    .chain(batch.commands.iter().map(|c| transition(c, argument, uav)))
+                    .collect()
+            },
+        );
         #[cfg(feature = "diagnostics")]
         if crate::mesh_indirect::stages_on() {
             list.note_end();
@@ -4109,7 +4162,11 @@ impl State {
                 // (`WriteBufferImmediate`, as the budget words are), once,
                 // before the first pass; the pass then needs no `reset`
                 // and none stands between two passes.
-                let mut atomic = crate::mesh_indirect::atomic_on() && crate::mesh_indirect::atomic_fits(mesh_batch_limit());
+                // (Not with enhanced barriers: its zeroing is a legacy
+                // transition of the same buffer.)
+                let mut atomic = crate::mesh_indirect::atomic_on()
+                    && !crate::ebarrier::mesh_on()
+                    && crate::mesh_indirect::atomic_fits(mesh_batch_limit());
                 if atomic {
                     // SAFETY: the buffer is live; its GPU address names the header.
                     let header = unsafe { data.buffer.GetGPUVirtualAddress() } + data.offset;
@@ -4117,9 +4174,13 @@ impl State {
                     MESH_ATOMIC[if atomic { 0 } else { 3 }].fetch_add(1, Ordering::Relaxed);
                 }
                 if data.first && !atomic {
-                    // SAFETY: an open list and a live buffer, in COMMON at
-                    // its first use in the list.
-                    unsafe { list.list.ResourceBarrier(&[transition(&data.buffer, common, uav)]) };
+                    // A buffer in COMMON at its first use in the list.
+                    mesh_barriers(
+                        list,
+                        crate::ebarrier::site::MESH_FIRST,
+                        || vec![crate::ebarrier::mesh_first(&data.buffer)],
+                        || vec![transition(&data.buffer, common, uav)],
+                    );
                 }
                 Box::new(MeshBatch {
                     data: data.buffer,
@@ -4148,22 +4209,50 @@ impl State {
         };
         // After the earlier passes' writes of the shared header (the first
         // one resets it).
-        let mut before = Vec::with_capacity(2);
-        if commands.first {
-            before.push(transition(&commands.buffer, common, uav));
+        let between = !batch.passes.is_empty() && !batch.atomic;
+        if !batch.passes.is_empty() && batch.atomic {
+            // The passes add to the counter atomically: no wait for the
+            // one before (the commands of each are its own).
+            MESH_ATOMIC[2].fetch_add(1, Ordering::Relaxed);
         }
-        if !batch.passes.is_empty() {
-            if batch.atomic {
-                // The passes add to the counter atomically: no wait for the
-                // one before (the commands of each are its own).
-                MESH_ATOMIC[2].fetch_add(1, Ordering::Relaxed);
-            } else {
+        if crate::ebarrier::mesh_on() {
+            if commands.first {
+                mesh_barriers(
+                    list,
+                    crate::ebarrier::site::MESH_FIRST,
+                    || vec![crate::ebarrier::mesh_first(&commands.buffer)],
+                    Vec::new,
+                );
+            }
+            if between {
+                mesh_barriers(
+                    list,
+                    crate::ebarrier::site::MESH_BETWEEN,
+                    || vec![crate::ebarrier::mesh_between(&batch.data)],
+                    Vec::new,
+                );
+            }
+        } else {
+            // One call, as before.
+            let mut before = Vec::with_capacity(2);
+            if commands.first {
+                before.push(transition(&commands.buffer, common, uav));
+            }
+            if between {
                 before.push(uav_barrier(&batch.data));
             }
-        }
-        if !before.is_empty() {
-            // SAFETY: an open list and live buffers.
-            unsafe { list.list.ResourceBarrier(&before) };
+            if !before.is_empty() {
+                list.list.mark(if commands.first {
+                    crate::ebarrier::site::MESH_FIRST
+                } else {
+                    crate::ebarrier::site::MESH_BETWEEN
+                });
+                if commands.first && between {
+                    crate::ebarrier::count(crate::ebarrier::site::MESH_BETWEEN, 1);
+                }
+                // SAFETY: an open list and live buffers.
+                unsafe { list.list.barriers(&before) };
+            }
         }
         let plan = crate::mesh_indirect::plan(
             (records, stride, count.is_some()),
@@ -4287,15 +4376,12 @@ impl State {
         // The chunks rest in UNORDERED_ACCESS (out of COMMON on their first
         // use in the list). The pass reads the records the clamp just wrote.
         let (data_buffer, commands_buffer) = (&data.buffer, &commands.buffer);
-        let first: Vec<_> = [&data, &commands]
-            .into_iter()
-            .filter(|r| r.first)
-            .map(|r| transition(&r.buffer, common, uav))
-            .collect();
-        if !first.is_empty() {
-            // SAFETY: an open list and live buffers.
-            unsafe { l.ResourceBarrier(&first) };
-        }
+        mesh_barriers(
+            list,
+            crate::ebarrier::site::MESH_FIRST,
+            || [&data, &commands].into_iter().filter(|r| r.first).map(|r| crate::ebarrier::mesh_first(&r.buffer)).collect(),
+            || [&data, &commands].into_iter().filter(|r| r.first).map(|r| transition(&r.buffer, common, uav)).collect(),
+        );
         // The groups past the output buffer are counted in the list's
         // budget words (the frame line says them).
         mesh_stage(list, "convert");
@@ -4304,8 +4390,12 @@ impl State {
             crate::mesh_indirect::record(l, convert, &plan, args, count, commands_gpu, list.budget(), base)
         );
         mesh_stage(list, "argbarrier");
-        // SAFETY: an open list and a live buffer.
-        unsafe { l.ResourceBarrier(&[transition(commands_buffer, uav, argument)]) };
+        mesh_barriers(
+            list,
+            crate::ebarrier::site::MESH_TO_ARGS,
+            || vec![crate::ebarrier::mesh_to_arguments(commands_buffer), crate::ebarrier::mesh_between(data_buffer)],
+            || vec![transition(commands_buffer, uav, argument)],
+        );
         // The pass replaced the compute root signature and pipeline.
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
@@ -4345,8 +4435,12 @@ impl State {
                 self.host_roots[1] = 0;
             }
             mesh_stage(list, "databarrier");
-            // SAFETY: an open list and a live buffer.
-            unsafe { l.ResourceBarrier(&[transition(data_buffer, uav, read)]) };
+            mesh_barriers(
+                list,
+                crate::ebarrier::site::MESH_DATA_READ,
+                || vec![crate::ebarrier::mesh_data_to_draw(data_buffer)],
+                || vec![transition(data_buffer, uav, read)],
+            );
             mesh_stage(list, "binddraw");
             drawn = phase!("mf: bind draw", self.prepare_from(list, false, true, true, 1));
             if drawn {
@@ -4382,14 +4476,27 @@ impl State {
         }
         // Both chunks back in UNORDERED_ACCESS for the list's next draws:
         // one barrier call, one wait.
-        let mut back = Vec::with_capacity(2);
-        if data_read {
-            back.push(transition(data_buffer, read, uav));
-        }
-        back.push(transition(commands_buffer, argument, uav));
         mesh_stage(list, "backbarrier");
-        // SAFETY: an open list and live buffers.
-        unsafe { l.ResourceBarrier(&back) };
+        mesh_barriers(
+            list,
+            crate::ebarrier::site::MESH_BACK,
+            || {
+                let mut back = Vec::with_capacity(2);
+                if data_read {
+                    back.push(crate::ebarrier::mesh_back_data(data_buffer));
+                }
+                back.push(crate::ebarrier::mesh_back_commands(commands_buffer));
+                back
+            },
+            || {
+                let mut back = Vec::with_capacity(2);
+                if data_read {
+                    back.push(transition(data_buffer, read, uav));
+                }
+                back.push(transition(commands_buffer, argument, uav));
+                back
+            },
+        );
         #[cfg(feature = "diagnostics")]
         if crate::mesh_indirect::stages_on() {
             list.note_end();

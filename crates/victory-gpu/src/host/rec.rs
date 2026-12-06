@@ -61,6 +61,12 @@ pub(crate) struct Rec {
     /// The class of allocator to take when the list is next opened: what
     /// the title's list it serves recorded last time ([`Rec::hint_from`]).
     hint: AtomicU8,
+    /// A command other than a marked barrier was recorded since the last
+    /// marked one ([`Rec::mark`]); read and cleared by it.
+    work: AtomicBool,
+    /// The list as `ID3D12GraphicsCommandList7`, asked once
+    /// ([`Rec::enhanced`]).
+    list7: std::sync::OnceLock<Option<ID3D12GraphicsCommandList7>>,
 }
 
 /// Closed, with no allocator (parked with the ring on): what the D3D12 list
@@ -84,7 +90,31 @@ impl Rec {
             state: AtomicU8::new(OPEN),
             uses: AtomicU32::new(0),
             hint: AtomicU8::new(Class::Small as u8),
+            work: AtomicBool::new(true),
+            list7: std::sync::OnceLock::new(),
         }
+    }
+
+    /// A barrier of `site` ([`crate::ebarrier::site`]) is about to be
+    /// recorded here (by [`Rec::barriers`] or [`Rec::enhanced`], which do not
+    /// count as work): counted, and dead if no other command was recorded
+    /// since the last marked barrier.
+    pub(crate) fn mark(&self, site: usize) {
+        let work = self.work.swap(false, Relaxed);
+        crate::ebarrier::note(site, !work);
+    }
+
+    /// The list as `ID3D12GraphicsCommandList7`, for enhanced barriers, with
+    /// what is held recorded first, as every use does. `None` if the list
+    /// has no such interface.
+    pub(crate) fn enhanced(&self) -> Option<&ID3D12GraphicsCommandList7> {
+        if self.dormant() {
+            self.wake();
+        }
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        self.list7.get_or_init(|| windows::core::Interface::cast(&self.list).ok()).as_ref()
     }
 
     fn set_state(&self, to: u8) {
@@ -292,6 +322,9 @@ impl std::ops::Deref for Rec {
         }
         let uses = self.uses.load(Relaxed);
         self.uses.store(uses.wrapping_add(1), Relaxed);
+        if !self.work.load(Relaxed) {
+            self.work.store(true, Relaxed);
+        }
         &self.list
     }
 }

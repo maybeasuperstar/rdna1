@@ -1167,6 +1167,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         }) {
             host.push(UAV_BARRIER);
+            crate::ebarrier::count(crate::ebarrier::site::TITLE_BARRIER_UAV, 1);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
@@ -1181,6 +1182,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                     host.len(),
                 )
             };
+            list.list.mark(crate::ebarrier::site::TITLE_BARRIER);
             // SAFETY: an open list and live resources.
             unsafe { list.list.barriers(host) };
         }
@@ -1199,6 +1201,7 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
             return;
         }
         let barrier = crate::host::transition(texture, State(before as i32), State(after as i32));
+        list.list.mark(crate::ebarrier::site::ENSURE_STATE);
         // SAFETY: an open list and a live texture (the list's states hold
         // it).
         unsafe { list.list.barriers(&[barrier]) };
@@ -2564,6 +2567,13 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     timed!("list::barrier_groups");
+    // `VICTORY_BARRIER_GROUPS_SCAN=1` (§4.2.4): counts the sync pairs the
+    // title asks for; changes nothing.
+    #[cfg(windows)]
+    if count > 0 && crate::ebarrier::scan_on() {
+        // SAFETY: what the title passed: `count` groups and what they name.
+        unsafe { crate::ebarrier::scan_groups(count, _groups) };
+    }
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
@@ -2580,6 +2590,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         with_state(this, |_, state| state.synced());
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+        list.list.mark(crate::ebarrier::site::TITLE_GROUPS);
         // SAFETY: an open list.
         unsafe { list.list.barriers(&[barrier]) };
     }

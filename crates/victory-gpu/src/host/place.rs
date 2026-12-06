@@ -36,6 +36,7 @@
 //! memory shaders do not write (streaming).
 
 use super::*;
+use crate::ebarrier::site;
 use crate::shadow::Shadow;
 
 pub(super) fn on() -> bool {
@@ -164,34 +165,59 @@ pub(super) fn read_by(runs: &[&HostList], written: &[(usize, usize)]) -> bool {
 #[cfg(feature = "diagnostics")]
 pub(super) static READERS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
-/// Everything recorded so far is done, and seen, before what follows.
+/// Where a wait of a copy at its place stands: before the copy (what is
+/// recorded so far is done, and seen, by the copy), between two copies, or
+/// after it (the copy is done, and seen, by what follows).
+#[derive(Clone, Copy)]
+enum Wait {
+    Before,
+    Between,
+    After,
+}
+
+/// Everything recorded so far is done, and seen, before what follows; with
+/// `VICTORY_PLACE_ENHANCED_BARRIER=1` (§4.2.3) only as far as the copy needs:
+/// a buffer barrier on each of `buffers` (the buffers the copy reads and
+/// writes), `ALL -> COPY` before it (the copy waits for everything; what
+/// follows does not wait for the draws in flight), `COPY -> ALL` after it
+/// (what follows waits for the copy, not for the draws that were in flight).
 ///
 /// # Safety
-/// An open list.
-unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
-    static ENHANCED: OnceLock<bool> = OnceLock::new();
-    let enhanced = *ENHANCED.get_or_init(|| {
-        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
-        // SAFETY: a feature structure of its size.
-        let known = unsafe {
-            host.device.CheckFeatureSupport(
-                D3D12_FEATURE_D3D12_OPTIONS12,
-                (&raw mut o).cast(),
-                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
-            )
-        };
-        known.is_ok() && o.EnhancedBarriersSupported.as_bool()
-    });
+/// An open list; live buffers.
+unsafe fn wait_for_all(host: &Host, list: &super::rec::Rec, site: usize, wait: Wait, buffers: &[&ID3D12Resource]) {
+    list.mark(site);
     // SAFETY: the caller's.
     unsafe {
-        if enhanced && let Ok(list) = list.cast::<ID3D12GraphicsCommandList7>() {
+        if crate::ebarrier::place_on()
+            && let Some(l7) = list.enhanced()
+        {
+            use crate::ebarrier::buffer;
+            let copy = D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_COPY_DEST;
+            let mut items: Vec<D3D12_BUFFER_BARRIER> = Vec::with_capacity(buffers.len());
+            for (i, b) in buffers.iter().enumerate() {
+                if buffers[..i].iter().any(|other| other.as_raw() == b.as_raw()) {
+                    continue;
+                }
+                items.push(match wait {
+                    Wait::Before => buffer(b, (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_COPY), (D3D12_BARRIER_ACCESS_COMMON, copy)),
+                    Wait::Between => buffer(b, (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_COPY), (copy, copy)),
+                    Wait::After => buffer(b, (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_SYNC_ALL), (copy, D3D12_BARRIER_ACCESS_COMMON)),
+                });
+            }
+            crate::ebarrier::made_enhanced(site);
+            crate::ebarrier::buffers(l7, &items);
+            return;
+        }
+        if crate::ebarrier::supported()
+            && let Some(l7) = list.enhanced()
+        {
             let all = [D3D12_GLOBAL_BARRIER {
                 SyncBefore: D3D12_BARRIER_SYNC_ALL,
                 SyncAfter: D3D12_BARRIER_SYNC_ALL,
                 AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
                 AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
             }];
-            list.Barrier(&[D3D12_BARRIER_GROUP {
+            l7.Barrier(&[D3D12_BARRIER_GROUP {
                 Type: D3D12_BARRIER_TYPE_GLOBAL,
                 NumBarriers: 1,
                 Anonymous: D3D12_BARRIER_GROUP_0 {
@@ -200,6 +226,7 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
             }]);
             return;
         }
+        let _ = host;
         let alias = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -219,7 +246,7 @@ unsafe fn wait_for_all(host: &Host, list: &ID3D12GraphicsCommandList) {
                 }),
             },
         };
-        list.ResourceBarrier(&[alias, uav]);
+        list.barriers(&[alias, uav]);
     }
 }
 
@@ -256,7 +283,12 @@ impl HostList {
         to.refresh(self, dst as u64, len as u64);
         // SAFETY (both): an open list; live buffers (the list holds the
         // copies and its scratch memory), ranges inside them.
-        unsafe { wait_for_all(host, &self.list) };
+        unsafe {
+            match &own {
+                Some(from) => wait_for_all(host, &self.list, site::PLACE_PRE, Wait::Before, &[&to.buffer, &from.buffer]),
+                None => wait_for_all(host, &self.list, site::PLACE_PRE, Wait::Before, &[&to.buffer]),
+            }
+        };
         match (&own, &scratch) {
             (Some(from), _) => {
                 from.refresh(self, src as u64, len as u64);
@@ -268,7 +300,7 @@ impl HostList {
                     unsafe {
                         self.list.CopyBufferRegion(&between, between_at, &from.buffer, offset, len as u64);
                         self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                        wait_for_all(host, &self.list);
+                        wait_for_all(host, &self.list, site::PLACE_MID, Wait::Between, &[&to.buffer, &between]);
                         self.list.CopyBufferRegion(&to.buffer, at, &between, between_at, len as u64);
                     }
                 } else {
@@ -281,7 +313,12 @@ impl HostList {
             },
             (None, None) => return false,
         }
-        unsafe { wait_for_all(host, &self.list) };
+        unsafe {
+            match &own {
+                Some(from) => wait_for_all(host, &self.list, site::PLACE_POST, Wait::After, &[&to.buffer, &from.buffer]),
+                None => wait_for_all(host, &self.list, site::PLACE_POST, Wait::After, &[&to.buffer]),
+            }
+        };
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);
@@ -312,10 +349,10 @@ impl HostList {
         STATS[3].fetch_add(1, Ordering::Relaxed);
         // SAFETY: an open list; live buffers, ranges inside them.
         unsafe {
-            wait_for_all(host, &self.list);
+            wait_for_all(host, &self.list, site::SOURCE_PRE, Wait::Before, &[&from.buffer, &between]);
             self.list.CopyBufferRegion(&between, between_at, &from.buffer, from.offset(src as u64), len as u64);
             self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            wait_for_all(host, &self.list);
+            wait_for_all(host, &self.list, site::SOURCE_POST, Wait::After, &[&from.buffer, &between]);
         }
         Some((between, between_at))
     }
