@@ -1524,6 +1524,7 @@ impl State {
         if *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
             && self.host_targets.as_ref() == Some(&now)
         {
+            crate::list::targets_unchanged();
             return;
         }
         self.host_targets = Some(now);
@@ -4120,7 +4121,9 @@ impl State {
             f.expanded,
             base,
             draws,
-            batch.passes.is_empty(),
+            // (An atomic batch's counter was zeroed before its first pass:
+            // no pass resets it.)
+            batch.passes.is_empty() && !batch.atomic,
             batch.atomic,
         );
         mesh_stage(list, "convert");

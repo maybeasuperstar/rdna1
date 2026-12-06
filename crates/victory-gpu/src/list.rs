@@ -236,13 +236,43 @@ pub(crate) fn take_flushes() -> [[u64; 2]; FLUSH_WHY_NAMES.len()] {
     std::array::from_fn(|i| [0, 1].map(|j| FLUSHES[i][j].swap(0, std::sync::atomic::Ordering::Relaxed)))
 }
 
+#[cfg(windows)]
+thread_local! {
+    /// Set by [`flush_mesh`] when a batch was ended by `set_targets`, and read
+    /// by `State::set_targets` once it knows whether the targets changed
+    /// ([`targets_unchanged`]).
+    static FLUSHED_BY_TARGETS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Batches ended by a `set_targets` that then found the targets as they were
+/// (the bind cache, `VICTORY_BIND_CACHE`, left the list alone): the flush
+/// was for nothing, since the call recorded nothing.
+#[cfg(windows)]
+static TARGETS_UNCHANGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `State::set_targets` found the targets unchanged (and records nothing).
+#[cfg(windows)]
+pub(crate) fn targets_unchanged() {
+    if FLUSHED_BY_TARGETS.with(|f| f.replace(false)) {
+        TARGETS_UNCHANGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// [`TARGETS_UNCHANGED`] since the last call.
+#[cfg(windows)]
+pub(crate) fn take_targets_unchanged() -> u64 {
+    TARGETS_UNCHANGED.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// [`with_state`] for a call whose cause is known to [`flush_mesh`] (the
 /// counter of batches ended by cause).
 #[cfg(windows)]
 pub(crate) fn with_state_why(this: This, why: FlushWhy, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     FLUSH_WHY.with(|w| w.set(why));
+    FLUSHED_BY_TARGETS.with(|f| f.set(false));
     with_state(this, f);
     FLUSH_WHY.with(|w| w.set(FlushWhy::Other));
+    FLUSHED_BY_TARGETS.with(|f| f.set(false));
 }
 
 /// [`with_state`] for a call that only changes what the title set and
@@ -327,6 +357,7 @@ pub(crate) fn flush_mesh(this: This) {
     };
     let why = FLUSH_WHY.with(|w| w.replace(FlushWhy::Other));
     let counted = |passes: usize| {
+        FLUSHED_BY_TARGETS.with(|f| f.set(why == FlushWhy::Targets));
         FLUSHES[why as usize][0].fetch_add(1, Relaxed);
         FLUSHES[why as usize][1].fetch_add(passes as u64, Relaxed);
     };

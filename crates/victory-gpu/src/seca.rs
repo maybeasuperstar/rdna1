@@ -248,11 +248,14 @@ fn mesh_line(frames: f64) {
             })
             .collect();
         let passes: u64 = flushes.iter().map(|f| f[1]).sum();
+        let same = crate::list::take_targets_unchanged();
         tracing::info!(
-            "batches of indirect mesh passes ended per frame, by what ended them (§4.2.1): {:.1} batches of {:.1} passes on average; {}",
+            "batches of indirect mesh passes ended per frame, by what ended them (§4.2.1): {:.1} batches of {:.1} passes on average; {}; \
+             of the set_targets ones {:.1} a frame found the targets unchanged (the bind cache recorded nothing: that flush was for nothing)",
             total as f64 / frames,
             passes as f64 / total as f64,
-            parts.join(", ")
+            parts.join(", "),
+            same as f64 / frames
         );
     }
     let [batches, passes, saved, refused] = crate::draw::take_mesh_atomic();

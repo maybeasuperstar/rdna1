@@ -160,8 +160,11 @@ void main() {
         uint taken;
         header.InterlockedAdd(0, want, taken);
         start = taken;
+        // What of it lies below `limit` (passes that came before may have
+        // taken the room): never past it, never into another pass's.
+        uint avail = taken < limit ? min(want, limit - taken) : 0u;
         used = min(taken, limit);
-        stop = min(limit, taken + want);
+        stop = used + avail;
     } else {
         used = reset != 0 ? 0u : header.Load(0);
         start = used;
