@@ -1,5 +1,5 @@
-//! `VICTORY_GUARD_BATCH=1` (off by default; `VICTORY_AB=<s>,VICTORY_GUARD_BATCH`
-//! turns it on and off while the title runs): the refreshes of a submission
+//! `VICTORY_GUARD_BATCH=1` (off by default; read once, fixed for the run:
+//! `VICTORY_AB` does not toggle it any more): the refreshes of a submission
 //! that copy view memory have it guarded in one pass, by the thread that
 //! asks ahead, instead of each refresh guarding its own range under the
 //! guards' lock on whichever thread refreshes it (`DESIGN-FASE3-0B-HOOKS`
@@ -35,27 +35,18 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
-/// Whether the switch is on now.
+/// Whether the switch (`VICTORY_GUARD_BATCH=1`) is on: read once, fixed for
+/// the whole run (Pacote 2.0: `VICTORY_AB` no longer toggles it, it mixed the
+/// guards' exclusive lock with the shared one's claims, see
+/// [`super::port_guard`]; naming it there is ignored and the boot line says
+/// so).
 pub(crate) fn on() -> bool {
-    static BIT: OnceLock<Result<bool, u32>> = OnceLock::new();
     #[cfg(test)]
     if IN_TEST.get() {
         return true;
     }
-    let asked = BIT.get_or_init(|| {
-        #[cfg(any(feature = "diagnostics", feature = "ab"))]
-        if let Some(bit) = crate::ab::bit("VICTORY_GUARD_BATCH") {
-            return Err(bit);
-        }
-        Ok(std::env::var_os("VICTORY_GUARD_BATCH").is_some_and(|v| v == "1"))
-    });
-    match *asked {
-        Ok(on) => on,
-        #[cfg(any(feature = "diagnostics", feature = "ab"))]
-        Err(bit) => crate::ab::on(bit),
-        #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
-        Err(_) => false,
-    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARD_BATCH").is_some_and(|v| v == "1"))
 }
 
 #[cfg(test)]

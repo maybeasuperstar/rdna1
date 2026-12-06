@@ -1494,8 +1494,8 @@ pub(crate) fn light() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIGHT_REFRESH").is_none_or(|v| v != "0"))
 }
 
-/// Renderer port #6 (`VICTORY_PORT_GUARD=1`, off by default; read here, and
-/// A/B-able in one run with `VICTORY_AB=<s>,VICTORY_PORT_GUARD`): the guards'
+/// Renderer port #6 (`VICTORY_PORT_GUARD=1`, off by default; read once, fixed
+/// for the whole run: `VICTORY_AB` no longer toggles it, see below): the guards'
 /// one lock no longer makes the title's write faults, and the refreshes'
 /// looks at view memory, wait for one another.
 ///
@@ -1529,16 +1529,15 @@ pub(crate) fn light() -> bool {
 /// - only if asked for (`VICTORY_GUARD_HOT=<ms>`, [`hot_rest`]): a block the
 ///   title writes again soon after each time it was taken rests longer.
 ///   Measured worse (run guard-6: 45.6 -> 47.8 ms a frame): off.
+///
+/// Fixed for the run (Pacote 2.0 of `DESIGN-FASE3-CPU-GPU`): it used to be
+/// A/B-able in one run with `VICTORY_AB=<s>,VICTORY_PORT_GUARD`, and
+/// toggling it in the middle of a run mixed the guards' exclusive lock
+/// ([`guards`]) with the shared one's atomic claims ([`guards_shared`]):
+/// blocks left taking the old copy to the card (black vehicles, run -421).
+/// `VICTORY_AB` naming it is now ignored (the boot line says so,
+/// [`fixed_switches`]); the value is read once, at the first ask.
 pub(crate) fn port_guard() -> bool {
-    // (`ab` too, `VICTORY_AB=<s>,VICTORY_PORT_GUARD` in a release build: the
-    // switch's number is looked up once, this is asked a great many times.)
-    #[cfg(any(feature = "diagnostics", feature = "ab"))]
-    {
-        static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_PORT_GUARD")) {
-            return crate::ab::on(bit);
-        }
-    }
     #[cfg(test)]
     if PORT_GUARD_IN_TEST.get() {
         return true;
@@ -1552,7 +1551,7 @@ pub(crate) fn port_guard() -> bool {
 /// copy nothing (`Shadow::nothing_new`, before the threads are woken for the
 /// others) is made on the threads beside the submitting one, as it already
 /// was for more than 256 refreshes (`VICTORY_PORT_GUARD_PLAN=0`: on the
-/// submitting thread, as before; A/B-able by that name).
+/// submitting thread, as before; fixed for the run).
 ///
 /// A look walks the journal's every page ever written in the range; one
 /// submission a frame spent up to 6 ms in it alone, the six threads beside it
@@ -1561,13 +1560,29 @@ pub(crate) fn port_guard_plan() -> bool {
     if !port_guard() {
         return false;
     }
-    #[cfg(feature = "diagnostics")]
-    if let Some(on) = crate::ab::pick("VICTORY_PORT_GUARD_PLAN") {
-        return on;
-    }
-    // Read here: renderer port #6's planning beside the submitting thread.
+    // Read once, fixed for the run (not toggled by `VICTORY_AB` any more,
+    // like [`port_guard`]): renderer port #6's planning beside the submitting thread.
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_GUARD_PLAN").is_none_or(|v| v != "0"))
+}
+
+/// The switches of the guards that are fixed for the run, as the boot line
+/// says them: `(name, on)`, and the ones `VICTORY_AB` names although it no
+/// longer toggles them (ignored, said by [`crate::seca::boot_line`]).
+pub(crate) fn fixed_switches() -> (Vec<(&'static str, bool)>, Vec<&'static str>) {
+    let states = vec![
+        ("VICTORY_PORT_GUARD", port_guard()),
+        ("VICTORY_PORT_GUARD_PLAN", port_guard_plan()),
+        ("VICTORY_GUARD_BATCH", batch::on()),
+    ];
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    let ignored: Vec<&'static str> = ["VICTORY_PORT_GUARD", "VICTORY_PORT_GUARD_PLAN", "VICTORY_GUARD_BATCH"]
+        .into_iter()
+        .filter(|name| crate::ab::bit(name).is_some())
+        .collect();
+    #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
+    let ignored: Vec<&'static str> = Vec::new();
+    (states, ignored)
 }
 
 #[cfg(test)]

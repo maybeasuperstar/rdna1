@@ -14,6 +14,11 @@
 //! * [`landing`]: the relay thread's landings, count, total and the largest.
 //! * [`flushes`] / [`line`]: batches of mesh passes ended by cause, and the
 //!   atomic mode's counters.
+//! * [`sub`]: the sub-timers of the submitting thread's CPU work (the sweep,
+//!   the batch's flushes, the lists' steps; Pacote 2.0), atomics only.
+//! * [`boot_line`]: what is fixed for the run, said once at boot.
+
+pub(crate) mod sub;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -227,6 +232,35 @@ pub(crate) fn line(frames: f64, behind_ms: f64) {
         );
     }
     mesh_line(frames);
+    sub::line(frames);
+}
+
+/// Said once, when the host device is ready: the switches that are fixed for
+/// the whole run (Pacote 2.0), so that a run's log says which side it was.
+/// Also measures what a sub-timer span costs ([`sub::calibrate`]).
+pub(crate) fn boot_line() {
+    let (states, ignored) = crate::watch::fixed_switches();
+    let on = |on: bool| if on { "on" } else { "off" };
+    let list: Vec<String> = states.iter().map(|(name, v)| format!("{name} {}", on(*v))).collect();
+    tracing::info!(
+        "switches fixed for the whole run (read once, never toggled by VICTORY_AB): {}; VICTORY_REFRESH_FRONT {} (refresh_ahead {}); \
+         VICTORY_UNDER_FUSED {} (words_under {}, the compare of VICTORY_UPCOPY_CHECK {}: the fused compare-and-put runs only when the first is on, the second is on, and the third is off, and on a copy in the card's memory)",
+        list.join(", "),
+        on(crate::host::refresh_front()),
+        on(crate::host::ahead_of_writes()),
+        on(crate::shadow::under_fused()),
+        on(crate::host::words_under()),
+        on(crate::host::upcheck::on()),
+    );
+    if !ignored.is_empty() {
+        tracing::warn!(
+            "VICTORY_AB names {}, which no longer toggles in the middle of a run (it mixed the guards' exclusive lock with the shared one's claims: black vehicles); \
+             those are read from their own variables once, as the line above says",
+            ignored.join(", ")
+        );
+    }
+    let ns = sub::calibrate();
+    tracing::info!("sub-timers (Pacote 2.0): one span costs about {ns} ns here");
 }
 
 /// Batches of indirect mesh passes ended, by cause, and the atomic mode.

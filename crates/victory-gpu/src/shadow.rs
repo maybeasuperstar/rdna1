@@ -1660,13 +1660,33 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    each(n, work, None);
+}
+
+/// [`wide_each`], watched (`crate::seca::sub`, Pacote 2.0): the call's wall,
+/// the jobs' sum, the longest job and when the first kept thread started.
+pub(crate) fn wide_each_seen(tag: crate::seca::sub::W, n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    let seen = crate::seca::sub::Seen::new();
+    each(n, work, Some(seen.clone()));
+    seen.done(tag, n);
+}
+
+/// [`wide_run`], watched like [`wide_each_seen`].
+pub(crate) fn wide_run_seen(tag: crate::seca::sub::W, jobs: Vec<Box<dyn FnOnce() + Send>>) {
+    let seen = crate::seca::sub::Seen::new();
+    let items = jobs.len();
+    wide(jobs.into_iter().map(|job| Box::new(seen.job(job)) as Job).collect());
+    seen.done(tag, items);
+}
+
+fn each(n: usize, work: impl Fn(usize) + Send + Sync + 'static, seen: Option<Arc<crate::seca::sub::Seen>>) {
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
     let threads = (wide_threads() + 1).min(n);
     let jobs = (0..threads)
         .map(|_| {
             let (next, work) = (next.clone(), work.clone());
-            Box::new(move || {
+            let job = move || {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     if i >= n {
@@ -1674,7 +1694,11 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
                     }
                     work(i);
                 }
-            }) as Job
+            };
+            match &seen {
+                Some(seen) => Box::new(seen.job(job)) as Job,
+                None => Box::new(job) as Job,
+            }
         })
         .collect();
     wide(jobs);
@@ -2372,7 +2396,7 @@ unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
 /// bytes end up there: the words of a block that do not differ are equal.
 /// In session play-1125-1724 a frame had 190,000 runs in 400 pages, each
 /// a copy of a few bytes of its own.
-fn under_fused() -> bool {
+pub(crate) fn under_fused() -> bool {
     crate::toggled!("VICTORY_UNDER_FUSED")
 }
 
@@ -4182,6 +4206,9 @@ impl Shadow {
                             false
                         }
                     };
+                // (Sampled, `crate::seca::sub`: the pass that compares and
+                // puts in at once against the compare and the copy of runs.)
+                let mut lap = crate::seca::sub::Lap::new(crate::seca::sub::sample(7));
                 let runs = if fused {
                     word_runs_put(lo, title, held)
                 } else if crate::host::words_under() {
@@ -4189,6 +4216,16 @@ impl Shadow {
                 } else {
                     changed_runs(title, held)
                 };
+                {
+                    use crate::seca::sub::{C, T, count};
+                    if fused {
+                        count(C::MergeFusedPages, 1);
+                        lap.mark(T::MergeFused);
+                    } else {
+                        count(C::MergeOtherPages, 1);
+                        lap.mark(T::MergeCompare);
+                    }
+                }
                 let own = |&&(r, m): &&(usize, usize)| !crate::host::words_under() || !crate::host::goes_as_words(at + r, m);
                 let copies = runs.iter().filter(own).count() as i64;
                 if fused {
@@ -4204,13 +4241,17 @@ impl Shadow {
                     for &(r, m) in &runs {
                         held[r..r + m].copy_from_slice(&title[r..r + m]);
                     }
+                    lap.mark(crate::seca::sub::T::MergeCopy);
                 }
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, at, &was, held);
                 }
                 return Ok(Some(runs));
             }
+            let mut lap = crate::seca::sub::Lap::new(crate::seca::sub::sample(7));
             let runs = changed_runs(title, held);
+            crate::seca::sub::count(crate::seca::sub::C::MergeOtherPages, 1);
+            lap.mark(crate::seca::sub::T::MergeCompare);
             for &(r, m) in &runs {
                 // SAFETY: inside the copy's mapping. The card may be
                 // writing the copy beside these bytes; they are
@@ -4218,6 +4259,7 @@ impl Shadow {
                 unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), self.data.add(at + r), m) };
                 held[r..r + m].copy_from_slice(&title[r..r + m]);
             }
+            lap.mark(crate::seca::sub::T::MergeCopy);
             Ok(Some(runs))
         })
     }
@@ -4235,6 +4277,8 @@ impl Shadow {
         if from >= to {
             return 0;
         }
+        crate::seca::sub::count(crate::seca::sub::C::UpdateCalls, 1);
+        let pending = crate::seca::sub::sampled(crate::seca::sub::T::UpdatePending, 15);
         let mut busy: Vec<(usize, usize)> = self
             .pending
             .lock()
@@ -4243,21 +4287,27 @@ impl Shadow {
             .copied()
             .filter(|&(a, e)| a < to && e > from)
             .collect();
+        drop(pending);
         if !busy.is_empty() {
+            crate::seca::sub::count(crate::seca::sub::C::UpdateBusy, 1);
             // Around ranges shaders are writing: the gaps, each as below
             // (in the world most submissions have such ranges; copying the
             // gaps whole cost ~1 s per frame).
             busy.sort_unstable();
             let (mut at, mut bytes) = (from, 0);
+            let mut gaps = 0;
             for (a, e) in busy {
                 if a > at {
+                    gaps += 1;
                     bytes += self.update_free(at, a);
                 }
                 at = at.max(e);
             }
             if at < to {
+                gaps += 1;
                 bytes += self.update_free(at, to);
             }
+            crate::seca::sub::count(crate::seca::sub::C::UpdateGaps, gaps);
             return bytes;
         }
         self.update_free(from, to)
@@ -4328,6 +4378,8 @@ impl Shadow {
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes; counted by the kind of memory (`crate::watch::classes`).
     fn update_free(&self, from: usize, to: usize) -> usize {
+        crate::seca::sub::count(crate::seca::sub::C::UpdateFreeCalls, 1);
+        let _sub = crate::seca::sub::sampled(crate::seca::sub::T::UpdateFree, 15);
         let began = std::time::Instant::now();
         let copied = self.update_final(from, to).unwrap_or_else(|| self.update_free_of(from, to));
         crate::watch::classes::refreshed(self.kind(from, to - from), to - from, copied, began.elapsed());

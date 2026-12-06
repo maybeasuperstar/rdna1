@@ -528,8 +528,13 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 /// host copies of textures the title fills).
 /// `VICTORY_SWEEP=0` keeps everything, as before.
 fn sweep() {
+    use crate::seca::sub::{C, T, count, span};
+    let _call = span(T::SweepCall);
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
-    crate::inplace::tick();
+    {
+        let _tick = span(T::SweepInplace);
+        crate::inplace::tick();
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
         return;
@@ -542,18 +547,32 @@ fn sweep() {
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
     {
+        count(C::SweepQuick, 1);
         return;
     }
+    let _full = span(T::SweepFull);
     #[cfg(feature = "diagnostics")]
     crate::book::check();
-    crate::residency::refresh();
-    let video = host().and_then(|h| h.video_memory());
-    crate::vram::budget::observe(video);
-    crate::vram::read_tick(now);
-    crate::vram::report(now);
-    let shared_high = shared_pressure::update(video);
-    shared_pressure::maybe_log(now, video);
+    {
+        let _t = span(T::SweepResidency);
+        crate::residency::refresh();
+    }
+    let video = {
+        let _t = span(T::SweepVideo);
+        let video = host().and_then(|h| h.video_memory());
+        crate::vram::budget::observe(video);
+        crate::vram::read_tick(now);
+        crate::vram::report(now);
+        video
+    };
+    let shared_high = {
+        let _t = span(T::SweepShared);
+        let shared_high = shared_pressure::update(video);
+        shared_pressure::maybe_log(now, video);
+        shared_high
+    };
     if crate::residency::pressured() || shared_high {
+        let _t = span(T::SweepTrim);
         trim_spare_chunks();
         send::trim();
     }
@@ -563,16 +582,34 @@ fn sweep() {
     // every list that draws indirect mesh make chunks again (35,780 made in
     // a run against 5,905, and the card's memory it waited for). The 90% line
     // shortens only the wait before retired chunks are dropped ([`bury_lag`]).
-    if shared_high {
-        crate::mesh_scratch::trim_free();
-    } else if crate::vram::budget::state_now() == crate::vram::budget::VramState::Critical {
-        crate::mesh_scratch::trim_free_floor();
+    {
+        let _t = span(T::SweepMeshTrim);
+        if shared_high {
+            crate::mesh_scratch::trim_free();
+        } else if crate::vram::budget::state_now() == crate::vram::budget::VramState::Critical {
+            crate::mesh_scratch::trim_free_floor();
+        }
     }
-    crate::pool::room(video);
-    crate::pipeline::trim_library();
-    crate::shadow::let_go_idle();
-    crate::texture::let_go_idle();
-    crate::resource::let_go_idle();
+    {
+        let _t = span(T::SweepPoolRoom);
+        crate::pool::room(video);
+    }
+    {
+        let _t = span(T::SweepPipeTrim);
+        crate::pipeline::trim_library();
+    }
+    {
+        let _t = span(T::SweepLetShadow);
+        crate::shadow::let_go_idle();
+    }
+    {
+        let _t = span(T::SweepLetTexture);
+        crate::texture::let_go_idle();
+    }
+    {
+        let _t = span(T::SweepLetResource);
+        crate::resource::let_go_idle();
+    }
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -1121,6 +1158,7 @@ fn create() -> windows::core::Result<Host> {
             );
         }
         tracing::info!("host D3D12 device ready");
+        crate::seca::boot_line();
         // Said once here rather than only as one refusal per pipeline
         // (#168): without these flags nothing the title draws is made.
         if let Some(why) =
@@ -6069,13 +6107,17 @@ impl Host {
                 // flights in the air (what it lets go of goes through
                 // `retire` or is named by no list: `host/defer.rs`), so the
                 // card is not left to drain every 1.5 s.
+                crate::seca::sub::count(crate::seca::sub::C::SweepNoSettle, 1);
                 defer::swept();
                 sweep();
                 SWEPT.store(now_ms(), Ordering::Relaxed);
             } else {
                 // With the present sent ahead nothing else brings a moment
                 // with nothing in the air: one is made for the sweep.
-                self.settle(&mut submitted, WHY_SYNC);
+                {
+                    let _settle = crate::seca::sub::span(crate::seca::sub::T::SweepSettle);
+                    self.settle(&mut submitted, WHY_SYNC);
+                }
                 if upcheck::on() {
                     upcheck::at_rest(self);
                 }
@@ -6086,6 +6128,7 @@ impl Host {
         let behind = late && flying();
         stage.next("submit: gathering what to ask about"); crate::seca::enter(crate::seca::Stage::Gather);
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        crate::seca::sub::count(crate::seca::sub::C::Submits, 1);
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -6168,17 +6211,23 @@ impl Host {
         let air = line().written.clone();
         stage.next("submit: refreshes ahead of writes"); crate::seca::enter(crate::seca::Stage::Ahead);
         if refresh_front() {
+            let _front = crate::seca::sub::span(crate::seca::sub::T::FrontTotal);
             batch.refresh_front(runs, &parts);
         } else if ahead_of_writes() {
+            let _ahead = crate::seca::sub::span(crate::seca::sub::T::AheadTotal);
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps"); crate::seca::enter(crate::seca::Stage::Steps);
         #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
         for (_run, list) in runs.iter().enumerate() {
-            let uploads = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+            let uploads = {
+                let _steps = crate::seca::sub::span(crate::seca::sub::T::ListSteps);
+                list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)))
+            };
             firsts.push(lists.len());
             let prelude_began = std::time::Instant::now();
             let prelude = list.prelude(&uploads);
+            crate::seca::sub::add(crate::seca::sub::T::Prelude, prelude_began.elapsed().as_nanos() as u64);
             crate::meters::prelude(prelude_began.elapsed(), prelude.is_some());
             if let Some(prelude) = prelude {
                 #[cfg(feature = "diagnostics")]
@@ -6194,12 +6243,17 @@ impl Host {
                 },
             ));
             // (A dormant list, never opened since it was parked, runs empty.)
+            let runnable = crate::seca::sub::span(crate::seca::sub::T::Runnable);
             lists.push(list.list.runnable());
+            drop(runnable);
         }
         batch.fill();
         stage.next("submit: the last refreshes"); crate::seca::enter(crate::seca::Stage::Last);
         batch.flush();
-        crate::watch::ask_once_end();
+        {
+            let _end = crate::seca::sub::span(crate::seca::sub::T::AskOnceEndFinal);
+            crate::watch::ask_once_end();
+        }
         #[cfg(feature = "diagnostics")]
         split.part(2);
         stage.next("submit: snapshots"); crate::seca::enter(crate::seca::Stage::Snapshots);
@@ -8224,39 +8278,54 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
         let mut textures: Vec<crate::texture::PreludeUpload> = Vec::new();
+        // The steps by kind, counted here and added once; the copies' and
+        // the others' parts are timed one in 16 to 64 (`crate::seca::sub`).
+        use crate::seca::sub::{self as sub, Lap, T};
+        let mut kinds = sub::Kinds::default();
         for (i, step) in self.deferred().copies.iter().enumerate() {
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
                 continue;
             }
             let (started, copied) = match step {
                 &Step::Copy(dst, src, len) => {
+                    kinds.copy += 1;
+                    let mut lap = Lap::new(sub::sample(127));
                     let started = std::time::Instant::now();
                     #[cfg(feature = "diagnostics")]
                     {
                         copies += 1;
                     }
                     batch.fill();
+                    lap.mark(T::CopyFill);
                     if !batch.due.is_empty() {
                         batch.refresh_textures();
                     }
+                    lap.mark(T::CopyTextures);
                     batch.title_written();
+                    lap.mark(T::CopyTitleWritten);
                     crate::port::copied(dst, src, len);
+                    lap.mark(T::CopyPort);
                     // Renderer port #7: into a heap's records, the rounds
                     // asked earlier did not see it.
                     if crate::descriptor::in_shader_heap(dst, len) {
                         crate::port_journal::prep_wrote();
                     }
+                    lap.mark(T::CopyPrep);
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                    lap.mark(T::CopyMapped);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
+                    lap.mark(T::CopyWatch);
                     // What the card holds there may be another value although
                     // ours did not change.
                     if send::own() {
                         crate::shadow::send_copied(dst, len);
                     }
+                    lap.mark(T::CopySend);
                     (started, len)
                 }
                 &Step::Fill(dst, src, len, _) => {
+                    kinds.fill += 1;
                     #[cfg(feature = "diagnostics")]
                     {
                         copies += 1;
@@ -8272,6 +8341,8 @@ impl HostList {
                     (started, len)
                 }
                 Step::Placed(p) => {
+                    kinds.placed += 1;
+                    let mut lap = Lap::new(sub::sample(31));
                     let started = std::time::Instant::now();
                     if crate::descriptor::in_shader_heap(p.dst, p.len) {
                         crate::port_journal::prep_wrote();
@@ -8284,25 +8355,40 @@ impl HostList {
                         }
                         batch.title_written();
                     }
-                    if let Some(bytes) = p.prepare(free) {
+                    lap.mark(T::PlacedPre);
+                    let prepared = p.prepare(free);
+                    lap.mark(T::PlacedPrepare);
+                    if let Some(bytes) = prepared {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
                     }
                     (started, p.len)
                 }
                 Step::Refresh(shadow, address, len) => {
+                    kinds.refresh += 1;
                     #[cfg(feature = "diagnostics")]
                     {
                         refreshes += 1;
                         refreshed += *len as u64;
                     }
+                    let _noted = sub::sampled(T::RefreshAdd, 63);
                     batch.add(shadow, *address, *len);
                     continue;
                 }
                 Step::Run(work) | Step::Host(work, _) => {
+                    let is_run = matches!(step, Step::Run(_));
+                    if is_run {
+                        kinds.run += 1;
+                    } else {
+                        kinds.host += 1;
+                    }
+                    // A host step is timed whole, its fill with it; a run
+                    // step by parts (all of them: they are few).
+                    let _host = (!is_run).then(|| sub::span(T::HostWork));
+                    let pre = is_run.then(|| sub::span(T::RunPre));
                     batch.fill();
                     #[cfg(feature = "diagnostics")]
                     let started = std::time::Instant::now();
-                    if matches!(step, Step::Run(_)) {
+                    if is_run {
                         if !batch.due.is_empty() {
                             batch.refresh_textures();
                         }
@@ -8310,11 +8396,16 @@ impl HostList {
                         // (It may write anywhere, a heap's records too.)
                         crate::port_journal::prep_wrote();
                     }
+                    drop(pre);
                     let _step = crate::timeline::span("a step of ours");
-                    work();
+                    {
+                        let _work = is_run.then(|| sub::span(T::RunWork));
+                        work();
+                    }
                     // It wrote title memory, where is not known here: the
                     // submission's one asking ends, later refreshes ask anew.
-                    if matches!(step, Step::Run(_)) {
+                    if is_run {
+                        let _end = sub::span(T::RunAskEnd);
                         crate::watch::ask_once_end();
                     }
                     #[cfg(feature = "diagnostics")]
@@ -8325,6 +8416,7 @@ impl HostList {
                     continue;
                 }
                 Step::GpuWrite(shadow, address, len) => {
+                    kinds.gpu_write += 1;
                     // The shaders start from the title's data: this copy's
                     // pending refresh first. The other copies' wait for
                     // the next flush of all (flushing all of them at every
@@ -8333,6 +8425,7 @@ impl HostList {
                     batch.flush_one(shadow);
                     #[cfg(feature = "diagnostics")]
                     let snapshot = std::time::Instant::now();
+                    let _writing = sub::sampled(T::GpuWriting, 31);
                     shadow.writing(*address, *len);
                     #[cfg(feature = "diagnostics")]
                     {
@@ -8342,6 +8435,7 @@ impl HostList {
                     continue;
                 }
                 Step::Texture(upload) => {
+                    kinds.texture += 1;
                     if batch.texture_due(&upload.staging) {
                         batch.due.push(upload.staging.clone());
                     }
@@ -8362,9 +8456,11 @@ impl HostList {
             add(C::RefreshBytes, refreshed);
             SPLIT[7].fetch_add(us.as_nanos() as u64, Ordering::Relaxed);
         }
+        kinds.add();
         // Finish refreshing any textures not already refreshed in `refresh_front`
         // (or invalidated by a title write), then claim the ones whose staging
         // buffer changed so `self.prelude` uploads them on this exact submission.
+        let _tail = sub::span(T::TexTail);
         batch.refresh_textures();
         let mut uploads = Vec::new();
         for upload in textures {
@@ -8605,6 +8701,10 @@ struct Batch {
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
+    /// Calls of [`Batch::title_written`] that found nothing to flush, counted
+    /// here (not at each: 13,000 a frame) and added at the final flush
+    /// (`crate::seca::sub`).
+    quiet: u64,
 }
 
 /// Whether the copies that a submission's shaders write are brought up to
@@ -8613,7 +8713,7 @@ struct Batch {
 ///
 /// 580 copies a frame, one after the other on the submitting thread, 3.4 to
 /// 6.5 ms (session play-1125-0203).
-fn ahead_of_writes() -> bool {
+pub(crate) fn ahead_of_writes() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_AHEAD").is_none_or(|v| v != "0") && wide_refresh() && crate::watch::light())
 }
@@ -8632,7 +8732,7 @@ fn ahead_of_writes() -> bool {
 /// earlier than its step: the title's bytes are the same until a step writes
 /// title memory, and behind such a step everything is asked for again, as it
 /// was.
-fn refresh_front() -> bool {
+pub(crate) fn refresh_front() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     ahead_of_writes() && (joins_asked().0 > 1 || *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_FRONT")))
 }
@@ -9032,6 +9132,7 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        let _timed = crate::seca::sub::span(crate::seca::sub::T::FlushOne);
         if !(crate::watch::light() && shadow.nothing_new(from, to - from)) {
             Self::update(&shadow, from, to);
         }
@@ -9065,7 +9166,7 @@ impl Batch {
     /// Before a step that writes title memory: pending refreshes are done
     /// first, and textures are checked again after it.
     fn title_written(&mut self) {
-        self.flush();
+        self.flush_why(false);
         self.ahead.clear();
         self.textures.clear();
     }
@@ -9092,7 +9193,7 @@ impl Batch {
                 std::sync::Arc::new((0..runs.len()).map(|_| std::sync::Mutex::new(None)).collect());
             let out = fronts.clone();
             let textures = wide_textures();
-            crate::shadow::wide_each(runs.len(), move |n| {
+            crate::shadow::wide_each_seen(crate::seca::sub::W::FrontPlan, runs.len(), move |n| {
                 let at = at;
                 // SAFETY: as above; a list's deferred steps are behind its lock.
                 let list = unsafe { &**at.0.add(n) };
@@ -9174,24 +9275,29 @@ impl Batch {
         // many: then beside the others.
         const FEW: usize = 256;
         let mut spans = spans;
+        use crate::seca::sub::{C, T, W, count, span};
         // (Renderer port #6: on the threads beside, whatever their number.)
         let many = spans.len() > FEW || crate::watch::port_guard_plan() && spans.len() + due.len() >= 4;
         if !many {
+            let _timed = span(T::FrontNothingNew);
+            count(C::FrontIn, spans.len() as u64);
             let _known = crate::timeline::span("refreshes in front: those known to copy nothing");
             #[cfg(feature = "diagnostics")]
             let all = spans.len();
             spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            count(C::FrontOut, spans.len() as u64);
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
         let ahead = spans.len() > 1;
         if ahead {
+            let _timed = span(T::FrontAskAhead);
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+        crate::shadow::wide_each_seen(W::FrontEach, spans.len() + due.len(), move |i| {
             // The textures first: they are the longer pieces.
             let Some(i) = i.checked_sub(due.len()) else {
                 due[i].refresh();
@@ -9206,6 +9312,7 @@ impl Batch {
             Self::update(shadow, *from, *to);
         });
         if ahead {
+            let _done = span(T::FrontAskDone);
             crate::watch::ask_ahead_done();
         }
         // The time counted is the time it took, not the threads' sum.
@@ -9249,7 +9356,7 @@ impl Batch {
         let began = std::time::Instant::now();
         let started = std::time::Instant::now();
         let before = PREPARING[0].load(Ordering::Relaxed);
-        crate::shadow::wide_each(due.len(), move |i| {
+        crate::shadow::wide_each_seen(crate::seca::sub::W::AheadEach, due.len(), move |i| {
             let (shadow, from, to) = &due[i];
             if !shadow.nothing_new(*from, *to - *from) {
                 Self::update(shadow, *from, *to);
@@ -9274,6 +9381,8 @@ impl Batch {
         if self.fills.is_empty() {
             return;
         }
+        let _fill = crate::seca::sub::span(crate::seca::sub::T::FillDo);
+        crate::seca::sub::count(crate::seca::sub::C::FillsDone, self.fills.len() as u64);
         let started = std::time::Instant::now();
         if self.fills.len() < FEW {
             for (dst, src, len) in self.fills.drain(..) {
@@ -9295,6 +9404,11 @@ impl Batch {
 
     /// The textures due are brought up to date.
     fn refresh_textures(&mut self) {
+        // (Timed only when something is due: it is asked 13,000 times a frame.)
+        let _timed = (!self.due.is_empty()).then(|| {
+            crate::seca::sub::count(crate::seca::sub::C::TexDue, self.due.len() as u64);
+            crate::seca::sub::span(crate::seca::sub::T::RefreshTextures)
+        });
         if self.due.len() < 2 || !wide_textures() {
             self.due.drain(..).for_each(|staging| staging.refresh());
             return;
@@ -9309,7 +9423,30 @@ impl Batch {
         PREPARING[2].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
     }
 
+    /// The submission's last flush.
     fn flush(&mut self) {
+        self.flush_why(true);
+    }
+
+    /// A flush: `last` at the end of the submission's steps, not in the loop
+    /// of them ([`Batch::title_written`]). Timed (`crate::seca::sub`) only
+    /// when it has refreshes or textures to do.
+    fn flush_why(&mut self, last: bool) {
+        use crate::seca::sub::{C, T, count, span};
+        if self.refreshes.is_empty() && self.due.is_empty() {
+            self.index.clear();
+            if last {
+                count(C::FlushLoopTrivial, std::mem::take(&mut self.quiet));
+            } else {
+                self.quiet += 1;
+            }
+            return;
+        }
+        let _flushing = span(if last { T::FlushFinal } else { T::FlushLoop });
+        count(C::FlushRefreshes, self.refreshes.len() as u64);
+        if last {
+            count(C::FlushLoopTrivial, std::mem::take(&mut self.quiet));
+        }
         self.refresh_textures();
         self.index.clear();
         if self.refreshes.is_empty() {
@@ -9333,14 +9470,18 @@ impl Batch {
         // and any thread woken. (Thousands of them, the heap's buffer views
         // once a frame: on the threads, below.)
         const FEW: usize = 256;
+        use crate::seca::sub::{C, T, W, count, span};
         let light = crate::watch::light();
         // Renderer port #6: looked at on the threads beside, below.
         let beside = light && crate::watch::port_guard_plan() && wide_refresh() && self.refreshes.len() >= 4;
         if light && self.refreshes.len() <= FEW && !beside {
+            let _timed = span(T::NothingNew);
+            count(C::NnIn, self.refreshes.len() as u64);
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             let all = self.refreshes.len();
             self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            count(C::NnOut, self.refreshes.len() as u64);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
@@ -9349,6 +9490,7 @@ impl Batch {
         // not one per copy.
         let ahead = self.refreshes.len() > 1;
         if ahead {
+            let _timed = span(T::AskAhead);
             let started = std::time::Instant::now();
             let ranges: Vec<(usize, usize)> = self
                 .refreshes
@@ -9356,6 +9498,7 @@ impl Batch {
                 .filter(|r| r.0.asked_ahead())
                 .map(|r| (r.1, r.2))
                 .collect();
+            count(C::AskAheadRanges, ranges.len() as u64);
             crate::watch::ask_ahead(&ranges);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
@@ -9370,7 +9513,7 @@ impl Batch {
             if light {
                 // A number to a free thread, not a job to each copy.
                 let refreshes = std::mem::take(&mut self.refreshes);
-                crate::shadow::wide_each(refreshes.len(), move |i| {
+                crate::shadow::wide_each_seen(W::FlushEach, refreshes.len(), move |i| {
                     let (shadow, from, to) = &refreshes[i];
                     if (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
                         #[cfg(feature = "diagnostics")]
@@ -9385,16 +9528,18 @@ impl Batch {
                     .drain(..)
                     .map(|(shadow, from, to)| Box::new(move || Self::update(&shadow, from, to)) as Box<dyn FnOnce() + Send>)
                     .collect();
-                crate::shadow::wide_run(jobs);
+                crate::shadow::wide_run_seen(W::FlushRun, jobs);
             }
             let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
             PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
         } else {
+            let _serial = span(T::FlushSerial);
             for (shadow, from, to) in self.refreshes.drain(..) {
                 Self::update(&shadow, from, to);
             }
         }
         if ahead {
+            let _done = span(T::AskAheadDone);
             crate::watch::ask_ahead_done();
         }
     }
