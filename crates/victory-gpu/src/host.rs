@@ -1159,6 +1159,7 @@ fn create() -> windows::core::Result<Host> {
         }
         tracing::info!("host D3D12 device ready");
         crate::seca::boot_line();
+        crate::ebarrier::boot(&device);
         // Said once here rather than only as one refusal per pipeline
         // (#168): without these flags nothing the title draws is made.
         if let Some(why) =

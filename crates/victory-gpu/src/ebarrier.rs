@@ -108,30 +108,28 @@ pub(crate) fn made_enhanced(site: usize) {
 /// 0: not asked yet (no device), 1: no, 2: yes.
 static SUPPORT: AtomicU8 = AtomicU8::new(0);
 
-/// Whether the device supports enhanced barriers (`D3D12_OPTIONS12`), asked
-/// once the host device exists.
+/// Whether the device supports enhanced barriers (`D3D12_OPTIONS12`): known
+/// once [`boot`] has asked, false before (it never asks for the host itself:
+/// it is called while the host is being made, where `host()` would wait for
+/// itself).
 pub(crate) fn supported() -> bool {
-    match SUPPORT.load(Relaxed) {
-        1 => false,
-        2 => true,
-        _ => {
-            let Some(host) = crate::host::host() else {
-                return false;
-            };
-            let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
-            // SAFETY: a feature structure of its size.
-            let known = unsafe {
-                host.device.CheckFeatureSupport(
-                    D3D12_FEATURE_D3D12_OPTIONS12,
-                    (&raw mut o).cast(),
-                    size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
-                )
-            };
-            let yes = known.is_ok() && o.EnhancedBarriersSupported.as_bool();
-            SUPPORT.store(if yes { 2 } else { 1 }, Relaxed);
-            yes
-        }
-    }
+    SUPPORT.load(Relaxed) == 2
+}
+
+/// Asks `device` (once, as the host is made).
+fn probe(device: &ID3D12Device) -> bool {
+    let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+    // SAFETY: a feature structure of its size.
+    let known = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS12,
+            (&raw mut o).cast(),
+            size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+        )
+    };
+    let yes = known.is_ok() && o.EnhancedBarriersSupported.as_bool();
+    SUPPORT.store(if yes { 2 } else { 1 }, Relaxed);
+    yes
 }
 
 fn key(name: &str) -> bool {
@@ -156,24 +154,21 @@ pub(crate) fn scan_on() -> bool {
     *KEY.get_or_init(|| key("VICTORY_BARRIER_GROUPS_SCAN"))
 }
 
-/// Said once, when the host device is ready (`seca::boot_line`): what the
-/// device offers and which keys are on.
-pub(crate) fn boot_line() {
-    let Some(host) = crate::host::host() else {
-        return;
-    };
-    let yes = supported();
+/// Said once, when the host device is ready (called by `host::create`, with
+/// the device: `host()` is not made yet): what the device offers and which
+/// keys are on.
+pub(crate) fn boot(device: &ID3D12Device) {
+    let yes = probe(device);
     // Whether a list can be asked for the interface (a device with the
     // feature but a runtime without the interface would say no here).
     let list7 = {
         // SAFETY: an allocator and a list made, used for the cast and dropped here.
         unsafe {
             let allocator: Option<ID3D12CommandAllocator> =
-                host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok();
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok();
             allocator
                 .and_then(|a| {
-                    let list: Option<ID3D12GraphicsCommandList> = host
-                        .device
+                    let list: Option<ID3D12GraphicsCommandList> = device
                         .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None)
                         .ok();
                     list

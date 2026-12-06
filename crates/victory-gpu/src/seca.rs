@@ -262,7 +262,6 @@ pub(crate) fn boot_line() {
             ignored.join(", ")
         );
     }
-    crate::ebarrier::boot_line();
     let ns = sub::calibrate();
     tracing::info!("sub-timers (Pacote 2.0): one span costs about {ns} ns here");
 }
