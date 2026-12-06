@@ -3894,8 +3894,12 @@ impl State {
         // The chunk's first use in the list: out of COMMON at once, so its
         // state is UNORDERED_ACCESS whatever happens below.
         if region.first {
-            // SAFETY: an open list and a live buffer.
-            unsafe { l.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COMMON, uav)]) };
+            mesh_barriers(
+                list,
+                crate::ebarrier::site::MESH_FIRST,
+                || vec![crate::ebarrier::mesh_first(buffer)],
+                || vec![transition(buffer, D3D12_RESOURCE_STATE_COMMON, uav)],
+            );
         }
         // The mesh stage, with the title's graphics arguments, as compute.
         if !self.bind_as(list, p, &f.compute, &p.stages[..1], false, true) {
@@ -3911,8 +3915,13 @@ impl State {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("mesh {x} as compute"), false));
             l.Dispatch(x, 1, 1);
-            l.ResourceBarrier(&[transition(buffer, uav, read)]);
         }
+        mesh_barriers(
+            list,
+            crate::ebarrier::site::MESH_DATA_READ,
+            || vec![crate::ebarrier::mesh_data_to_draw(buffer)],
+            || vec![transition(buffer, uav, read)],
+        );
         // Then the draw, as any draw (it sets the graphics pipeline again).
         let drawn = self.prepare_from(list, false, true, true, 1);
         if drawn {
@@ -3953,9 +3962,12 @@ impl State {
                 self.set_topology(list, self.topology);
             }
         }
-        // SAFETY: an open list; the chunk is back in UNORDERED_ACCESS for the
-        // list's next draws.
-        unsafe { l.ResourceBarrier(&[transition(buffer, read, uav)]) };
+        mesh_barriers(
+            list,
+            crate::ebarrier::site::MESH_BACK,
+            || vec![crate::ebarrier::mesh_back_data(buffer)],
+            || vec![transition(buffer, read, uav)],
+        );
         list.mesh_scratch_recycle();
         drawn
     }
@@ -4425,10 +4437,15 @@ impl State {
                 && let (Some(live), Some(notes)) = (crate::mesh_indirect::live(), list.budget())
             {
                 mesh_stage(list, "live");
+                mesh_barriers(
+                    list,
+                    crate::ebarrier::site::MESH_BETWEEN,
+                    || vec![crate::ebarrier::mesh_between(data_buffer)],
+                    || vec![uav_barrier(data_buffer)],
+                );
                 // SAFETY: an open list, live buffers, and the list's budget
                 // words writable by shaders (as the argument pass's).
                 unsafe {
-                    l.ResourceBarrier(&[uav_barrier(data_buffer)]);
                     crate::mesh_indirect::record_live(l, live, &plan, args, count, base, notes);
                 }
                 self.host_pipeline = 0;

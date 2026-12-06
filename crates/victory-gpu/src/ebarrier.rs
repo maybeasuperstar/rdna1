@@ -328,6 +328,17 @@ pub(crate) fn mesh_back_commands(commands: &ID3D12Resource) -> D3D12_BUFFER_BARR
     )
 }
 
+/// Returns a shared scratch buffer (`frame_ring`, `data_slots`) from
+/// `UNORDERED_ACCESS` back to `COMMON` at list close so a following list in
+/// the same `ExecuteCommandLists` enters [`mesh_first`] in `COMMON`.
+pub(crate) fn mesh_to_common(buffer_: &ID3D12Resource) -> D3D12_BUFFER_BARRIER {
+    buffer(
+        buffer_,
+        (CS, D3D12_BARRIER_SYNC_ALL),
+        (UAV, D3D12_BARRIER_ACCESS_COMMON),
+    )
+}
+
 /// The title's barrier groups, scanned (`VICTORY_BARRIER_GROUPS_SCAN=1`): the
 /// `(SyncBefore, SyncAfter)` pairs asked for since the last line, how many
 /// groups of each type, and how many could not be read.

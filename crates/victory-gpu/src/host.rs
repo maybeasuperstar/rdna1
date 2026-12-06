@@ -8150,15 +8150,20 @@ impl HostList {
     /// unordered access between a list's draws).
     fn rings_common(&self) {
         let rings = self.mesh_scratch.lock().unwrap_or_else(|e| e.into_inner()).ring_to_common();
-        // With enhanced barriers on (`VICTORY_MESH_ENHANCED_BARRIER`) the
-        // scratch buffers get no legacy transition: the next list's first use
-        // of one waits for everything before it and takes it out of COMMON
-        // itself (`crate::ebarrier::mesh_first`).
+        crate::ebarrier::count(crate::ebarrier::site::MESH_RINGS, rings.len() as u64);
         let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = if crate::ebarrier::mesh_site(crate::ebarrier::site::MESH_FIRST) {
-            crate::ebarrier::count(crate::ebarrier::site::MESH_RINGS, rings.len() as u64);
+            if !rings.is_empty()
+                && let Some(l7) = self.list.enhanced()
+            {
+                let items: Vec<_> = rings.iter().map(crate::ebarrier::mesh_to_common).collect();
+                for _ in &items {
+                    crate::ebarrier::made_enhanced(crate::ebarrier::site::MESH_RINGS);
+                }
+                // SAFETY: an open list and live buffers left in UNORDERED_ACCESS.
+                unsafe { crate::ebarrier::buffers(l7, &items) };
+            }
             Vec::new()
         } else {
-            crate::ebarrier::count(crate::ebarrier::site::MESH_RINGS, rings.len() as u64);
             rings
                 .iter()
                 .map(|ring| transition(ring, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON))
@@ -8172,7 +8177,7 @@ impl HostList {
         }
         if !barriers.is_empty() {
             // SAFETY: an open list and live buffers this recording left in
-            // `UNORDERED_ACCESS`.
+            // `UNORDERED_ACCESS` or `COPY_SOURCE`.
             unsafe { self.list.ResourceBarrier(&barriers) };
         }
     }
