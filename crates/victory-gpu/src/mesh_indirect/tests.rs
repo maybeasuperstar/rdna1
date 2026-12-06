@@ -118,7 +118,7 @@ unsafe fn execute(device: &ID3D12Device, list: &ID3D12GraphicsCommandList) {
 struct Out {
     /// The commands of every pass.
     words: Vec<u32>,
-    /// The budget words 0-6 (zeroed before).
+    /// The budget words 0-11 (zeroed before).
     notes: Vec<u32>,
     /// The output buffer's header: bytes used, where the last pass started.
     header: [u32; 2],
@@ -230,7 +230,7 @@ fn run_with(
         let header = &all[header_at as usize / 4..];
         let v = Out {
             words: all[..out_dwords].to_vec(),
-            notes: all[notes_at as usize / 4..][..7].to_vec(),
+            notes: all[notes_at as usize / 4..][..12].to_vec(),
             header: [header[0], header[1]],
         };
         readback.Unmap(0, None);
@@ -287,6 +287,39 @@ fn place(
         used += g * regions.per_group;
     }
     (placed, used, asked, dropped)
+}
+
+/// The dropped groups of [`place`] told apart as the shader's words 9-11 do:
+/// those a pass of its own (a buffer from 0) would have drawn (induced by the
+/// batch), those of a record past an empty buffer, and those of a record that
+/// fits an empty buffer but not after the pass's own earlier records.
+fn classify(
+    groups: &[u64],
+    n: usize,
+    regions: &Regions,
+    start: u64,
+) -> [u64; 3] {
+    let cap_solo = regions.limit / regions.per_group;
+    let (mut used, mut solo, mut out) = (start, 0, [0; 3]);
+    for (i, &groups) in groups.iter().enumerate() {
+        let g = if i < n { groups } else { 0 };
+        let fits_solo = g <= regions.limit.saturating_sub(solo) / regions.per_group;
+        if fits_solo {
+            solo += g * regions.per_group;
+        }
+        if g > regions.limit.saturating_sub(used) / regions.per_group {
+            out[if fits_solo {
+                0
+            } else if g > cap_solo {
+                1
+            } else {
+                2
+            }] += g;
+        } else {
+            used += g * regions.per_group;
+        }
+    }
+    out
 }
 
 /// Checks the commands of one pass at dword `at` of `words` against
@@ -367,8 +400,17 @@ fn check_in(expanded: bool, count: Option<u32>, capacity: Option<u64>) {
     check_commands(&out.words, 0, draws, expanded, data + HEADER, &placed);
     assert_eq!(out.header, [used as u32, 0], "header");
     // Words 5 and 6 of the budget: what the dispatch asked for, and the
-    // groups it did not draw; the others are not the pass's.
-    assert_eq!(out.notes, [0, 0, 0, 0, 0, asked as u32, dropped as u32], "notes");
+    // groups it did not draw; and words 9-11, those told apart by cause
+    // (alone in its buffer, none is the batch's doing); the others are not
+    // the pass's.
+    let [induced, single, multi] = classify(&GROUPS, n, &regions, 0).map(|g| g as u32);
+    assert_eq!(induced, 0, "a pass alone loses nothing a pass of its own would draw");
+    assert_eq!(
+        out.notes,
+        [0, 0, 0, 0, 0, asked as u32, dropped as u32, 0, 0, induced, single, multi],
+        "notes"
+    );
+    assert_eq!(induced + single + multi, dropped as u32, "every dropped group has a cause");
 }
 
 #[test]
@@ -391,6 +433,20 @@ fn groups_past_the_buffer_run_empty_and_are_counted() {
     // Room for 4: the third record's 5 groups do not fit after the first's 2.
     check_in(false, None, Some(4));
     check_in(true, None, Some(4));
+}
+
+/// Room for 6: the third record's 5 groups fit an empty buffer but not after
+/// the first's 2 (a pass split at records would draw it), and with room for 4
+/// they do not fit an empty one (only a split record would).
+#[test]
+fn dropped_groups_are_told_apart_by_cause() {
+    let layout = layout(0);
+    for (room, expected) in [(6, [0, 0, 5]), (4, [0, 5, 0])] {
+        let regions = regions_for(&layout, Some(room));
+        assert_eq!(classify(&GROUPS, 3, &regions, 0), expected, "room for {room}");
+    }
+    check_in(false, None, Some(6));
+    check_in(true, None, Some(6));
 }
 
 /// Three passes in one buffer, the first from the start (`reset`): each
@@ -426,6 +482,9 @@ fn passes_share_a_buffer_by_the_counter() {
             drops += dropped;
         }
         assert_eq!(drops, 5, "the third pass's last record");
+        // The third pass's record would fit a buffer of its own: the batch
+        // made it miss (word 9), none is too big alone (words 10, 11).
+        assert_eq!(out.notes[6..], [5, 0, 0, 5, 0, 0], "notes of the batch");
         assert_eq!(out.header, [start as u32, last as u32], "header");
         assert!(start <= regions.limit);
         // Written of the drop rule's own words: what fits is the room left
@@ -496,6 +555,7 @@ fn atomic_passes_share_a_buffer_without_barriers() {
         // On WARP, in order: the first two passes fit (14 groups), the third
         // gets 2 of its 7 (the 5-group record is past the room).
         assert_eq!(drops, 5, "the third pass's last record");
+        assert_eq!(out.notes[9..], [5, 0, 0], "the batch made it miss");
     }
 }
 

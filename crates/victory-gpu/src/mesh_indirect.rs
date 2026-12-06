@@ -125,7 +125,11 @@ ByteAddressBuffer args : register(t0);
 ByteAddressBuffer count : register(t1);
 RWByteAddressBuffer commands : register(u0);
 // The list's budget words (if `noted`): at 20 (word 5) the most groups one
-// dispatch asked for, at 24 (word 6) the groups past `limit`, not drawn.
+// dispatch asked for, at 24 (word 6) the groups past `limit`, not drawn; of
+// those, at 36 (word 9) the groups the batch's other passes took the room of,
+// at 40 (word 10) those of a record too big for an empty buffer, at 44
+// (word 11) those that fit an empty buffer but not after the pass's own
+// earlier records.
 RWByteAddressBuffer notes : register(u1);
 // The output buffer's header: at 0 the bytes of `area` used, at 4 where
 // this pass started (not written in atomic mode: passes overlap, and only
@@ -171,12 +175,35 @@ void main() {
     }
     uint asked = 0;
     uint dropped = 0;
+    // Of what is dropped, by cause: `induced` fitted this pass's own records
+    // in a buffer of its own (`used_solo` is where its records would end
+    // there), the batch's other passes took the room; `solo_single` is a
+    // record that does not fit even an empty buffer (`cap_solo` groups);
+    // `solo_multi` fits an empty buffer but not after this pass's own earlier
+    // records (it could go to a pass of its own).
+    uint used_solo = 0;
+    uint cap_solo = limit / per_group;
+    uint induced = 0;
+    uint solo_single = 0;
+    uint solo_multi = 0;
     for (uint i = 0; i < records; i++) {
         uint g = i < n ? args.Load(i * stride) : 0u;
         asked += g;
         uint left = stop > used ? stop - used : 0u;
+        uint solo_left = limit > used_solo ? limit - used_solo : 0u;
+        bool fits_solo = g <= solo_left / per_group;
+        if (fits_solo) {
+            used_solo += g * per_group;
+        }
         if (g > left / per_group) {
             dropped += g;
+            if (fits_solo) {
+                induced += g;
+            } else if (g > cap_solo) {
+                solo_single += g;
+            } else {
+                solo_multi += g;
+            }
             g = 0;
         }
         uint2 v = at(area, used);
@@ -214,6 +241,15 @@ void main() {
         uint was;
         notes.InterlockedMax(20, asked, was);
         notes.InterlockedAdd(24, dropped, was);
+        if (induced != 0) {
+            notes.InterlockedAdd(36, induced, was);
+        }
+        if (solo_single != 0) {
+            notes.InterlockedAdd(40, solo_single, was);
+        }
+        if (solo_multi != 0) {
+            notes.InterlockedAdd(44, solo_multi, was);
+        }
     }
 }
 "#;
@@ -450,7 +486,9 @@ pub(crate) fn plan(
 /// with), both in UNORDERED_ACCESS. With `notes` (the list's budget words,
 /// writable): the most groups the dispatch asked for goes to its word 5 (a
 /// maximum), and the groups past the output buffer, not drawn, to word 6
-/// (a sum). Replaces the list's compute root signature and pipeline.
+/// (a sum), told apart in words 9 (induced by the batch), 10 (a record too big
+/// for an empty buffer) and 11 (too big after the pass's own earlier
+/// records). Replaces the list's compute root signature and pipeline.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record(
     list: &ID3D12GraphicsCommandList,

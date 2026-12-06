@@ -268,4 +268,19 @@ fn mesh_line(frames: f64) {
             refused as f64 / frames
         );
     }
+    let ([dropped, induced, single, multi, bad, halved, doubled], cap) = crate::draw::take_mesh_drops();
+    if dropped + halved + doubled > 0 {
+        tracing::info!(
+            "indirect mesh groups left out per frame (§4.2.1, Passo 1): {:.0} in all; {:.0} caused by the batch (the other passes took the room), {:.0} of a record too big for an empty output buffer (only a split record draws it), {:.0} of a record that fits an empty buffer but not after its own pass's earlier records (a pass split at records would draw it); \
+             {} lists told the batch cap to halve, it halved {} and doubled {} times, now {} (VICTORY_MESH_K_INDUCED)",
+            dropped as f64 / frames,
+            induced as f64 / frames,
+            single as f64 / frames,
+            multi as f64 / frames,
+            bad,
+            halved,
+            doubled,
+            cap
+        );
+    }
 }

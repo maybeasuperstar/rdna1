@@ -1976,12 +1976,12 @@ static MESH_GROUPS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atom
 static BUDGET_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// A list's budget words: the budget, the clamp notes (words 1..=4), and the
-/// mesh fallback argument-pass notes (words 5..=6); in diagnostics builds
-/// also the live-primitive counts (words 7..=8, `VICTORY_MESH_LIVE`).
-#[cfg(not(feature = "diagnostics"))]
-const BUDGET_WORDS: usize = 7;
-#[cfg(feature = "diagnostics")]
-const BUDGET_WORDS: usize = 9;
+/// mesh fallback argument-pass notes (words 5..=6, and 9..=11: of the groups
+/// left out, those the batch caused, those of a record too big for an empty
+/// output buffer, those too big after the pass's own earlier records); in
+/// diagnostics builds also the live-primitive counts (words 7..=8,
+/// `VICTORY_MESH_LIVE`).
+const BUDGET_WORDS: usize = 12;
 
 /// Indirect mesh primitive slots since the last frame line
 /// (`VICTORY_MESH_LIVE`): left live by the programs, and drawn in all.
@@ -7872,7 +7872,9 @@ impl HostList {
                 MESH_GROUPS[2].fetch_max(u64::from(dispatch), Ordering::Relaxed);
                 MESH_GROUPS[3].fetch_add(u64::from(dropped), Ordering::Relaxed);
                 // Batches of passes that left groups out batch fewer.
-                crate::draw::mesh_batch_noted(all, dropped);
+                let (induced, solo_single, solo_multi) =
+                    (words.add(9).read_volatile(), words.add(10).read_volatile(), words.add(11).read_volatile());
+                crate::draw::mesh_batch_noted(all, [dropped, induced, solo_single, solo_multi]);
                 #[cfg(feature = "diagnostics")]
                 {
                     MESH_LIVE[0].fetch_add(u64::from(words.add(7).read_volatile()), Ordering::Relaxed);

@@ -598,36 +598,87 @@ fn mesh_batch_epoch() -> std::time::Instant {
     *EPOCH.get_or_init(std::time::Instant::now)
 }
 
+/// The groups indirect mesh dispatches left out since the frame line
+/// ([`take_mesh_drops`]): in all, then by cause: the batch's other passes took
+/// the room (a pass of its own would have drawn them), a record too big for
+/// an empty output buffer (only a split record, shader v9, draws it), a
+/// record that fits an empty buffer but not after its own pass's earlier
+/// ones (a pass split at records would draw it). Then the lists' notes that
+/// told the cap to halve, and the times the cap halved and doubled.
+static MESH_DROPS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// [`MESH_DROPS`] since the last call, and the cap now.
+pub(crate) fn take_mesh_drops() -> ([u64; 7], u32) {
+    (
+        [0, 1, 2, 3, 4, 5, 6].map(|i| MESH_DROPS[i].swap(0, Ordering::Relaxed)),
+        MESH_BATCH_CAP.load(Ordering::Relaxed).min(mesh_batch_most()),
+    )
+}
+
+/// `VICTORY_MESH_K_INDUCED=1`: only the groups the batch itself made miss
+/// (the other passes' share of the output buffer) halve the cap on batches;
+/// a dispatch too big for the buffer on its own would miss the same at a cap
+/// of 1, and held it there (run p2-m1a: 68% of the seconds), losing the
+/// batch's saving for nothing. Read once: a run does not change it (a key
+/// that goes on and off mid-run gave black vehicles in other keys).
+fn mesh_k_induced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_MESH_K_INDUCED").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("indirect mesh batch cap follows only the drops the batch caused (VICTORY_MESH_K_INDUCED=1)");
+        }
+        on
+    })
+}
+
 /// What a host list's last run noted of its indirect mesh dispatches: the
-/// groups asked for, and those past the output buffer. Groups left out
-/// halve the cap on batches (once a quarter second at most: one frame's
-/// lists tell it one after another); three seconds without any double it
-/// again, up to [`mesh_batch_most`]. At 1 nothing is batched, and nothing
-/// left out, so batching comes back and is tried anew.
-pub(crate) fn mesh_batch_noted(asked: u32, dropped: u32) {
+/// groups asked for, those past the output buffer (`drops`: in all, then
+/// the groups the batch's other passes took the room of, those of a record
+/// too big for an empty buffer, those of a record too big after its own
+/// pass's earlier ones). Groups left out halve the cap on batches (once a
+/// quarter second at most: one frame's lists tell it one after another);
+/// three seconds without any double it again, up to [`mesh_batch_most`]. At
+/// 1 nothing is batched, and nothing left out, so batching comes back and is
+/// tried anew. With `VICTORY_MESH_K_INDUCED=1` only the groups the batch
+/// caused count as left out for this: the others would be left out at 1.
+pub(crate) fn mesh_batch_noted(asked: u32, drops: [u32; 4]) {
+    let [dropped, induced, solo_single, solo_multi] = drops;
+    if dropped != 0 {
+        for (i, n) in [dropped, induced, solo_single, solo_multi].into_iter().enumerate() {
+            MESH_DROPS[i].fetch_add(u64::from(n), Ordering::Relaxed);
+        }
+    }
     let most = mesh_batch_most();
     if most <= 1 || (asked == 0 && dropped == 0) {
         return;
     }
+    let bad = if mesh_k_induced() { induced > 0 } else { dropped > 0 };
     let now = mesh_batch_epoch().elapsed().as_millis() as u64;
     let changed = MESH_BATCH_CHANGED.load(Ordering::Relaxed);
     let cap = MESH_BATCH_CAP.load(Ordering::Relaxed);
-    if let Some(next) = next_mesh_batch_cap(cap, most, (now, changed), dropped > 0)
+    if bad {
+        MESH_DROPS[4].fetch_add(1, Ordering::Relaxed);
+    }
+    if let Some(next) = next_mesh_batch_cap(cap, most, (now, changed), bad)
         && MESH_BATCH_CHANGED
             .compare_exchange(changed, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
     {
         MESH_BATCH_CAP.store(next, Ordering::Relaxed);
+        MESH_DROPS[if next < cap { 5 } else { 6 }].fetch_add(1, Ordering::Relaxed);
     }
 }
 
 /// [`mesh_batch_noted`]'s rule: the cap after a list's notes at `now` (ms;
-/// the cap last changed at `changed`), if it changes.
-fn next_mesh_batch_cap(cap: u32, most: u32, (now, changed): (u64, u64), dropped: bool) -> Option<u32> {
+/// the cap last changed at `changed`), if it changes. `bad`: the notes told
+/// of groups the batch left out. A cap of 1 is not held: with nothing bad it
+/// doubles to 2 once three seconds have passed since it changed.
+fn next_mesh_batch_cap(cap: u32, most: u32, (now, changed): (u64, u64), bad: bool) -> Option<u32> {
     const HALVE_MS: u64 = 250;
     const DOUBLE_MS: u64 = 3000;
     let cap = cap.min(most).max(1);
-    if dropped {
+    if bad {
         (cap > 1 && now >= changed + HALVE_MS).then_some(cap / 2)
     } else {
         (cap < most && now >= changed + DOUBLE_MS).then(|| (cap * 2).min(most))
