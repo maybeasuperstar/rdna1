@@ -812,7 +812,7 @@ fn mesh_barriers(
     enhanced: impl FnOnce() -> Vec<D3D12_BUFFER_BARRIER>,
     legacy: impl FnOnce() -> Vec<D3D12_RESOURCE_BARRIER>,
 ) {
-    if crate::ebarrier::mesh_on()
+    if crate::ebarrier::mesh_site(site)
         && let Some(l7) = list.list.enhanced()
     {
         let items = enhanced();
@@ -4221,7 +4221,7 @@ impl State {
                     list,
                     crate::ebarrier::site::MESH_FIRST,
                     || vec![crate::ebarrier::mesh_first(&commands.buffer)],
-                    Vec::new,
+                    || vec![transition(&commands.buffer, common, uav)],
                 );
             }
             if between {
@@ -4229,7 +4229,7 @@ impl State {
                     list,
                     crate::ebarrier::site::MESH_BETWEEN,
                     || vec![crate::ebarrier::mesh_between(&batch.data)],
-                    Vec::new,
+                    || vec![uav_barrier(&batch.data)],
                 );
             }
         } else {

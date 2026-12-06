@@ -142,6 +142,26 @@ pub(crate) fn mesh_on() -> bool {
     *KEY.get_or_init(|| key("VICTORY_MESH_ENHANCED_BARRIER")) && supported()
 }
 
+/// The mesh sites that make enhanced barriers (`VICTORY_MESH_ENHANCED_SITES`,
+/// hex, a bit per [`site`] number: 0x10 first use, 0x20 between converts,
+/// 0x40 converts -> execute, 0x80 data -> draw, 0x100 back; default 0x1f0,
+/// all). An experiment to find the barrier a device refuses: a site off
+/// records its legacy barrier instead (both kinds then touch a buffer).
+fn mesh_mask() -> u32 {
+    static MASK: OnceLock<u32> = OnceLock::new();
+    *MASK.get_or_init(|| {
+        std::env::var("VICTORY_MESH_ENHANCED_SITES")
+            .ok()
+            .and_then(|v| u32::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok())
+            .unwrap_or(0x1f0)
+    })
+}
+
+/// [`mesh_on`] and `site` is one of the mesh sites in [`mesh_mask`].
+pub(crate) fn mesh_site(site: usize) -> bool {
+    mesh_on() && mesh_mask() >> site & 1 == 1
+}
+
 /// `VICTORY_PLACE_ENHANCED_BARRIER=1` and the device can.
 pub(crate) fn place_on() -> bool {
     static KEY: OnceLock<bool> = OnceLock::new();
@@ -188,6 +208,9 @@ pub(crate) fn boot(device: &ID3D12Device) {
     );
     if (want("VICTORY_MESH_ENHANCED_BARRIER") || want("VICTORY_PLACE_ENHANCED_BARRIER")) && !yes {
         tracing::warn!("an enhanced-barrier key is on but the device does not support enhanced barriers: both stay off");
+    }
+    if mesh_on() {
+        tracing::info!("VICTORY_MESH_ENHANCED_SITES mask {:#x} (default 0x1f0: first use, between, to args, data read, back)", mesh_mask());
     }
     if mesh_on() && crate::mesh_indirect::atomic_on() {
         tracing::warn!("VICTORY_MESH_ENHANCED_BARRIER=1 turns VICTORY_MESH_ATOMIC off (a legacy transition of the same buffers)");

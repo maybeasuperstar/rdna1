@@ -8154,7 +8154,7 @@ impl HostList {
         // scratch buffers get no legacy transition: the next list's first use
         // of one waits for everything before it and takes it out of COMMON
         // itself (`crate::ebarrier::mesh_first`).
-        let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = if crate::ebarrier::mesh_on() {
+        let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = if crate::ebarrier::mesh_site(crate::ebarrier::site::MESH_FIRST) {
             crate::ebarrier::count(crate::ebarrier::site::MESH_RINGS, rings.len() as u64);
             Vec::new()
         } else {
