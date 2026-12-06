@@ -95,6 +95,7 @@ pub mod host;
 mod lower;
 #[cfg(all(test, windows))]
 mod mesh_compute_tests;
+mod mesh_layout;
 mod mesh_vs;
 mod own_bits;
 #[cfg(all(test, windows))]
@@ -576,8 +577,8 @@ pub fn emit_mesh_as_compute(
         threads: ms.threads,
         max_vertices: ms.max_vertices,
         max_primitives: ms.max_primitives,
-        vertex_dwords: 4 * outputs.len() as u32,
-        primitive_dwords: 4 * prims.len() as u32,
+        vertex_dwords: mesh_layout::packed_dwords(&outputs),
+        primitive_dwords: mesh_layout::packed_dwords(&prims),
     };
     Ok(MeshFallback {
         compute,

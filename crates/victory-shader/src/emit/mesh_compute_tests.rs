@@ -224,12 +224,13 @@ fn lowered_with_max_primitives(
     .expect("lower");
     let s = shader(HwStage::Ms, l.dxil);
     validate(&s);
+    let prims_out = prim_outputs(prims);
     let layout = MeshLayout {
         threads: 3,
         max_vertices: 3,
         max_primitives,
-        vertex_dwords: 4 * outputs.len() as u32,
-        primitive_dwords: 4 * prim_outputs(prims).len() as u32,
+        vertex_dwords: super::mesh_layout::packed_dwords(&outputs),
+        primitive_dwords: super::mesh_layout::packed_dwords(&prims_out),
     };
     (s, layout)
 }
@@ -1155,7 +1156,7 @@ fn bench_lowered() -> (HostShader, MeshLayout) {
         threads: 32,
         max_vertices: 32,
         max_primitives: 32,
-        vertex_dwords: 4 * outputs().len() as u32,
+        vertex_dwords: super::mesh_layout::packed_dwords(&outputs()),
         primitive_dwords: 0,
     };
     (s, layout)
@@ -1398,4 +1399,185 @@ fn fallback_frame_cost() {
         }
         println!("{line}");
     }
+}
+
+#[test]
+fn packed_layout_renders_narrow_attributes() {
+    let native = program(true);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res =
+        resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let mut tc0 = element("TEXCOORD", 0, 2, 1);
+    tc0.cols = 2;
+    let mut tc1 = element("TEXCOORD", 0, 2, 1);
+    tc1.index = 1;
+    tc1.col = 2;
+    tc1.cols = 1;
+    let outputs = vec![element("SV_Position", 3, 4, 0), tc0, tc1];
+    let mut color = element("COLOR", 0, 1, 0);
+    color.cols = 2;
+    let prims = vec![color];
+    let l = lower::lower(&lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: outputs.clone(),
+        prims: prims.clone(),
+        mesh_stride: 3,
+        mesh_as_compute: true,
+    })
+    .expect("lower");
+    let cs = shader(HwStage::Ms, l.dxil);
+    validate(&cs);
+    let vertex_dwords = super::mesh_layout::packed_dwords(&outputs);
+    let primitive_dwords = super::mesh_layout::packed_dwords(&prims);
+    assert_eq!((vertex_dwords, primitive_dwords), (7, 2));
+    let layout = MeshLayout {
+        threads: 3,
+        max_vertices: 3,
+        max_primitives: 3,
+        vertex_dwords,
+        primitive_dwords,
+    };
+    let vs = shader(
+        HwStage::Vs,
+        mesh_vs::vertex_shader(&outputs, &prims, vertex_dwords, primitive_dwords),
+    );
+    validate(&vs);
+    let ps = {
+        let mut s = Shader::new(true);
+        let mut tc = element("TEXCOORD", 0, 2, 1);
+        tc.cols = 2;
+        tc.usage = 0x3;
+        let mut col0 = element("COLOR", 0, 1, 2);
+        col0.cols = 2;
+        col0.usage = 0x3;
+        s.inputs = vec![element("SV_Position", 3, 4, 0), tc, col0];
+        let e = s.entry;
+        for c in 0..4u8 {
+            let (id, ch) = if c < 2 { (1, c) } else { (2, c - 2) };
+            let args = [s.m.i32(id), s.m.i32(0), s.m.i8(ch), s.m.undef(s.t.i32)];
+            let x = s.op(e, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args);
+            let args = [s.m.i32(0), s.m.i32(0), s.m.i8(c), x];
+            s.op(e, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
+        }
+        s.outputs = vec![SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        }];
+        s.m.terminate(e, Term::Ret);
+        let ps = shader(HwStage::Ps, s.finish());
+        validate(&ps);
+        ps
+    };
+    let host = Host::new(false)
+        .or_else(|_| Host::new(true))
+        .expect("an SM 6.6 hardware or WARP device");
+    let image = render(
+        &host,
+        &Draw::Fallback {
+            cs: &cs,
+            vs: &vs,
+            layout: &layout,
+            expanded: true,
+        },
+        &ps,
+        2,
+    )
+    .expect("render packed");
+    let covered: Vec<_> = image.iter().filter(|t| t[1] != -1.0).collect();
+    assert!(covered.len() > (SIZE * SIZE / 5) as usize);
+    for t in &covered {
+        assert!((t[1] - 1.0).abs() <= 1e-5 && (t[2] - 1.0).abs() <= 1e-5 && (t[3] - 2.0).abs() <= 1e-5, "{t:?}");
+    }
+}
+
+#[test]
+#[ignore = "validates a container directory named by VICTORY_CORPUS_DIR"]
+fn validate_compute_fallback_corpus_from_env() {
+    let dir = std::env::var_os("VICTORY_CORPUS_DIR").expect("VICTORY_CORPUS_DIR must be set");
+    let mut val = validator::Validator::load(validator::Validator::default_path().as_deref())
+        .expect("dxil.dll validator");
+    let mut paths: Vec<_> = std::fs::read_dir(&dir)
+        .expect("read VICTORY_CORPUS_DIR")
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "cdxil"))
+        .collect();
+    paths.sort();
+    let (mut mesh, mut ok, mut fail) = (0usize, 0usize, 0usize);
+    let (mut old_bytes_sum, mut new_bytes_sum) = (0u64, 0u64);
+    for path in paths {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(c) = crate::dxbc::Container::parse(&bytes) else {
+            continue;
+        };
+        let Some(dxil) = c.part(crate::dxbc::FourCC::DXIL).or(c.part(crate::dxbc::FourCC::ACCC))
+        else {
+            continue;
+        };
+        let Ok(progs) = crate::native_programs(dxil.data) else {
+            continue;
+        };
+        if !progs.iter().any(|p| p.stage == HwStage::Ms) {
+            continue;
+        }
+        mesh += 1;
+        let sig = |fourcc| {
+            c.part(fourcc)
+                .map_or(Ok(Vec::new()), |p| super::signature(p.data))
+        };
+        let (outputs, mut prims) = (
+            sig(crate::dxbc::FourCC::OSG1).unwrap_or_default(),
+            sig(crate::dxbc::FourCC::PSG1).unwrap_or_default(),
+        );
+        prims.retain(|e| !matches!(e.kind, 10 | 30));
+        match super::translate_mesh_as_compute(&bytes) {
+            Ok(mut fb) => {
+                let old_layout = MeshLayout {
+                    vertex_dwords: 4 * outputs.len() as u32,
+                    primitive_dwords: 4 * prims.len() as u32,
+                    ..fb.layout
+                };
+                old_bytes_sum += old_layout.bytes(1).iter().sum::<u64>();
+                new_bytes_sum += fb.layout.bytes(1).iter().sum::<u64>();
+                if let Err(e) = val
+                    .validate(&mut fb.compute.dxil)
+                    .and_then(|_| val.validate(&mut fb.vertex.dxil))
+                {
+                    fail += 1;
+                    eprintln!("DXIL FAIL {}: {e}", path.display());
+                } else {
+                    ok += 1;
+                }
+            }
+            Err(e) => {
+                fail += 1;
+                eprintln!("TRANSLATE FAIL {}: {e}", path.display());
+            }
+        }
+    }
+    let pct = if old_bytes_sum > 0 {
+        100.0 * (old_bytes_sum - new_bytes_sum) as f64 / old_bytes_sum as f64
+    } else {
+        0.0
+    };
+    println!(
+        "corpus mesh_compute: mesh={mesh}, validated_ok={ok}, failed={fail}, old_bytes1={old_bytes_sum}, new_bytes1={new_bytes_sum} (-{pct:.2}%)"
+    );
+    assert_eq!(fail, 0, "corpus failures: {fail}");
 }

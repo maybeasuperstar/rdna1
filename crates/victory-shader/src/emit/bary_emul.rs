@@ -216,8 +216,8 @@ pub fn emulate_barycentrics(
     for e in &mut prims {
         e.interp = 1;
     }
-    if 4 * outputs.len() as u32 != layout.vertex_dwords
-        || 4 * prims.len() as u32 != layout.primitive_dwords
+    if super::mesh_layout::packed_dwords(&outputs) != layout.vertex_dwords
+        || super::mesh_layout::packed_dwords(&prims) != layout.primitive_dwords
     {
         return Err(unsupported(
             "a mesh program whose outputs are not those of its fallback",

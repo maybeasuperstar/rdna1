@@ -5326,9 +5326,9 @@ impl<'a> Lower<'a> {
     fn mesh_out_store_at(&mut self, out: u8, slot: V, dword: u32, vals: &[V]) {
         let mesh = self.s.mesh.expect("mesh");
         let (per_group, record) = match out {
-            MESH_VERTICES => (mesh.max_vertices, 4 * self.s.outputs.len() as u32),
+            MESH_VERTICES => (mesh.max_vertices, super::mesh_layout::packed_dwords(&self.s.outputs)),
             MESH_INDICES => (mesh.max_primitives, 3),
-            _ => (mesh.max_primitives, 4 * self.s.prims.len() as u32),
+            _ => (mesh.max_primitives, super::mesh_layout::packed_dwords(&self.s.prims)),
         };
         let c = self.cur;
         let g = self.mesh_group_id();
@@ -13076,14 +13076,16 @@ impl<'a> Lower<'a> {
             el.usage |= 1 << col;
             let comp = el.comp;
             if self.s.mesh_as_compute {
-                // The record holds every output's four dwords, raw bits.
+                // The record holds every output's packed dwords, raw bits.
                 let out = if primitive {
                     MESH_PRIMITIVES
                 } else {
                     MESH_VERTICES
                 };
+                let dword = super::mesh_layout::elem_dword_offset(elements(self, primitive), id)
+                    + u32::from(col);
                 let slot = self.mesh_thread();
-                self.mesh_out_store_at(out, slot, id as u32 * 4 + u32::from(col), &[x]);
+                self.mesh_out_store_at(out, slot, dword, &[x]);
                 continue;
             }
             let (suffix, x) = match comp {

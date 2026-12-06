@@ -17,17 +17,22 @@ use super::bitcode::{Attr, Bin, Cast, Term, V, pred};
 use super::container::SigElement;
 use super::shader::{MESH_OUT_SPACE, Shader};
 
-/// Writes the four-dword record elements `elements` of the raw buffer
+/// Writes the packed record elements `elements` of the raw buffer
 /// `t<register>` at byte `base` as outputs `first..`.
 fn copy_record(s: &mut Shader, register: u8, base: V, elements: &[SigElement], first: usize) {
     let e = s.entry;
     let i32t = s.t.i32;
     let h = s.mesh_in_handle(register);
+    let mut dword = 0u32;
     for (k, el) in elements.iter().enumerate() {
+        if el.cols == 0 {
+            continue;
+        }
+        let at = s.m.i32(dword * 4);
+        let off = s.m.bin(e, Bin::Add, base, at);
+        let loaded = load_vec(s, h, off, (1u8 << el.cols) - 1);
         for col in 0..el.cols {
-            let at = s.m.i32((k as u32 * 4 + u32::from(col)) * 4);
-            let off = s.m.bin(e, Bin::Add, base, at);
-            let x = load(s, h, off);
+            let x = s.m.extract(e, loaded, u32::from(col));
             let (suffix, x) = if el.comp == 9 {
                 (".f32", x)
             } else {
@@ -44,22 +49,28 @@ fn copy_record(s: &mut Shader, register: u8, base: V, elements: &[SigElement], f
                 &args,
             );
         }
+        dword += u32::from(el.cols);
     }
 }
 
-/// The dword at byte `off` of raw buffer `h`, as a float.
-fn load(s: &mut Shader, h: V, off: V) -> V {
+/// Up to four dwords at byte `off` of raw buffer `h`, as floats (`ResRet`).
+fn load_vec(s: &mut Shader, h: V, off: V, mask: u8) -> V {
     let e = s.entry;
-    let (u, mask, al) = (s.m.undef(s.t.i32), s.m.i8(1), s.m.i32(4));
-    let r = s.op(
+    let (u, mask, al) = (s.m.undef(s.t.i32), s.m.i8(mask), s.m.i32(4));
+    s.op(
         e,
         "rawBufferLoad.f32",
         Attr::ReadOnly,
         s.t.res_ret,
         139,
         &[h, off, u, mask, al],
-    );
-    s.m.extract(e, r, 0)
+    )
+}
+
+/// The dword at byte `off` of raw buffer `h`, as a float.
+fn load(s: &mut Shader, h: V, off: V) -> V {
+    let r = load_vec(s, h, off, 1);
+    s.m.extract(s.entry, r, 0)
 }
 
 /// The vertex shader for a mesh program with these output and
@@ -88,7 +99,7 @@ fn channel_at(
         .enumerate()
         .find(|(_, e)| e.name == name && e.index == index)?;
     (channel >= e.col && channel < e.col + e.cols)
-        .then(|| k as u32 * 4 + u32::from(channel - e.col))
+        .then(|| super::mesh_layout::elem_dword_offset(elements, k) + u32::from(channel - e.col))
 }
 
 /// [`vertex_shader`], also writing the pixel inputs that stand in for

@@ -4445,9 +4445,7 @@ impl State {
                 );
                 // SAFETY: an open list, live buffers, and the list's budget
                 // words writable by shaders (as the argument pass's).
-                unsafe {
-                    crate::mesh_indirect::record_live(l, live, &plan, args, count, base, notes);
-                }
+                crate::mesh_indirect::record_live(l, live, &plan, args, count, base, notes);
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
             }
