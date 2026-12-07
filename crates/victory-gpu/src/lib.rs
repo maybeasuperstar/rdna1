@@ -53,6 +53,8 @@ pub mod device;
 mod draw;
 #[cfg(windows)]
 mod bindcache;
+#[cfg(windows)]
+mod async_probe;
 pub mod dxgi;
 #[cfg(windows)]
 pub mod external;

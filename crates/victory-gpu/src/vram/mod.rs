@@ -311,6 +311,8 @@ fn report_process(now_ms: u64) {
     }
     #[cfg(windows)]
     crate::bindcache::report();
+    #[cfg(windows)]
+    crate::async_probe::report();
 }
 
 /// The pools of blocks of textures (the card's memory) and of their staging

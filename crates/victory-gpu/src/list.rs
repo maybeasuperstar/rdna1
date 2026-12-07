@@ -361,15 +361,16 @@ pub(crate) fn flush_mesh(this: This) {
         FLUSHES[why as usize][0].fetch_add(1, Relaxed);
         FLUSHES[why as usize][1].fetch_add(passes as u64, Relaxed);
     };
+    let continuing = why == FlushWhy::IndirectFull;
     match list.state.try_lock() {
         Ok(mut state) => {
             counted(state.mesh_batch_passes());
-            state.close_mesh_batch(current)
+            state.close_mesh_batch(current, continuing)
         }
         Err(std::sync::TryLockError::Poisoned(e)) => {
             let mut state = e.into_inner();
             counted(state.mesh_batch_passes());
-            state.close_mesh_batch(current)
+            state.close_mesh_batch(current, continuing)
         }
         Err(std::sync::TryLockError::WouldBlock) => {
             // The state is held up the stack: ended by a later call.
@@ -2038,7 +2039,7 @@ extern "system" fn ignored_state(_: This) {}
 /// set on the host list at once. Without a host GPU these do nothing.
 #[cfg(windows)]
 mod state {
-    use super::{FlushWhy, This, state_only, with_state_why};
+    use super::{FlushWhy, This, state_only, with_state_keep, with_state_why};
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -2053,7 +2054,11 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
-        with_state_why(this, FlushWhy::Topology, |list, s| s.set_topology(list, topology));
+        if crate::draw::mesh_batch_defer_om() {
+            with_state_keep(this, |list, s| s.set_topology(list, topology));
+        } else {
+            with_state_why(this, FlushWhy::Topology, |list, s| s.set_topology(list, topology));
+        }
     }
     pub(super) extern "system" fn viewports(
         this: This,
@@ -2068,16 +2073,31 @@ mod state {
         with_state_why(this, FlushWhy::ViewScissor, |list, s| s.set_scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
-        with_state_why(this, FlushWhy::StateOther, |list, s| {
-            // SAFETY: the title passes four floats or null.
-            s.set_blend_factor(list, unsafe { factor.as_ref() })
-        });
+        if crate::draw::mesh_batch_defer_om() {
+            with_state_keep(this, |list, s| {
+                // SAFETY: the title passes four floats or null.
+                s.set_blend_factor(list, unsafe { factor.as_ref() });
+            });
+        } else {
+            with_state_why(this, FlushWhy::StateOther, |list, s| {
+                // SAFETY: the title passes four floats or null.
+                s.set_blend_factor(list, unsafe { factor.as_ref() })
+            });
+        }
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
-        with_state_why(this, FlushWhy::StateOther, |list, s| s.set_stencil_ref(list, reference));
+        if crate::draw::mesh_batch_defer_om() {
+            with_state_keep(this, |list, s| s.set_stencil_ref(list, reference));
+        } else {
+            with_state_why(this, FlushWhy::StateOther, |list, s| s.set_stencil_ref(list, reference));
+        }
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
-        with_state_why(this, FlushWhy::StateOther, |list, s| s.set_depth_bounds(list, min, max));
+        if crate::draw::mesh_batch_defer_om() {
+            with_state_keep(this, |list, s| s.set_depth_bounds(list, min, max));
+        } else {
+            with_state_why(this, FlushWhy::StateOther, |list, s| s.set_depth_bounds(list, min, max));
+        }
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
         state_only(this, |s| s.set_heaps(items(heaps, count)));

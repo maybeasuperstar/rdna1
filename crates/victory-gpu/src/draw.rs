@@ -470,6 +470,10 @@ pub(crate) struct State {
     /// The indirect mesh passes batched so far, if a batch is open
     /// ([`MeshBatch`], `VICTORY_MESH_BATCH`).
     mesh_batch: Option<Box<MeshBatch>>,
+    /// Continuous run of `MeshBatch`es closed back-to-back on `IndirectFull`
+    /// (`crate::async_probe`).
+    mesh_run_batches: u32,
+    mesh_run_passes: u32,
 }
 
 /// What the title had set for a batched pass ([`MeshBatch`]): what the calls
@@ -484,9 +488,59 @@ struct Bound {
     index: IndexView,
 }
 
+/// OM blend/stencil/depth-bounds state captured across deferred calls inside
+/// an open [`MeshBatch`] (`VICTORY_MESH_BATCH_DEFER_OM=1`).
+#[derive(Clone, Copy, Debug, Default)]
+struct OmState {
+    blend: Option<[f32; 4]>,
+    stencil: Option<u32>,
+    depth_bounds: Option<[f32; 2]>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct OmDiff {
+    blend: Option<Option<[f32; 4]>>,
+    stencil: Option<u32>,
+    depth_bounds: Option<[f32; 2]>,
+}
+
+fn same_f32_arr<const N: usize>(a: Option<[f32; N]>, b: Option<[f32; N]>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.iter().zip(y.iter()).all(|(u, v)| u.to_bits() == v.to_bits()),
+        _ => false,
+    }
+}
+
+impl OmState {
+    fn diff(cur: Self, want: Self) -> OmDiff {
+        OmDiff {
+            blend: (!same_f32_arr(cur.blend, want.blend)).then_some(want.blend),
+            stencil: (cur.stencil != want.stencil).then(|| want.stencil.unwrap_or(0)),
+            depth_bounds: (!same_f32_arr(cur.depth_bounds, want.depth_bounds))
+                .then(|| want.depth_bounds.unwrap_or([0.0, 1.0])),
+        }
+    }
+}
+
+fn apply_om_diff(list: &HostList, cur: &mut OmState, want: OmState) {
+    let d = OmState::diff(*cur, want);
+    if let Some(blend) = d.blend {
+        crate::draw::blend_factor(list, blend.as_ref());
+    }
+    if let Some(reference) = d.stencil {
+        crate::draw::stencil_ref(list, reference);
+    }
+    if let Some([min, max]) = d.depth_bounds {
+        crate::draw::depth_bounds(list, min, max);
+    }
+    *cur = want;
+}
+
 /// One pass of a [`MeshBatch`]: what its compute and draw executions need.
 struct BatchedPass {
     bound: Bound,
+    om: OmState,
     /// Its host pipeline, held (the title may release the pipeline first).
     held: crate::pipeline::HeldPipeline,
     commands: ID3D12Resource,
@@ -525,6 +579,10 @@ struct MeshBatch {
     /// counter, zeroed when the batch opened, and no UAV barrier stands
     /// between them (`VICTORY_MESH_ATOMIC`, `crate::mesh_indirect::atomic_on`).
     atomic: bool,
+    /// OM state currently set on the host command list when the batch opened.
+    host_om: OmState,
+    /// Whether the title updated primitive topology while this batch was open.
+    topology_dirty: bool,
 }
 
 /// Indirect mesh passes batched and batches closed since the frame line
@@ -546,6 +604,23 @@ static MESH_ATOMIC: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// [`MESH_ATOMIC`] since the last call.
 pub(crate) fn take_mesh_atomic() -> [u64; 4] {
     [0, 1, 2, 3].map(|i| MESH_ATOMIC[i].swap(0, Ordering::Relaxed))
+}
+
+/// `VICTORY_MESH_BATCH_DEFER_OM=1` (Fase 0): keeps an open [`MeshBatch`]
+/// open across `OMSetBlendFactor`, `OMSetStencilRef`, `OMSetDepthBounds`,
+/// and `IASetPrimitiveTopology`, applying per-pass OM changes during the
+/// draw phase of [`State::close_mesh_batch`] and restoring final state after.
+pub(crate) fn mesh_batch_defer_om() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_MESH_BATCH_DEFER_OM").is_some_and(|v| v != "0");
+        if on {
+            tracing::info!(
+                "mesh batch defers OM blend/stencil/depth-bounds and topology (VICTORY_MESH_BATCH_DEFER_OM=1)"
+            );
+        }
+        on
+    })
 }
 
 /// `VICTORY_MESH_BATCH=<K>`: the most indirect mesh passes in one batch
@@ -1464,6 +1539,10 @@ impl State {
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
         self.topology = topology;
         self.topology_set = true;
+        if let Some(batch) = &mut self.mesh_batch {
+            batch.topology_dirty = true;
+            return;
+        }
         let host = match topology {
             RECTANGLES => 4,
             TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
@@ -1663,18 +1742,35 @@ impl State {
         crate::draw::scissors(list, rects);
     }
 
+    fn om_now(&self) -> OmState {
+        OmState {
+            blend: self.blend,
+            stencil: self.stencil,
+            depth_bounds: self.depth_bounds,
+        }
+    }
+
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
         self.blend = factor.copied();
+        if self.mesh_batch.is_some() {
+            return;
+        }
         crate::draw::blend_factor(list, factor);
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
         self.stencil = Some(reference);
+        if self.mesh_batch.is_some() {
+            return;
+        }
         crate::draw::stencil_ref(list, reference);
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
         self.depth_bounds = Some([min, max]);
+        if self.mesh_batch.is_some() {
+            return;
+        }
         crate::draw::depth_bounds(list, min, max);
     }
 
@@ -4171,19 +4267,32 @@ impl State {
         self.mesh_batch_passes() >= mesh_batch_limit() as usize
     }
 
+    /// Flushes any accumulated back-to-back `MeshBatch` run metrics.
+    pub(crate) fn finish_mesh_run(&mut self) {
+        if self.mesh_run_batches > 0 {
+            crate::async_probe::note_run(self.mesh_run_batches, self.mesh_run_passes);
+            self.mesh_run_batches = 0;
+            self.mesh_run_passes = 0;
+        }
+    }
+
     /// The open batch, given up unrecorded (the title's list is reset).
     pub(crate) fn drop_mesh_batch(&mut self) {
         self.mesh_batch = None;
+        self.finish_mesh_run();
     }
 
     /// Ends the open batch ([`MeshBatch`]), if one is, in host list `list`
     /// (the one its argument passes went into): every pass's program run
     /// as compute, then every draw, each with what the title had set for its
     /// pass; then what the title set since is back.
-    pub(crate) fn close_mesh_batch(&mut self, list: &HostList) {
+    pub(crate) fn close_mesh_batch(&mut self, list: &HostList, continuing: bool) {
         let Some(batch) = self.mesh_batch.take() else {
             return;
         };
+        let batch_passes = batch.passes.len() as u32;
+        self.mesh_run_batches = self.mesh_run_batches.saturating_add(1);
+        self.mesh_run_passes = self.mesh_run_passes.saturating_add(batch_passes);
         let (uav, argument, read) = (
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
@@ -4209,7 +4318,21 @@ impl State {
             let (Some(f), false) = (&p.fallback, p.compute) else { continue };
             let Some(signatures) = &f.signatures else { continue };
             self.restore(&pass.bound);
-            if phase!("mf: bind compute", self.bind_as(list, p, &f.compute, &p.stages[..1], false, true)) {
+            crate::async_probe::begin_cs_pass();
+            let bound_ok = phase!("mf: bind compute", self.bind_as(list, p, &f.compute, &p.stages[..1], false, true));
+            if crate::async_probe::on() {
+                let stage = &p.stages[0];
+                let uses_mem = stage
+                    .translated()
+                    .host
+                    .root_srvs
+                    .contains(&victory_shader::emit::SLOT_MEMORY);
+                let has_root_uav = stage.root_uavs.iter().any(|&(slot, _)| {
+                    slot != victory_shader::emit::SLOT_READS && slot != victory_shader::emit::SLOT_FAULTS
+                });
+                crate::async_probe::end_cs_pass(uses_mem, has_root_uav);
+            }
+            if bound_ok {
                 *ran = true;
                 // SAFETY: an open list with the compute pass bound and the
                 // commands in INDIRECT_ARGUMENT.
@@ -4230,6 +4353,8 @@ impl State {
         );
         mesh_stage(list, "batch draw");
         let mut drew_any = false;
+        let mut cur_om = batch.host_om;
+        let final_om = self.om_now();
         for (pass, &ran) in batch.passes.iter().zip(&ran) {
             let Some(p) = pass.held.get().filter(|_| ran) else { continue };
             let Some(signatures) = p.fallback.as_ref().and_then(|f| f.signatures.as_ref()) else { continue };
@@ -4238,6 +4363,7 @@ impl State {
                 continue;
             }
             drew_any = true;
+            apply_om_diff(list, &mut cur_om, pass.om);
             self.mesh_scissor(list, true);
             #[cfg(feature = "diagnostics")]
             list.ran_indirect(p.pso.as_raw() as usize, &p.name, 10, pass.records, &self.user);
@@ -4264,8 +4390,9 @@ impl State {
             self.mesh_scissor(list, false);
         }
         self.restore(&now);
+        apply_om_diff(list, &mut cur_om, final_om);
         // Later draws keep the title's topology.
-        if drew_any && self.topology_set {
+        if (drew_any || batch.topology_dirty) && self.topology_set {
             self.set_topology(list, self.topology);
         }
         // Back in UNORDERED_ACCESS, where the list's chunks rest.
@@ -4290,6 +4417,9 @@ impl State {
         }
         list.mesh_scratch_recycle();
         MESH_BATCHED[1].fetch_add(1, Ordering::Relaxed);
+        if !continuing {
+            self.finish_mesh_run();
+        }
     }
 
     /// [`State::indirect_mesh_fallback`] in a batch ([`MeshBatch`]), opened
@@ -4346,6 +4476,8 @@ impl State {
                     commands: Vec::new(),
                     passes: Vec::new(),
                     atomic,
+                    host_om: self.om_now(),
+                    topology_dirty: false,
                 })
             }
         };
@@ -4435,6 +4567,7 @@ impl State {
         self.bind_cache.invalidate_roots(true);
         batch.passes.push(BatchedPass {
             bound: self.bound_now(),
+            om: self.om_now(),
             held,
             commands: commands.buffer,
             offset: commands.offset,
@@ -5630,6 +5763,9 @@ impl State {
             } else {
                 why("mesh fallback could not run");
             }
+            if self.mesh_batch.is_none() && self.mesh_run_batches > 0 {
+                self.finish_mesh_run();
+            }
             return ran;
         }
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
@@ -5897,6 +6033,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
+        crate::async_probe::note_readable_buf();
         shadow.refresh(list, address, len);
         if kind == ResourceType::Uav {
             // A shader that cannot store to buffers leaves the range as
@@ -5935,11 +6072,17 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                 crate::texture::upload_from(list, *resource as This, first);
             }
             // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(*resource as This, false, false);
+            let used_twin = list.twin_use(*resource as This, false, false);
             // The depth target the draw only tests is read in both ways at
             // once: both read states, which its preparation asks for too.
             let (tested, _) = TESTED_DEPTH.get();
-            let state = if tested != 0 && tested == *resource {
+            let tested_match = tested != 0 && tested == *resource;
+            if crate::async_probe::on() {
+                let rt_ds_uav = crate::resource::host_copy(*resource as This)
+                    .is_some_and(|t| t.flags() & 0x7 != 0);
+                crate::async_probe::note_readable_tex_srv(rt_ds_uav, used_twin || tested_match);
+            }
+            let state = if tested_match {
                 TESTED_DEPTH.set((tested, true));
                 DEPTH_READ | SHADER_RESOURCE
             } else {
@@ -5962,6 +6105,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             }
         }
         (View::Unordered(resource, _, _), ResourceType::Uav) => {
+            crate::async_probe::note_readable_tex_uav();
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(*resource as This);
             // Some compute-written textures are also read by the title CPU.
@@ -6369,5 +6513,122 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+}
+
+#[cfg(test)]
+mod om_defer_tests {
+    use super::{OmDiff, OmState};
+
+    #[derive(Debug, PartialEq)]
+    enum OmEmit {
+        Blend(Option<[f32; 4]>),
+        Stencil(u32),
+        DepthBounds([f32; 2]),
+    }
+
+    fn simulate_diff(cur: &mut OmState, want: OmState, log: &mut Vec<OmEmit>) {
+        let d = OmState::diff(*cur, want);
+        if let Some(blend) = d.blend {
+            log.push(OmEmit::Blend(blend));
+        }
+        if let Some(reference) = d.stencil {
+            log.push(OmEmit::Stencil(reference));
+        }
+        if let Some(bounds) = d.depth_bounds {
+            log.push(OmEmit::DepthBounds(bounds));
+        }
+        *cur = want;
+    }
+
+    #[test]
+    fn identical_om_states_emit_noop_including_signed_zero() {
+        let same = OmState {
+            blend: Some([0.0, 1.0, 0.5, 0.25]),
+            stencil: Some(7),
+            depth_bounds: Some([0.0, 1.0]),
+        };
+        assert_eq!(OmState::diff(same, same), OmDiff::default());
+        assert_eq!(OmState::diff(OmState::default(), OmState::default()), OmDiff::default());
+
+        let neg_zero = OmState {
+            blend: Some([-0.0, 1.0, 0.5, 0.25]),
+            stencil: Some(7),
+            depth_bounds: Some([-0.0, 1.0]),
+        };
+        assert_eq!(
+            OmState::diff(same, neg_zero),
+            OmDiff {
+                blend: Some(Some([-0.0, 1.0, 0.5, 0.25])),
+                stencil: None,
+                depth_bounds: Some([-0.0, 1.0]),
+            }
+        );
+    }
+
+    #[test]
+    fn none_to_some_and_some_to_none_emit_expected_defaults() {
+        let none = OmState::default();
+        let active = OmState {
+            blend: Some([0.1, 0.2, 0.3, 0.4]),
+            stencil: Some(0x55),
+            depth_bounds: Some([0.2, 0.8]),
+        };
+        assert_eq!(
+            OmState::diff(none, active),
+            OmDiff {
+                blend: Some(Some([0.1, 0.2, 0.3, 0.4])),
+                stencil: Some(0x55),
+                depth_bounds: Some([0.2, 0.8]),
+            }
+        );
+        assert_eq!(
+            OmState::diff(active, none),
+            OmDiff {
+                blend: Some(None),
+                stencil: Some(0),
+                depth_bounds: Some([0.0, 1.0]),
+            }
+        );
+    }
+
+    #[test]
+    fn multipass_batch_emits_minimal_transitions_and_restores_final_state() {
+        let host_om = OmState {
+            blend: None,
+            stencil: Some(1),
+            depth_bounds: Some([0.0, 1.0]),
+        };
+        let pass0 = host_om;
+        let pass1 = OmState {
+            blend: Some([1.0, 1.0, 1.0, 1.0]),
+            stencil: Some(3),
+            depth_bounds: Some([0.0, 1.0]),
+        };
+        let pass2 = pass1;
+        let final_om = OmState {
+            blend: Some([0.5, 0.5, 0.5, 1.0]),
+            stencil: Some(1),
+            depth_bounds: Some([0.1, 0.9]),
+        };
+
+        let mut cur = host_om;
+        let mut log = Vec::new();
+        for pass in [pass0, pass1, pass2] {
+            simulate_diff(&mut cur, pass, &mut log);
+        }
+        simulate_diff(&mut cur, final_om, &mut log);
+
+        assert_eq!(
+            log,
+            vec![
+                OmEmit::Blend(Some([1.0, 1.0, 1.0, 1.0])),
+                OmEmit::Stencil(3),
+                OmEmit::Blend(Some([0.5, 0.5, 0.5, 1.0])),
+                OmEmit::Stencil(1),
+                OmEmit::DepthBounds([0.1, 0.9]),
+            ]
+        );
+        assert_eq!(cur.stencil, final_om.stencil);
     }
 }
