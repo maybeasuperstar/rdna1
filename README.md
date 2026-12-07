@@ -75,10 +75,12 @@ cargo build --release -p victory --features ab
 ```
 
 Translate the shaders once, ahead of time, with the same cache and display
-settings you will run with:
+settings you will run with. The shaders are in your game dump: the archive is
+`shaders.rpf`, in the root folder next to the title's executable. Point the
+command at that file, or at the whole dump folder (it scans it):
 
 ```powershell
-target\release\victory.exe shaders <the shader archives>
+target\release\victory.exe shaders <path of your dump>\shaders.rpf
 ```
 
 Then run (the full environment used for the numbers above, for an RX 5600 XT;
