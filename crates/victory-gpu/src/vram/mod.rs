@@ -349,6 +349,34 @@ fn report_pools() {
         free_piece = crate::pool::has_free_piece(),
         "texture pools"
     );
+    let sizes = crate::pool::size_stats();
+    if sizes.live_pieces > 0 {
+        let class_blocks = crate::pool::class_blocks();
+        tracing::info!(
+            live_pieces = sizes.live_pieces,
+            alloc_mb = mb(sizes.alloc_bytes),
+            footprint_mb = mb(sizes.footprint_bytes),
+            small_alloc_mb = mb(sizes.small_alloc_bytes),
+            savable_all_mb = mb(sizes.savable_all_bytes()),
+            savable_mips_lt5_mb = mb(sizes.savable_mips_lt5_bytes),
+            savable_mips_ge5_mb = mb(sizes.savable_mips_ge5_bytes),
+            peak_savable_mb = mb(sizes.peak_savable_bytes),
+            small_4k = sizes.small_buckets[0],
+            small_8k = sizes.small_buckets[1],
+            small_16k = sizes.small_buckets[2],
+            small_32k = sizes.small_buckets[3],
+            small_64k = sizes.small_buckets[4],
+            medium_128k = sizes.medium_buckets[0],
+            medium_384k = sizes.medium_buckets[1],
+            mips_1 = sizes.mip_buckets[0],
+            mips_2_4 = sizes.mip_buckets[1],
+            mips_ge5 = sizes.mip_buckets[2],
+            classes_on = crate::pool::pool_classes(),
+            medium_on = crate::pool::pool_medium(),
+            class_blocks = ?class_blocks,
+            "texture pool sizes"
+        );
+    }
     report_zombies();
 }
 

@@ -45,6 +45,8 @@ fn texture_block() -> u64 {
 /// texture, so a free piece is a free place, and a larger texture is a placed
 /// allocation of its own that goes back to the card when it is let go.
 pub(crate) const PIECE: u64 = 64 << 10;
+const MEDIUM_128K: u64 = 128 << 10;
+const MEDIUM_384K: u64 = 384 << 10;
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
 /// The same while the card has room ([`room`]); the pools' own `most` caps it.
@@ -176,6 +178,66 @@ pub(crate) fn staging_on() -> bool {
     *ON.get_or_init(|| pool_switch("VICTORY_STAGING_POOL"))
 }
 
+/// Whether textures of 32 KiB or less are segregated into power-of-two
+/// size-class blocks (`4K`, `8K`, `16K`, `32K`) and larger pooled textures into
+/// `64K` blocks (`VICTORY_POOL_CLASSES=1`, default `0`). Read once so mid-run
+/// A/B toggles cannot mix class-tagged and untagged blocks.
+pub(crate) fn pool_classes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_CLASSES").is_some_and(|v| v != "0" && !v.is_empty()))
+}
+
+/// Whether medium textures (`64..=128 KiB` and `256..=384 KiB`) are also
+/// segregated into `128K` and `384K` pool classes (`VICTORY_POOL_MEDIUM=1`,
+/// default `0`; requires `VICTORY_POOL_CLASSES=1`). Targets AMD RDNA1's
+/// `256 KiB` committed-allocation granularity waste (`RAIO-X-RMV-VRAM.md §7`).
+pub(crate) fn pool_medium() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        pool_classes()
+            && std::env::var_os("VICTORY_POOL_MEDIUM").is_some_and(|v| v != "0" && !v.is_empty())
+    })
+}
+
+fn medium_class_for(size: u64) -> Option<u64> {
+    if size > PIECE && size <= MEDIUM_128K {
+        Some(MEDIUM_128K)
+    } else if size > (256 << 10) && size <= MEDIUM_384K {
+        Some(MEDIUM_384K)
+    } else {
+        None
+    }
+}
+
+/// Maximum effective mip count allowed in sub-64 KiB classes when
+/// `VICTORY_POOL_CLASSES=1` (`VICTORY_POOL_CLASSES_MAX_MIPS`, default `0` =
+/// unlimited). Textures exceeding this stay in the 64 KiB class at 64 KiB
+/// alignment.
+fn pool_classes_max_mips() -> u16 {
+    static MAX: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("VICTORY_POOL_CLASSES_MAX_MIPS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// Effective mip count in D3D12 (`MipLevels == 0` means the full mip chain).
+fn effective_mips(d: &D3D12_RESOURCE_DESC) -> u16 {
+    match d.MipLevels {
+        0 => {
+            let depth = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+                u64::from(d.DepthOrArraySize)
+            } else {
+                1
+            };
+            (64 - d.Width.max(u64::from(d.Height)).max(depth).max(1).leading_zeros()) as u16
+        }
+        n => n,
+    }
+}
+
 /// How many blocks of textures are made ahead, so that one has been there
 /// for a while when its first piece is taken (`VICTORY_RIPE_BLOCKS`, 1 block
 /// of 16 MiB, was 12 of 64 MiB; 0: none, and new blocks are used at once, as
@@ -276,6 +338,9 @@ pub(crate) struct Piece {
 struct Block<B> {
     memory: B,
     free: Ranges,
+    /// Piece size class this block is currently serving (`Some(4K..=64K)` when
+    /// `VICTORY_POOL_CLASSES=1`, `None` when empty or unsegregated).
+    piece_size: Option<u64>,
     /// The end of the highest piece ever taken: above it the memory is as
     /// it was made (zeros).
     used_to: u64,
@@ -351,6 +416,21 @@ impl<B: Clone> Pool<B> {
         align: u64,
         now: u64,
         ripe: Ripe,
+        make: impl FnMut() -> Option<B>,
+    ) -> Option<(Piece, B, bool)> {
+        self.take_ripe_class(len, align, None, now, ripe, make)
+    }
+
+    /// Like [`Pool::take_ripe`], segregated by optional piece size `class`:
+    /// prefers ripe blocks already serving `class`, then ripe empty (`None`)
+    /// blocks, then unripe blocks (same class before `None`, oldest first).
+    fn take_ripe_class(
+        &mut self,
+        len: u64,
+        align: u64,
+        class: Option<u64>,
+        now: u64,
+        ripe: Ripe,
         mut make: impl FnMut() -> Option<B>,
     ) -> Option<(Piece, B, bool)> {
         // With blocks made ahead, what would be an allocation of its own (and
@@ -364,18 +444,42 @@ impl<B: Clone> Pool<B> {
             if let Some(block) = block
                 && !block.draining
                 && ripe.is(block)
+                && block.piece_size == class
                 && let Some(start) = block.free.take(len, align)
             {
                 found = Some((i, start));
                 break;
             }
         }
+        if found.is_none() && class.is_some() {
+            for (i, block) in self.blocks.iter_mut().enumerate() {
+                if let Some(block) = block
+                    && !block.draining
+                    && ripe.is(block)
+                    && block.piece_size.is_none()
+                    && let Some(start) = block.free.take(len, align)
+                {
+                    found = Some((i, start));
+                    break;
+                }
+            }
+        }
         if found.is_none() && ripe.ahead > 0 {
-            // The one that has been there the longest.
-            let mut unripe: Vec<(u64, usize)> =
-                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref().filter(|b| !b.draining)?.made, i))).collect();
+            // The oldest eligible block, preferring ones already in this class
+            // over claiming an empty `None` spare.
+            let mut unripe: Vec<(bool, u64, usize)> = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| {
+                    let b = b
+                        .as_ref()
+                        .filter(|b| !b.draining && (b.piece_size == class || (class.is_some() && b.piece_size.is_none())))?;
+                    Some((b.piece_size.is_none(), b.made, i))
+                })
+                .collect();
             unripe.sort_unstable();
-            found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+            found = unripe.into_iter().find_map(|(_, _, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
         }
         let (i, start) = match found {
             Some(found) => found,
@@ -400,6 +504,9 @@ impl<B: Clone> Pool<B> {
             }
         }
         let block = self.blocks[i].as_mut()?;
+        if class.is_some() && block.piece_size.is_none() {
+            block.piece_size = class;
+        }
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
         block.held += 1;
@@ -432,8 +539,16 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] =
-            Some(Block { memory, free: Ranges::new(self.block), used_to: 0, held: 0, draining: false, made, since: crate::host::now_ms() });
+        self.blocks[i] = Some(Block {
+            memory,
+            free: Ranges::new(self.block),
+            piece_size: None,
+            used_to: 0,
+            held: 0,
+            draining: false,
+            made,
+            since: crate::host::now_ms(),
+        });
         self.created += 1;
         self.peak = self.peak.max(self.blocks());
         self.sync();
@@ -443,12 +558,19 @@ impl<B: Clone> Pool<B> {
     /// Whether some block has a free place for `len` bytes at a multiple of
     /// `align`, as [`Pool::take`] would find it (pieces that rested long
     /// enough are free first).
+    #[cfg_attr(not(test), allow(dead_code))]
     fn has_room(&mut self, len: u64, align: u64, now: u64) -> bool {
+        self.has_room_in(len, align, None, now)
+    }
+
+    /// Like [`Pool::has_room`], restricted to blocks serving `class` or empty
+    /// (`None`) blocks when `class` is `Some`.
+    fn has_room_in(&mut self, len: u64, align: u64, class: Option<u64>, now: u64) -> bool {
         self.rested(now);
         self.blocks
             .iter()
             .flatten()
-            .filter(|b| !b.draining)
+            .filter(|b| !b.draining && (b.piece_size == class || (class.is_some() && b.piece_size.is_none())))
             .any(|b| b.free.0.iter().any(|(&start, &size)| start.next_multiple_of(align) + len <= start + size))
     }
 
@@ -511,6 +633,8 @@ impl<B: Clone> Pool<B> {
                     if spare > most {
                         *block = None;
                         returned += 1;
+                    } else {
+                        b.piece_size = None;
                     }
                 }
             }
@@ -624,6 +748,145 @@ fn room_for_block(bytes: u64) -> bool {
 /// Bytes of the pieces textures hold now.
 static HELD: AtomicU64 = AtomicU64::new(0);
 
+/// Live accounting of actual texture footprints and 4 KiB-aligned sizes
+/// inside the 64 KiB pool pieces (`DESIGN-FASE3-CPU-GPU.md §7.23`, zero
+/// behavior change).
+struct SizeCounters {
+    live_pieces: AtomicU64,
+    footprint_bytes: AtomicU64,
+    small_alloc_bytes: AtomicU64,
+    savable_mips_lt5_bytes: AtomicU64,
+    savable_mips_ge5_bytes: AtomicU64,
+    peak_savable_bytes: AtomicU64,
+    small_buckets: [AtomicU64; 5],
+    medium_buckets: [AtomicU64; 2],
+    mip_buckets: [AtomicU64; 3],
+}
+
+/// Snapshot of live pool texture sizing and potential savings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SizeStats {
+    pub(crate) live_pieces: u64,
+    pub(crate) alloc_bytes: u64,
+    pub(crate) footprint_bytes: u64,
+    pub(crate) small_alloc_bytes: u64,
+    pub(crate) savable_mips_lt5_bytes: u64,
+    pub(crate) savable_mips_ge5_bytes: u64,
+    pub(crate) peak_savable_bytes: u64,
+    pub(crate) small_buckets: [u64; 5],
+    pub(crate) medium_buckets: [u64; 2],
+    pub(crate) mip_buckets: [u64; 3],
+}
+
+impl SizeStats {
+    pub(crate) fn savable_all_bytes(&self) -> u64 {
+        self.savable_mips_lt5_bytes.saturating_add(self.savable_mips_ge5_bytes)
+    }
+}
+
+impl SizeCounters {
+    const fn new() -> Self {
+        Self {
+            live_pieces: AtomicU64::new(0),
+            footprint_bytes: AtomicU64::new(0),
+            small_alloc_bytes: AtomicU64::new(0),
+            savable_mips_lt5_bytes: AtomicU64::new(0),
+            savable_mips_ge5_bytes: AtomicU64::new(0),
+            peak_savable_bytes: AtomicU64::new(0),
+            small_buckets: [const { AtomicU64::new(0) }; 5],
+            medium_buckets: [const { AtomicU64::new(0) }; 2],
+            mip_buckets: [const { AtomicU64::new(0) }; 3],
+        }
+    }
+
+    fn small_bucket(bytes: u64) -> usize {
+        if bytes <= 4 << 10 {
+            0
+        } else if bytes <= 8 << 10 {
+            1
+        } else if bytes <= 16 << 10 {
+            2
+        } else if bytes <= 32 << 10 {
+            3
+        } else {
+            4
+        }
+    }
+
+    fn mip_bucket(mips: u16) -> usize {
+        if mips <= 1 {
+            0
+        } else if mips <= 4 {
+            1
+        } else {
+            2
+        }
+    }
+
+    fn add(&self, piece_len: u64, footprint: u32, small_alloc: u32, mips: u16) {
+        let small = u64::from(small_alloc);
+        let savable = piece_len.saturating_sub(small);
+        self.live_pieces.fetch_add(1, Ordering::Relaxed);
+        self.footprint_bytes.fetch_add(u64::from(footprint), Ordering::Relaxed);
+        self.small_alloc_bytes.fetch_add(small, Ordering::Relaxed);
+        if small <= PIECE {
+            self.small_buckets[Self::small_bucket(small)].fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.medium_buckets[usize::from(small > MEDIUM_128K)].fetch_add(1, Ordering::Relaxed);
+        }
+        self.mip_buckets[Self::mip_bucket(mips)].fetch_add(1, Ordering::Relaxed);
+        if mips < 5 {
+            self.savable_mips_lt5_bytes.fetch_add(savable, Ordering::Relaxed);
+        } else {
+            self.savable_mips_ge5_bytes.fetch_add(savable, Ordering::Relaxed);
+        }
+        let total_savable = self.savable_mips_lt5_bytes.load(Ordering::Relaxed)
+            .saturating_add(self.savable_mips_ge5_bytes.load(Ordering::Relaxed));
+        self.peak_savable_bytes.fetch_max(total_savable, Ordering::Relaxed);
+    }
+
+    fn sub(&self, piece_len: u64, footprint: u32, small_alloc: u32, mips: u16) {
+        let small = u64::from(small_alloc);
+        let savable = piece_len.saturating_sub(small);
+        self.live_pieces.fetch_sub(1, Ordering::Relaxed);
+        self.footprint_bytes.fetch_sub(u64::from(footprint), Ordering::Relaxed);
+        self.small_alloc_bytes.fetch_sub(small, Ordering::Relaxed);
+        if small <= PIECE {
+            self.small_buckets[Self::small_bucket(small)].fetch_sub(1, Ordering::Relaxed);
+        } else {
+            self.medium_buckets[usize::from(small > MEDIUM_128K)].fetch_sub(1, Ordering::Relaxed);
+        }
+        self.mip_buckets[Self::mip_bucket(mips)].fetch_sub(1, Ordering::Relaxed);
+        if mips < 5 {
+            self.savable_mips_lt5_bytes.fetch_sub(savable, Ordering::Relaxed);
+        } else {
+            self.savable_mips_ge5_bytes.fetch_sub(savable, Ordering::Relaxed);
+        }
+    }
+
+    fn snapshot(&self, alloc_bytes: u64) -> SizeStats {
+        SizeStats {
+            live_pieces: self.live_pieces.load(Ordering::Relaxed),
+            alloc_bytes,
+            footprint_bytes: self.footprint_bytes.load(Ordering::Relaxed),
+            small_alloc_bytes: self.small_alloc_bytes.load(Ordering::Relaxed),
+            savable_mips_lt5_bytes: self.savable_mips_lt5_bytes.load(Ordering::Relaxed),
+            savable_mips_ge5_bytes: self.savable_mips_ge5_bytes.load(Ordering::Relaxed),
+            peak_savable_bytes: self.peak_savable_bytes.load(Ordering::Relaxed),
+            small_buckets: std::array::from_fn(|i| self.small_buckets[i].load(Ordering::Relaxed)),
+            medium_buckets: std::array::from_fn(|i| self.medium_buckets[i].load(Ordering::Relaxed)),
+            mip_buckets: std::array::from_fn(|i| self.mip_buckets[i].load(Ordering::Relaxed)),
+        }
+    }
+}
+
+static SIZE_COUNTERS: SizeCounters = SizeCounters::new();
+
+/// Snapshot of live 64 KiB pool texture sizing and potential savings.
+pub(crate) fn size_stats() -> SizeStats {
+    SIZE_COUNTERS.snapshot(held_bytes())
+}
+
 /// Bytes of the texture blocks no texture holds: the card's memory in use
 /// by us that new textures take first.
 pub(crate) fn texture_room() -> u64 {
@@ -681,10 +944,54 @@ pub(crate) fn draining() -> usize {
     DRAINING.load(Ordering::Relaxed)
 }
 
+fn has_free_piece_in<B: Clone>(pool: &mut Pool<B>, textures_enabled: bool, classes_enabled: bool, now: u64) -> bool {
+    textures_enabled && pool.has_room_in(PIECE, PIECE, classes_enabled.then_some(PIECE), now)
+}
+
+/// Whether a texture needing `need` bytes belongs to an enabled pool class.
+pub(crate) fn pools_size(need: u64) -> bool {
+    textures_on() && (need <= PIECE || (pool_medium() && medium_class_for(need).is_some()))
+}
+
 /// Whether a block of textures has a free piece: a texture of [`PIECE`] bytes
 /// or less can be cut from the blocks there are, with no new block.
 pub(crate) fn has_free_piece() -> bool {
-    textures_on() && lock(&TEXTURES).has_room(PIECE, PIECE, now())
+    textures_on() && has_free_piece_in(&mut lock(&TEXTURES), true, pool_classes(), now())
+}
+
+/// Like [`has_free_piece`], checking the matching class (`<= 64K` or `128K`/`384K`) for `need`.
+pub(crate) fn has_free_piece_for(need: u64) -> bool {
+    if !textures_on() {
+        return false;
+    }
+    if need <= PIECE {
+        return has_free_piece_in(&mut lock(&TEXTURES), true, pool_classes(), now());
+    }
+    if pool_medium()
+        && let Some(class) = medium_class_for(need)
+    {
+        return lock(&TEXTURES).has_room_in(class, PIECE, Some(class), now());
+    }
+    false
+}
+
+/// Live texture pool blocks by size class: `[4K, 8K, 16K, 32K, 64K, 128K, 384K, empty/unsegregated]`.
+pub(crate) fn class_blocks() -> [usize; 8] {
+    let mut counts = [0usize; 8];
+    for b in lock(&TEXTURES).blocks.iter().flatten() {
+        let idx = match b.piece_size {
+            Some(4096) => 0,
+            Some(8192) => 1,
+            Some(16384) => 2,
+            Some(32768) => 3,
+            Some(PIECE) => 4,
+            Some(MEDIUM_128K) => 5,
+            Some(MEDIUM_384K) => 6,
+            _ => 7,
+        };
+        counts[idx] += 1;
+    }
+    counts
 }
 
 /// The pieces each block of textures holds now, by block number (`0` for a
@@ -789,6 +1096,9 @@ struct Reclaim {
     piece: Piece,
     /// The texture's address, the key in [`PIECES`].
     raw: usize,
+    footprint: u32,
+    small_alloc: u32,
+    mips: u16,
 }
 
 struct Methods([*const (); 3]);
@@ -827,6 +1137,7 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
             PIECES.lock().unwrap_or_else(|e| e.into_inner()).remove(&gone.raw);
             HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
+            SIZE_COUNTERS.sub(gone.piece.len, gone.footprint, gone.small_alloc, gone.mips);
             lock(&TEXTURES).give(gone.piece, now());
         }
         left
@@ -863,15 +1174,20 @@ fn small_placement() -> bool {
 #[cfg(feature = "diagnostics")]
 fn where_the_card_reads(heap: &ID3D12Heap, texture: &ID3D12Resource, piece: Piece) {
     static BLOCKS: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
-    static SAID: AtomicU64 = AtomicU64::new(0);
     let Some(base) = crate::book::address(texture) else { return };
     let Some(seen) = base.checked_sub(piece.start) else { return };
     let raw = heap.as_raw() as usize;
+    let block_bytes = texture_block();
     let block = {
         let mut blocks = BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
         match blocks.iter_mut().find(|b| b.0 == raw) {
             Some(b) => {
-                b.1 = b.1.min(seen);
+                // Guard against a reused heap pointer whose new VA lies above a freed heap.
+                if seen.saturating_sub(b.1) >= block_bytes {
+                    b.1 = seen;
+                } else {
+                    b.1 = b.1.min(seen);
+                }
                 b.1
             }
             None => {
@@ -892,12 +1208,32 @@ fn where_the_card_reads(heap: &ID3D12Heap, texture: &ID3D12Resource, piece: Piec
         // SAFETY: plain query of a valid description.
         unsafe { host.device.GetCopyableFootprints(&desc, 0, 1, 0, None, None, None, Some(&raw mut level)) };
     }
-    if into + level > piece.len {
-        let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+    let outside_piece = into >= piece.len;
+    let shifted_past_end = piece.len < PIECE && into > 0 && into + level > piece.len;
+    if outside_piece || shifted_past_end {
+        static SAID_WARN: AtomicU64 = AtomicU64::new(0);
+        let n = SAID_WARN.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 50 || n.is_power_of_two() {
-            // (Debug only: it assumes a texture's address is its block's
-            // start and its piece's offset, which this driver does not
-            // keep: 56 false alarms in run pool-1.)
+            tracing::warn!(
+                times = n,
+                base = format_args!("{base:#x}"),
+                piece_start = format_args!("{:#x}", piece.start),
+                piece_len = format_args!("{:#x}", piece.len),
+                into = format_args!("{into:#x}"),
+                first_level_bytes = format_args!("{level:#x}"),
+                width = desc.Width,
+                height = desc.Height,
+                levels = desc.MipLevels,
+                format = desc.Format.0,
+                "POOL: the card reads a pooled texture outside or past the end of its piece"
+            );
+        }
+    } else if into + level > piece.len {
+        static SAID_DEBUG: AtomicU64 = AtomicU64::new(0);
+        let n = SAID_DEBUG.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 50 || n.is_power_of_two() {
+            // (Debug only: `GetCopyableFootprints` applies 256 B linear row pitch, so narrow
+            // textures with `into == 0` can report `level > piece.len`: 56 false alarms in pool-1.)
             tracing::debug!(
                 times = n,
                 base = format_args!("{base:#x}"),
@@ -990,11 +1326,19 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
 }
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
-fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
+fn give_back_with(texture: &ID3D12Resource, piece: Piece, footprint: u32, small_alloc: u32, mips: u16) {
     const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
     let raw = texture.as_raw() as usize;
     PIECES.lock().unwrap_or_else(|e| e.into_inner()).insert(raw, piece.block);
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, raw }));
+    let made = Box::into_raw(Box::new(Reclaim {
+        methods: &RECLAIM.0,
+        references: AtomicU32::new(1),
+        piece,
+        raw,
+        footprint,
+        small_alloc,
+        mips,
+    }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
@@ -1005,6 +1349,109 @@ fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
             std::mem::forget(object);
         }
     }
+}
+
+/// Placement plan computed for a candidate pooled texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TexturePlacement {
+    len: u64,
+    align: u64,
+    class: Option<u64>,
+    resource_alignment: u64,
+    small_alloc: u64,
+}
+
+fn plan_texture_placement(
+    d: D3D12_RESOURCE_DESC,
+    classes_on: bool,
+    medium_on: bool,
+    max_mips: u16,
+    small_on: bool,
+    mut alloc_info: impl FnMut(D3D12_RESOURCE_DESC) -> D3D12_RESOURCE_ALLOCATION_INFO,
+) -> Option<TexturePlacement> {
+    let small_align = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
+    if !classes_on {
+        let mut q = d;
+        q.Alignment = if small_on { small_align } else { 0 };
+        let mut info = alloc_info(q);
+        if info.SizeInBytes == u64::MAX || info.Alignment != q.Alignment {
+            q.Alignment = 0;
+            info = alloc_info(q);
+        }
+        if info.SizeInBytes == u64::MAX || info.SizeInBytes > PIECE {
+            return None;
+        }
+        let small_alloc = if q.Alignment == small_align {
+            info.SizeInBytes
+        } else {
+            let mut ds = q;
+            ds.Alignment = small_align;
+            let si = alloc_info(ds);
+            if si.SizeInBytes != u64::MAX && si.Alignment == small_align && si.SizeInBytes <= info.SizeInBytes {
+                si.SizeInBytes
+            } else {
+                info.SizeInBytes
+            }
+        };
+        return Some(TexturePlacement {
+            len: info.SizeInBytes,
+            align: info.Alignment.max(1),
+            class: None,
+            resource_alignment: q.Alignment,
+            small_alloc,
+        });
+    }
+
+    let mut small_desc = d;
+    small_desc.Alignment = small_align;
+    let small_info = alloc_info(small_desc);
+    let small_ok = small_info.SizeInBytes != u64::MAX && small_info.Alignment == small_align && small_info.SizeInBytes > 0;
+    let eff_mips = effective_mips(&d);
+    if small_ok && small_info.SizeInBytes <= (32 << 10) && (max_mips == 0 || eff_mips <= max_mips) {
+        let class_len = small_info.SizeInBytes.next_power_of_two().max(4096);
+        return Some(TexturePlacement {
+            len: class_len,
+            align: class_len,
+            class: Some(class_len),
+            resource_alignment: small_align,
+            small_alloc: small_info.SizeInBytes,
+        });
+    }
+
+    let mut default_desc = d;
+    default_desc.Alignment = 0;
+    let default_info = alloc_info(default_desc);
+    if default_info.SizeInBytes == u64::MAX {
+        return None;
+    }
+    if default_info.SizeInBytes <= PIECE {
+        let small_alloc = if small_ok && small_info.SizeInBytes <= PIECE {
+            small_info.SizeInBytes
+        } else {
+            PIECE
+        };
+        return Some(TexturePlacement {
+            len: PIECE,
+            align: default_info.Alignment.max(PIECE),
+            class: Some(PIECE),
+            resource_alignment: 0,
+            small_alloc,
+        });
+    }
+    if medium_on && let Some(class_len) = medium_class_for(default_info.SizeInBytes) {
+        let align = default_info.Alignment.max(PIECE);
+        if align > class_len || !class_len.is_multiple_of(align) {
+            return None;
+        }
+        return Some(TexturePlacement {
+            len: class_len,
+            align,
+            class: Some(class_len),
+            resource_alignment: 0,
+            small_alloc: default_info.SizeInBytes,
+        });
+    }
+    None
 }
 
 /// A texture of `desc` (no target, depth or unordered access) in a block;
@@ -1020,25 +1467,20 @@ pub(crate) unsafe fn texture(
     if !textures_on() {
         return None;
     }
-    // Small textures lie at multiples of 4 KiB where the host allows it
-    // (the top mip is 64 KiB at most) and [`small_placement`] says so: 64 KiB
-    // each otherwise.
     // SAFETY: the caller's description.
     let mut d = unsafe { *desc };
-    d.Alignment = if small_placement() { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
-    // SAFETY: plain queries.
-    let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
-        d.Alignment = 0;
-        info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    }
-    // Only a texture of one piece or less: a larger one is an allocation of
-    // its own, which goes back to the card when it is let go ([`PIECE`]).
-    if info.SizeInBytes == u64::MAX || info.SizeInBytes > PIECE {
-        return None;
-    }
+    let placement = plan_texture_placement(
+        d,
+        pool_classes(),
+        pool_medium(),
+        pool_classes_max_mips(),
+        small_placement(),
+        // SAFETY: plain queries of a valid description.
+        |q| unsafe { device.GetResourceAllocationInfo(0, &[q]) },
+    )?;
+    d.Alignment = placement.resource_alignment;
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+    let (piece, heap, again) = lock(&TEXTURES).take_ripe_class(placement.len, placement.align, placement.class, now(), Ripe::now(), || {
         let block = texture_block();
         if !room_for_block(block) {
             REFUSED[0].fetch_add(1, Ordering::Relaxed);
@@ -1070,8 +1512,20 @@ pub(crate) unsafe fn texture(
     let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, None, &mut made) };
     match (result, made) {
         (Ok(()), Some(made)) => {
+            let mips = effective_mips(&d);
+            let subresources = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+                u32::from(mips)
+            } else {
+                u32::from(mips).saturating_mul(u32::from(d.DepthOrArraySize.max(1)))
+            };
+            let mut footprint_u64 = 0u64;
+            // SAFETY: plain query of a valid description.
+            unsafe { device.GetCopyableFootprints(&d, 0, subresources, 0, None, None, None, Some(&raw mut footprint_u64)) };
+            let footprint = if footprint_u64 == u64::MAX { 0 } else { footprint_u64.min(u64::from(u32::MAX)) as u32 };
+            let small_alloc = placement.small_alloc.min(u64::from(u32::MAX)) as u32;
             HELD.fetch_add(piece.len, Ordering::Relaxed);
-            give_back_with(&made, piece);
+            SIZE_COUNTERS.add(piece.len, footprint, small_alloc, mips);
+            give_back_with(&made, piece, footprint, small_alloc, mips);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             {
@@ -1473,5 +1927,453 @@ mod tests {
             // SAFETY: plain query.
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    #[test]
+    fn size_accounting_tracks_buckets_savable_and_peak() {
+        let counters = SizeCounters::new();
+        counters.add(PIECE, 3000, 4096, 1);
+        counters.add(PIECE, 6000, 8192, 4);
+        counters.add(PIECE, 24000, 32768, 7);
+        counters.add(PIECE, 48000, 65536, 9);
+
+        let snap = counters.snapshot(4 * PIECE);
+        assert_eq!(snap.live_pieces, 4);
+        assert_eq!(snap.alloc_bytes, 4 * PIECE);
+        assert_eq!(snap.footprint_bytes, 81000);
+        assert_eq!(snap.small_alloc_bytes, 4096 + 8192 + 32768 + 65536);
+        assert_eq!(snap.savable_mips_lt5_bytes, (PIECE - 4096) + (PIECE - 8192));
+        assert_eq!(snap.savable_mips_ge5_bytes, PIECE - 32768);
+        assert_eq!(snap.savable_all_bytes(), (PIECE - 4096) + (PIECE - 8192) + (PIECE - 32768));
+        assert_eq!(snap.peak_savable_bytes, snap.savable_all_bytes());
+        assert_eq!(snap.small_buckets, [1, 1, 0, 1, 1]);
+        assert_eq!(snap.mip_buckets, [1, 1, 2]);
+
+        let expected_peak = snap.peak_savable_bytes;
+        counters.sub(PIECE, 3000, 4096, 1);
+        counters.sub(PIECE, 24000, 32768, 7);
+
+        let after = counters.snapshot(2 * PIECE);
+        assert_eq!(after.live_pieces, 2);
+        assert_eq!(after.footprint_bytes, 54000);
+        assert_eq!(after.small_alloc_bytes, 8192 + 65536);
+        assert_eq!(after.savable_mips_lt5_bytes, PIECE - 8192);
+        assert_eq!(after.savable_mips_ge5_bytes, 0);
+        assert_eq!(after.savable_all_bytes(), PIECE - 8192);
+        assert_eq!(after.peak_savable_bytes, expected_peak);
+        assert_eq!(after.small_buckets, [0, 1, 0, 0, 1]);
+        assert_eq!(after.mip_buckets, [0, 1, 1]);
+    }
+
+    #[test]
+    fn classes_mixed_allocation_has_zero_fragmentation_and_keeps_64k_boundary() {
+        let block_size = 4 * PIECE;
+        let mut pool: Pool<u32> = Pool::new(TEXTURE_KEPT, block_size, usize::MAX);
+        let next_id = std::cell::Cell::new(0u32);
+        let make = || {
+            next_id.set(next_id.get() + 1);
+            Some(next_id.get())
+        };
+        let classes = [4096u64, 8192, 16384, 32768, PIECE];
+        let mut per_class: [Vec<Piece>; 5] = Default::default();
+
+        // Interleave allocations across all 5 size classes with an ahead spare active.
+        let ripe = Ripe { started: 0, finished: 0, ahead: 1 };
+        for round in 0..8 {
+            for (idx, &cls) in classes.iter().enumerate() {
+                let (p, _, _) = pool.take_ripe_class(cls, cls, Some(cls), round, ripe, make).unwrap();
+                assert_eq!(p.len, cls);
+                if cls <= (32 << 10) {
+                    assert_eq!(p.start % cls, 0);
+                    assert!((p.start % PIECE) + p.len <= PIECE, "sub-64K piece crossed 64 KiB boundary: {p:?}");
+                } else {
+                    assert_eq!(p.start % PIECE, 0, "64K piece not 64 KiB aligned: {p:?}");
+                }
+                assert_eq!(pool.blocks[p.block].as_ref().unwrap().piece_size, Some(cls));
+                per_class[idx].push(p);
+            }
+        }
+
+        // Every class must reside in disjoint blocks with zero mixed classes.
+        let mut seen_blocks = std::collections::HashMap::<usize, u64>::new();
+        for (idx, &cls) in classes.iter().enumerate() {
+            for p in &per_class[idx] {
+                if let Some(&prev) = seen_blocks.get(&p.block) {
+                    assert_eq!(prev, cls);
+                } else {
+                    seen_blocks.insert(p.block, cls);
+                }
+            }
+        }
+
+        // Fill the 4K block to 100% capacity: all 64 slots fit in 1 block with zero fragmentation.
+        let b4k = per_class[0][0].block;
+        let slots_4k = (block_size / 4096) as usize;
+        while per_class[0].len() < slots_4k {
+            let (p, _, _) = pool.take_ripe_class(4096, 4096, Some(4096), 100, Ripe::ALL, make).unwrap();
+            assert_eq!(p.block, b4k, "4K block should fill completely before opening another");
+            assert!((p.start % PIECE) + p.len <= PIECE);
+            per_class[0].push(p);
+        }
+        assert!(pool.blocks[b4k].as_ref().unwrap().free.0.is_empty());
+
+        // Free half of the 4K slots in checkerboard order and reallocate them: zero stranded holes.
+        for p in per_class[0].iter().step_by(2).copied() {
+            pool.give_at(p, 200, 0);
+        }
+        pool.reclaim_at(200 + REST, 0, TEXTURE_KEPT, false);
+        for _ in 0..(slots_4k / 2) {
+            let (p, _, again) = pool.take_ripe_class(4096, 4096, Some(4096), 200 + REST, Ripe::ALL, make).unwrap();
+            assert_eq!(p.block, b4k);
+            assert!(again);
+            assert!((p.start % PIECE) + p.len <= PIECE);
+        }
+
+        // Unripe path also prefers an existing class block over claiming an empty `None` spare.
+        let mut unripe_pool: Pool<u32> = Pool::new(TEXTURE_KEPT, block_size, usize::MAX);
+        let (p_first, _, _) = unripe_pool.take_ripe_class(4096, 4096, Some(4096), 0, Ripe { started: 10, finished: 0, ahead: 1 }, make).unwrap();
+        assert_eq!(unripe_pool.blocks(), 2);
+        let spare_idx = (0..unripe_pool.blocks.len())
+            .find(|&i| i != p_first.block && unripe_pool.blocks[i].is_some())
+            .unwrap();
+        assert_eq!(unripe_pool.blocks[spare_idx].as_ref().unwrap().piece_size, None);
+        let (p_second, _, _) = unripe_pool.take_ripe_class(4096, 4096, Some(4096), 0, Ripe { started: 10, finished: 0, ahead: 1 }, make).unwrap();
+        assert_eq!(p_second.block, p_first.block, "unripe fallback must prefer same-class block over empty spare");
+        assert_eq!(unripe_pool.blocks[spare_idx].as_ref().unwrap().piece_size, None);
+    }
+
+    #[test]
+    fn empty_block_is_reused_across_classes_only_after_resting_and_reclaim() {
+        let block_size = 4 * PIECE;
+        let mut pool: Pool<u32> = Pool::new(TEXTURE_KEPT, block_size, usize::MAX);
+        let next_id = std::cell::Cell::new(0u32);
+        let make = || {
+            next_id.set(next_id.get() + 1);
+            Some(next_id.get())
+        };
+
+        let (p4k, _, _) = pool.take_ripe_class(4096, 4096, Some(4096), 0, Ripe::ALL, make).unwrap();
+        assert_eq!(p4k.block, 0);
+        assert_eq!(pool.blocks[0].as_ref().unwrap().piece_size, Some(4096));
+
+        // Piece returned but still resting (`held == 0` yet `free` is NOT whole):
+        // block 0 must stay locked to 4K and NOT be stolen by a 64K allocation.
+        pool.give_at(p4k, 100, 0);
+        assert_eq!(pool.blocks[0].as_ref().unwrap().held, 0);
+        let (p64k, _, _) = pool.take_ripe_class(PIECE, PIECE, Some(PIECE), 100 + REST - 1, Ripe::ALL, make).unwrap();
+        assert_eq!(p64k.block, 1);
+        assert_eq!(pool.blocks[0].as_ref().unwrap().piece_size, Some(4096));
+
+        // Once the resting piece completes its rest + fence, block 0 becomes whole -> `piece_size` clears to `None`.
+        pool.reclaim_at(100 + REST, 0, TEXTURE_KEPT, false);
+        assert!(pool.blocks[0].as_ref().unwrap().free.whole(block_size));
+        assert_eq!(pool.blocks[0].as_ref().unwrap().piece_size, None);
+
+        // Now a 32K allocation can reuse empty spare block 0 and re-tag it as Some(32768).
+        let (p32k, _, again) = pool.take_ripe_class(32768, 32768, Some(32768), 100 + REST, Ripe::ALL, make).unwrap();
+        assert_eq!(p32k.block, 0);
+        assert!(again);
+        assert_eq!(pool.blocks[0].as_ref().unwrap().piece_size, Some(32768));
+
+        // Returning all blocks with `limit = 0` reclaims them completely.
+        pool.give_at(p64k, 200, 0);
+        pool.give_at(p32k, 200, 0);
+        pool.reclaim_at(200 + REST, 0, 0, true);
+        assert_eq!(pool.blocks(), 0);
+    }
+
+    #[test]
+    fn has_free_piece_checks_64k_class_when_classes_are_enabled() {
+        let block_size = 4 * PIECE;
+        let mut pool: Pool<u32> = Pool::new(TEXTURE_KEPT, block_size, usize::MAX);
+        // A 4K block with 1 piece taken still has 252 KiB contiguous free, but is NOT a 64K block.
+        let (_p4k, _, _) = pool.take_ripe_class(4096, 4096, Some(4096), 0, Ripe::ALL, || Some(1)).unwrap();
+        assert!(!has_free_piece_in(&mut pool, true, true, 0));
+        assert!(!has_free_piece_in(&mut pool, false, true, 0));
+
+        // An empty (`None`) block satisfies the 64K check.
+        pool.add(2, 0);
+        assert!(has_free_piece_in(&mut pool, true, true, 0));
+        assert!(!has_free_piece_in(&mut pool, false, true, 0));
+
+        // Claim the empty block as 64K, fill it completely, then free 1 piece and rest it.
+        let mut pieces64 = Vec::new();
+        for i in 0..4 {
+            pieces64.push(pool.take_ripe_class(PIECE, PIECE, Some(PIECE), 0, Ripe::ALL, || Some(10 + i)).unwrap().0);
+        }
+        assert!(!has_free_piece_in(&mut pool, true, true, 0));
+        pool.give_at(pieces64[0], 10, 0);
+        assert!(!has_free_piece_in(&mut pool, true, true, 10 + REST - 1));
+        assert!(has_free_piece_in(&mut pool, true, true, 10 + REST));
+
+        // Default unsegregated (`classes_enabled = false`) pool also reports free room accurately.
+        let mut legacy: Pool<u32> = Pool::new(TEXTURE_KEPT, 2 * PIECE, usize::MAX);
+        let (a, _, _) = legacy.take(PIECE, PIECE, 0, || Some(1)).unwrap();
+        assert!(has_free_piece_in(&mut legacy, true, false, 0));
+        let (_b, _, _) = legacy.take(PIECE, PIECE, 0, || Some(2)).unwrap();
+        assert!(!has_free_piece_in(&mut legacy, true, false, 0));
+        legacy.give_at(a, 0, 0);
+        assert!(has_free_piece_in(&mut legacy, true, false, REST));
+    }
+
+    #[test]
+    fn mirror_follows_multi_class_blocks_made_and_reclaimed() {
+        static BYTES: AtomicU64 = AtomicU64::new(0);
+        let block_size = 2 * PIECE;
+        let mut pool: Pool<u32> = Pool::new(TEXTURE_KEPT, block_size, usize::MAX).mirrored(&BYTES);
+        let next_id = std::cell::Cell::new(0u32);
+        let make = || {
+            next_id.set(next_id.get() + 1);
+            Some(next_id.get())
+        };
+
+        let classes = [4096u64, 8192, 16384, 32768, PIECE];
+        let taken: Vec<Piece> = classes
+            .iter()
+            .map(|&cls| pool.take_ripe_class(cls, cls, Some(cls), 0, Ripe::ALL, make).unwrap().0)
+            .collect();
+        assert_eq!(pool.blocks(), 5);
+        assert_eq!(BYTES.load(Ordering::Relaxed), 5 * block_size);
+
+        // Return 3 classes' pieces; with `limit = 1` spare kept, 2 blocks are returned and 1 stays as spare.
+        for &p in &taken[0..3] {
+            pool.give_at(p, 10, 0);
+        }
+        pool.reclaim_at(10 + REST, 0, TEXTURE_KEPT, false);
+        assert_eq!(pool.blocks(), 3);
+        assert_eq!(BYTES.load(Ordering::Relaxed), 3 * block_size);
+
+        for &p in &taken[3..] {
+            pool.give_at(p, 20, 0);
+        }
+        pool.reclaim_at(20 + REST, 0, 0, true);
+        assert_eq!(pool.blocks(), 0);
+        assert_eq!(BYTES.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn pool_classes_defaults_and_placement_planning_including_max_mips() {
+        if std::env::var_os("VICTORY_POOL_CLASSES").is_none() {
+            assert!(!pool_classes());
+        }
+        if std::env::var_os("VICTORY_POOL_CLASSES_MAX_MIPS").is_none() {
+            assert_eq!(pool_classes_max_mips(), 0);
+        }
+
+        let make_desc = |w: u64, h: u32, d: u16, mips: u16, dim: D3D12_RESOURCE_DIMENSION| D3D12_RESOURCE_DESC {
+            Dimension: dim,
+            Width: w,
+            Height: h,
+            DepthOrArraySize: d,
+            MipLevels: mips,
+            ..Default::default()
+        };
+        let d2d = make_desc(128, 128, 1, 1, D3D12_RESOURCE_DIMENSION_TEXTURE2D);
+
+        // VICTORY_POOL_CLASSES=0 with VICTORY_POOL_SMALL=0: 100% identical to HEAD (64K, align 64K, class None),
+        // while still recording `small_alloc` for `SizeCounters`.
+        let legacy_off = plan_texture_placement(d2d, false, false, 0, false, |q| D3D12_RESOURCE_ALLOCATION_INFO {
+            SizeInBytes: if q.Alignment == 4096 { 12288 } else { PIECE },
+            Alignment: if q.Alignment == 4096 { 4096 } else { PIECE },
+        })
+        .unwrap();
+        assert_eq!(
+            legacy_off,
+            TexturePlacement { len: PIECE, align: PIECE, class: None, resource_alignment: 0, small_alloc: 12288 }
+        );
+
+        // VICTORY_POOL_CLASSES=0 with VICTORY_POOL_SMALL=1 preserves 4 KiB placement.
+        let legacy_small = plan_texture_placement(d2d, false, false, 0, true, |q| D3D12_RESOURCE_ALLOCATION_INFO {
+            SizeInBytes: if q.Alignment == 4096 { 12288 } else { PIECE },
+            Alignment: if q.Alignment == 4096 { 4096 } else { PIECE },
+        })
+        .unwrap();
+        assert_eq!(
+            legacy_small,
+            TexturePlacement { len: 12288, align: 4096, class: None, resource_alignment: 4096, small_alloc: 12288 }
+        );
+
+        // VICTORY_POOL_CLASSES=1 maps <= 32 KiB to next_power_of_two.max(4096) and > 32 KiB (e.g. 48 KiB BC7 256x256) to 64 KiB.
+        for (small_bytes, expected_class) in [(4096, 4096), (8192, 8192), (12288, 16384), (20480, 32768)] {
+            let p = plan_texture_placement(d2d, true, false, 0, false, |q| D3D12_RESOURCE_ALLOCATION_INFO {
+                SizeInBytes: if q.Alignment == 4096 { small_bytes } else { PIECE },
+                Alignment: if q.Alignment == 4096 { 4096 } else { PIECE },
+            })
+            .unwrap();
+            assert_eq!(
+                p,
+                TexturePlacement {
+                    len: expected_class,
+                    align: expected_class,
+                    class: Some(expected_class),
+                    resource_alignment: 4096,
+                    small_alloc: small_bytes,
+                }
+            );
+        }
+
+        // 256x256 BC 7 levels at 48 KiB (> 32 KiB) MUST stay in the 64 KiB class at 64 KiB alignment (25/11 safety).
+        let bc7_256 = make_desc(256, 256, 1, 7, D3D12_RESOURCE_DIMENSION_TEXTURE2D);
+        let p48 = plan_texture_placement(bc7_256, true, false, 0, false, |q| D3D12_RESOURCE_ALLOCATION_INFO {
+            SizeInBytes: if q.Alignment == 4096 { 49152 } else { PIECE },
+            Alignment: if q.Alignment == 4096 { 4096 } else { PIECE },
+        })
+        .unwrap();
+        assert_eq!(
+            p48,
+            TexturePlacement { len: PIECE, align: PIECE, class: Some(PIECE), resource_alignment: 0, small_alloc: 49152 }
+        );
+
+        // VICTORY_POOL_CLASSES_MAX_MIPS escape hatch, including D3D12 MipLevels == 0 full mip-chain expansion.
+        let mips5 = make_desc(64, 64, 1, 5, D3D12_RESOURCE_DIMENSION_TEXTURE2D);
+        let capped = plan_texture_placement(mips5, true, false, 4, false, |q| D3D12_RESOURCE_ALLOCATION_INFO {
+            SizeInBytes: if q.Alignment == 4096 { 16384 } else { PIECE },
+            Alignment: if q.Alignment == 4096 { 4096 } else { PIECE },
+        })
+        .unwrap();
+        assert_eq!(capped.class, Some(PIECE));
+        assert_eq!(capped.resource_alignment, 0);
+        assert_eq!(capped.small_alloc, 16384);
+
+        let full_128 = make_desc(128, 128, 1, 0, D3D12_RESOURCE_DIMENSION_TEXTURE2D);
+        assert_eq!(effective_mips(&full_128), 8);
+        let full_128_capped = plan_texture_placement(full_128, true, false, 4, false, |q| D3D12_RESOURCE_ALLOCATION_INFO {
+            SizeInBytes: if q.Alignment == 4096 { 16384 } else { PIECE },
+            Alignment: if q.Alignment == 4096 { 4096 } else { PIECE },
+        })
+        .unwrap();
+        assert_eq!(full_128_capped.class, Some(PIECE));
+
+        let full_8x8 = make_desc(8, 8, 1, 0, D3D12_RESOURCE_DIMENSION_TEXTURE2D);
+        assert_eq!(effective_mips(&full_8x8), 4);
+        let full_8x8_allowed = plan_texture_placement(full_8x8, true, false, 4, false, |q| D3D12_RESOURCE_ALLOCATION_INFO {
+            SizeInBytes: if q.Alignment == 4096 { 4096 } else { PIECE },
+            Alignment: if q.Alignment == 4096 { 4096 } else { PIECE },
+        })
+        .unwrap();
+        assert_eq!(full_8x8_allowed.class, Some(4096));
+
+        let full_3d = make_desc(4, 4, 16, 0, D3D12_RESOURCE_DIMENSION_TEXTURE3D);
+        assert_eq!(effective_mips(&full_3d), 5);
+        let full_3d_capped = plan_texture_placement(full_3d, true, false, 4, false, |q| D3D12_RESOURCE_ALLOCATION_INFO {
+            SizeInBytes: if q.Alignment == 4096 { 8192 } else { PIECE },
+            Alignment: if q.Alignment == 4096 { 4096 } else { PIECE },
+        })
+        .unwrap();
+        assert_eq!(full_3d_capped.class, Some(PIECE));
+    }
+
+    #[test]
+    fn pool_medium_classes_placement_and_reuse() {
+        if std::env::var_os("VICTORY_POOL_MEDIUM").is_none() {
+            assert!(!pool_medium());
+        }
+
+        let d2d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 512,
+            Height: 512,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            ..Default::default()
+        };
+        let plan_with = |bytes: u64, align: u64| {
+            plan_texture_placement(d2d, true, true, 0, false, |q| D3D12_RESOURCE_ALLOCATION_INFO {
+                SizeInBytes: if q.Alignment == 4096 { 65536 } else { bytes },
+                Alignment: if q.Alignment == 4096 { 4096 } else { align },
+            })
+        };
+
+        for bytes in [80 << 10, 128 << 10] {
+            let p = plan_with(bytes, PIECE).unwrap();
+            assert_eq!(
+                p,
+                TexturePlacement {
+                    len: MEDIUM_128K,
+                    align: PIECE,
+                    class: Some(MEDIUM_128K),
+                    resource_alignment: 0,
+                    small_alloc: bytes,
+                }
+            );
+        }
+        for bytes in [300 << 10, 384 << 10] {
+            let p = plan_with(bytes, PIECE).unwrap();
+            assert_eq!(
+                p,
+                TexturePlacement {
+                    len: MEDIUM_384K,
+                    align: PIECE,
+                    class: Some(MEDIUM_384K),
+                    resource_alignment: 0,
+                    small_alloc: bytes,
+                }
+            );
+        }
+
+        // Classes intentionally left outside the medium pool (already aligned to driver 256 KiB or sparse count).
+        for bytes in [192 << 10, 256 << 10, 512 << 10] {
+            assert!(plan_with(bytes, PIECE).is_none());
+        }
+        // Unusual 256 KiB alignment for 384 KiB would fragment a 384 KiB class block and must be declined.
+        assert!(plan_with(384 << 10, 256 << 10).is_none());
+
+        // Sub-64 KiB and 48 KiB placement remain unchanged when medium classes are enabled.
+        let p16 = plan_texture_placement(d2d, true, true, 0, false, |q| D3D12_RESOURCE_ALLOCATION_INFO {
+            SizeInBytes: if q.Alignment == 4096 { 12288 } else { PIECE },
+            Alignment: if q.Alignment == 4096 { 4096 } else { PIECE },
+        })
+        .unwrap();
+        assert_eq!(p16.class, Some(16384));
+        assert_eq!(p16.resource_alignment, 4096);
+
+        let p48 = plan_texture_placement(d2d, true, true, 0, false, |q| D3D12_RESOURCE_ALLOCATION_INFO {
+            SizeInBytes: if q.Alignment == 4096 { 49152 } else { PIECE },
+            Alignment: if q.Alignment == 4096 { 4096 } else { PIECE },
+        })
+        .unwrap();
+        assert_eq!(p48.class, Some(PIECE));
+        assert_eq!(p48.resource_alignment, 0);
+
+        // Segregated 128K and 384K allocation + rest + reuse on a 16 MiB pool block.
+        let mut pool: Pool<u32> = Pool::new(TEXTURE_KEPT, 16 << 20, usize::MAX);
+        let next_id = std::cell::Cell::new(0u32);
+        let make = || {
+            next_id.set(next_id.get() + 1);
+            Some(next_id.get())
+        };
+        let (p_128a, _, _) = pool.take_ripe_class(MEDIUM_128K, PIECE, Some(MEDIUM_128K), 0, Ripe::ALL, make).unwrap();
+        let (_p_128_keep, _, _) =
+            pool.take_ripe_class(MEDIUM_128K, PIECE, Some(MEDIUM_128K), 0, Ripe::ALL, make).unwrap();
+        let (p_384a, _, _) = pool.take_ripe_class(MEDIUM_384K, PIECE, Some(MEDIUM_384K), 0, Ripe::ALL, make).unwrap();
+        let (_p_384_keep, _, _) =
+            pool.take_ripe_class(MEDIUM_384K, PIECE, Some(MEDIUM_384K), 0, Ripe::ALL, make).unwrap();
+        assert_ne!(p_128a.block, p_384a.block);
+        assert_eq!(pool.blocks(), 2);
+        assert!(pool.has_room_in(MEDIUM_128K, PIECE, Some(MEDIUM_128K), 0));
+        assert!(pool.has_room_in(MEDIUM_384K, PIECE, Some(MEDIUM_384K), 0));
+
+        pool.give_at(p_128a, 10, 0);
+        pool.give_at(p_384a, 10, 0);
+        let (p_128b, _, again_128) =
+            pool.take_ripe_class(MEDIUM_128K, PIECE, Some(MEDIUM_128K), 10 + REST, Ripe::ALL, make).unwrap();
+        let (p_384b, _, again_384) =
+            pool.take_ripe_class(MEDIUM_384K, PIECE, Some(MEDIUM_384K), 10 + REST, Ripe::ALL, make).unwrap();
+        assert_eq!(p_128b.start, 0);
+        assert_eq!(p_384b.start, 0);
+        assert!(again_128 && again_384);
+        assert_eq!(pool.blocks(), 2);
+
+        // SizeCounters tracks medium_buckets without touching small_buckets.
+        let counters = SizeCounters::new();
+        counters.add(MEDIUM_128K, 70000, 80 << 10, 1);
+        counters.add(MEDIUM_384K, 300000, 384 << 10, 3);
+        let snap = counters.snapshot(MEDIUM_128K + MEDIUM_384K);
+        assert_eq!(snap.small_buckets, [0, 0, 0, 0, 0]);
+        assert_eq!(snap.medium_buckets, [1, 1]);
+        counters.sub(MEDIUM_128K, 70000, 80 << 10, 1);
+        let after = counters.snapshot(MEDIUM_384K);
+        assert_eq!(after.medium_buckets, [0, 1]);
+        assert_eq!(after.small_buckets, [0, 0, 0, 0, 0]);
     }
 }

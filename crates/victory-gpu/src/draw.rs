@@ -3090,9 +3090,9 @@ impl State {
             // the card's room says; without a free piece it waits (it is never
             // an allocation of its own there, which the card's line would not
             // bound). Larger textures keep the card's room as the line.
-            let mut admitted = if need <= crate::pool::PIECE && crate::pool::textures_on() {
+            let mut admitted = if crate::pool::pools_size(need) {
                 let normal = crate::vram::budget::state_now() == crate::vram::budget::VramState::Normal;
-                (normal && room) || crate::pool::has_free_piece()
+                (normal && room) || crate::pool::has_free_piece_for(need)
             } else {
                 room
             };
