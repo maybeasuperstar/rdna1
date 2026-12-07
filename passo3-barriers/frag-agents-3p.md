@@ -1,0 +1,2 @@
+
+* **Run P (Debug Layer, `1ee1a03`):** id 1331 — sync sem acesso compatível: `COMPUTE_SHADING` com `INDIRECT_ARGUMENT` e `COPY` com `UNORDERED_ACCESS`. Corrigido em `8837e3b` (converts→execute só `EXECUTE_INDIRECT`; volta ao UAV só `COMPUTE_SHADING`). Regra: o Debug Layer checa os bits nos dois sentidos. id 1351 (legado→enhanced, 21×) sem recurso nomeado, hipótese: o `ALL→ALL` global do `place_copy`. `DESIGN-FASE3-CPU-GPU.md §7.20`.

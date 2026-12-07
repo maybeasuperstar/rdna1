@@ -1,0 +1,695 @@
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 24b567b..331871f 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -2192,7 +2192,9 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
+             let back = if scratch_pool() {
+                 let limit = shared_pressure::scratch_spare_limit(
+                     keep_freed(),
+-                    crate::residency::limited_host_ram(),
++                    // A PC of 32 GiB or less keeps the idle chunks to SPARE_MOST (128 MiB, not
++                    // the 1 GiB of SPARE_KEPT) with no need of `VICTORY_RESIDENCY=1`: Phase 2.
++                    crate::residency::limited_host_ram() || crate::residency::small_host_ram(),
+                     shared_pressure::active(),
+                     SPARE_KEPT,
+                     SPARE_MOST,
+@@ -3679,6 +3681,19 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
+     blamed(why, us);
+ }
+ 
++/// The size of a buffer the card's pieces are fetched into: `total` bytes in steps of 16 MiB,
++/// with 32 MiB at least.
++fn fetch_buffer_size(total: u64) -> u64 {
++    total.next_multiple_of(16 << 20).max(32 << 20)
++}
++
++/// Whether a fetch buffer of `held` bytes is no good for `total`: too small, or (Phase 2,
++/// §3.3) over 64 MiB and more than eight times what is asked, which the buffer only grew to
++/// and kept for the life of the process.
++fn fetch_buffer_wrong(held: u64, total: u64) -> bool {
++    held < total || (held > 64 << 20 && total < held / 8)
++}
++
+ /// What the thread that lands flights fetches card copies' pieces with
+ /// ([`relay`]): a list, a fence and an event of its own (the host's are
+ /// behind the submission lock), and the memory the pieces come down to.
+@@ -4740,6 +4755,11 @@ impl Host {
+         let taking = crate::timeline::span("copies in the card's memory: taken");
+         let own = if send::own() { send::take(self, &dirty) } else { None };
+         taking.end();
++        // The CPU's side is memory the card cannot reach: what `take` could not take (its pass
++        // or its memory failed) cannot be sent another way.
++        if own.is_none() && dirty.iter().any(|(_, ranges)| !ranges.is_empty()) {
++            fail(format_args!("no memory or pass to send up what changed in copies in the card's memory"));
++        }
+         if !dirty.is_empty() {
+             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
+                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
+@@ -4772,31 +4792,10 @@ impl Host {
+                         let from = up.as_ref().and_then(upq::Slot::bounce);
+                         own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)), from);
+                     }
+-                    // With `upq`: the PC's bytes come into a buffer of ours
+-                    // on the copy queue, and this list copies them from
+-                    // there (the card's memory), after a wait for that.
+-                    if own.is_none() && looks.is_none() && upq::on() {
+-                        let sides: Vec<_> = dirty.iter().map(|(shadow, _)| shadow.card_sides()).collect();
+-                        let mut ranges: Vec<upq::Range<'_>> = Vec::new();
+-                        for ((shadow, rs), side) in dirty.iter().zip(&sides) {
+-                            if let Some((staging, _, _)) = side {
+-                                ranges.extend(rs.iter().map(|&(a, b)| (&shadow.buffer, a as u64, *staging, (b - a) as u64)));
+-                            }
+-                        }
+-                        up = upq::send(self, &self.queue, &ranges, |i, bounce, at| {
+-                            let (card, offset, _, bytes) = ranges[i];
+-                            list.CopyBufferRegion(card, offset, bounce, at, bytes);
+-                        });
+-                    }
+                     for (shadow, ranges) in &dirty {
+-                        let Some((staging, before, _)) = shadow.card_sides() else {
++                        let Some((before, _)) = shadow.card_sides() else {
+                             continue;
+                         };
+-                        if own.is_none() && up.is_none() {
+-                            for &(a, b) in ranges {
+-                                list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
+-                            }
+-                        }
+                         let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
+                         crate::shadow::CARD_STATS[0].fetch_add(bytes, Ordering::Relaxed);
+                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+@@ -4823,7 +4822,7 @@ impl Host {
+                     list.SetPipelineState(&work.pso);
+                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                     for (shadow, ranges) in &dirty {
+-                        let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
++                        let (Some((Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
+                             continue;
+                         };
+                         // No twin (it cost the card the copy's size again,
+@@ -4891,7 +4890,7 @@ impl Host {
+                     _ => spans.push((from, to)),
+                 }
+             }
+-            let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
++            let twin = shadow.card_sides().is_some_and(|(before, _)| before.is_some());
+             for (from, to) in spans {
+                 let Some(span) = shadow.card_span(from, to) else {
+                     continue;
+@@ -4911,7 +4910,7 @@ impl Host {
+             }
+         }
+         for (shadow, from, len) in looked {
+-            let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
++            let twin = shadow.card_sides().is_some_and(|(before, _)| before.is_some());
+             if let Some(span) = shadow.card_span(*from, from + len)
+                 && twin
+                 && u64::from(at + span.pieces) * 4 <= work.differs.2
+@@ -4954,7 +4953,7 @@ impl Host {
+                     list.SetPipelineState(&work.pso);
+                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                     for r in plan.ranges.iter().filter(|r| r.compared) {
+-                        let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
++                        let (Some((Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
+                             continue;
+                         };
+                         list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
+@@ -5185,8 +5184,8 @@ impl Host {
+         let Some(f) = fetch.as_mut() else {
+             fail(format_args!("no list, fence or event to fetch what shaders wrote to the card's memory (VICTORY_RELAY=1)"));
+         };
+-        if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
+-            let size = total.next_multiple_of(16 << 20);
++        if f.buffer.as_ref().is_none_or(|b| fetch_buffer_wrong(b.2, total)) {
++            let size = fetch_buffer_size(total);
+             f.buffer = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
+         }
+         let Some((buffer, data, _)) = f.buffer.clone() else {
+@@ -5502,8 +5501,8 @@ impl Host {
+         }
+         let mut written = vec![0usize; plan.ranges.len()];
+         if !pieces.is_empty() {
+-            if work.fetched.as_ref().is_none_or(|f| f.2 < total) {
+-                let size = total.next_multiple_of(16 << 20);
++            if work.fetched.as_ref().is_none_or(|f| fetch_buffer_wrong(f.2, total)) {
++                let size = fetch_buffer_size(total);
+                 work.fetched = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
+             }
+             let Some((fetched, data, _)) = &work.fetched else {
+@@ -11210,7 +11209,21 @@ mod trail {
+ 
+ #[cfg(test)]
+ mod spare {
+-    use super::Spare;
++    use super::{Spare, fetch_buffer_size, fetch_buffer_wrong};
++
++    /// A fetch buffer is replaced when too small, or when it is a big one (over 64 MiB) that
++    /// the work no longer needs an eighth of; a small one is never shrunk.
++    #[test]
++    fn fetch_buffer_grows_and_shrinks_only_when_far_off() {
++        assert_eq!(fetch_buffer_size(1), 32 << 20);
++        assert_eq!(fetch_buffer_size(33 << 20), 48 << 20);
++        assert!(fetch_buffer_wrong(32 << 20, 40 << 20));
++        assert!(!fetch_buffer_wrong(32 << 20, 1 << 20));
++        assert!(!fetch_buffer_wrong(128 << 20, 100 << 20));
++        assert!(!fetch_buffer_wrong(128 << 20, 16 << 20));
++        assert!(fetch_buffer_wrong(128 << 20, 15 << 20));
++        assert!(!fetch_buffer_wrong(64 << 20, 1));
++    }
+ 
+     /// Kept things come back by size, the last given first, and nothing is
+     /// kept past the limit.
+diff --git a/crates/victory-gpu/src/host/send.rs b/crates/victory-gpu/src/host/send.rs
+index 6621037..8e09431 100644
+--- a/crates/victory-gpu/src/host/send.rs
++++ b/crates/victory-gpu/src/host/send.rs
+@@ -22,9 +22,11 @@
+ use super::*;
+ use crate::shadow::Shadow;
+ 
++/// Always: the CPU side of a copy is memory the card cannot reach (`crate::lazy`, Phase 2 §3.1),
++/// so there is no other way to send it. (`VICTORY_SEND_OWN=0`, the sends out of a mapped
++/// buffer, went with that buffer.)
+ pub(super) fn own() -> bool {
+-    static ON: OnceLock<bool> = OnceLock::new();
+-    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_OWN").is_none_or(|v| v != "0"))
++    true
+ }
+ 
+ /// Runs up to this many bytes go as pairs.
+@@ -125,10 +127,30 @@ fn kept() -> u64 {
+     } else if super::shared_pressure::active() {
+         64 << 20
+     } else {
+-        768 << 20
++        // 544 MiB were kept at 768 (Phase 2, §3.3). A submission sends 73-93 MB (run card-3):
++        // under that a buffer of that size would be freed and made anew at every
++        // submission, so the floor is two of them, not the design's 64-128 MiB.
++        // `VICTORY_SEND_KEEP_MB` sets it by hand.
++        static KEEP: OnceLock<u64> = OnceLock::new();
++        *KEEP.get_or_init(|| {
++            std::env::var("VICTORY_SEND_KEEP_MB")
++                .ok()
++                .and_then(|v| v.parse::<u64>().ok())
++                .unwrap_or(192)
++                << 20
++        })
+     }
+ }
+ 
++/// Granularity of a new send buffer: submissions send some tens of MiB that differ from frame
++/// to frame, and rounding to the next power of two wasted up to half of each.
++const MEMORY_STEP: u64 = 4 << 20;
++
++/// The size made for a send of `size` bytes.
++fn memory_size(size: u64) -> u64 {
++    size.max(8 << 20).next_multiple_of(MEMORY_STEP)
++}
++
+ /// Whether the memory lies in the card's memory, written by the CPU through
+ /// the bus (`VICTORY_SEND_BAR=1`): the copies on the card's drawing queue, which
+ /// nothing overlaps, then cross no bus. In a captured frame they took 5.4 ms of
+@@ -149,9 +171,8 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
+             return Some(spare.swap_remove(i));
+         }
+     }
+-    // By doubles, so that the next of about this size finds it: what
+-    // submissions send differs from frame to frame.
+-    let size = size.max(8 << 20).next_power_of_two();
++    // In steps of 4 MiB, so that the next of about this size finds it.
++    let size = memory_size(size);
+     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
+     let (buffer, data) = match mapped {
+         Some(made) => made,
+@@ -310,7 +331,7 @@ impl Own {
+                 }
+                 state = Some(write);
+             }
+-            let hashed = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
++            let hashed = shadow.card_sides().is_some_and(|(before, _)| before.is_some());
+             if let Some(was) = state
+                 && hashed
+                 && (!copy.runs.is_empty() || copy.pairs.1 > 0)
+@@ -359,3 +380,18 @@ impl Own {
+         self.memory
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// A send buffer is made in steps of 4 MiB (8 MiB at least), not in powers of two.
++    #[test]
++    fn send_memory_is_sized_in_steps_not_powers_of_two() {
++        assert_eq!(memory_size(1), 8 << 20);
++        assert_eq!(memory_size(8 << 20), 8 << 20);
++        assert_eq!(memory_size((8 << 20) + 1), 12 << 20);
++        assert_eq!(memory_size(93 << 20), 96 << 20);
++        assert_eq!(memory_size(130 << 20), 132 << 20);
++    }
++}
+diff --git a/crates/victory-gpu/src/host/upcheck.rs b/crates/victory-gpu/src/host/upcheck.rs
+index 6606bd7..d578cb9 100644
+--- a/crates/victory-gpu/src/host/upcheck.rs
++++ b/crates/victory-gpu/src/host/upcheck.rs
+@@ -533,15 +533,28 @@ fn look(host: &Host) -> Option<u64> {
+     let (found, answers) = host.shared_buffer(size)?;
+     // SAFETY: a mapping of that size.
+     unsafe { std::ptr::write_bytes(answers, 0, size as usize) };
++    // The CPU's side is no buffer the card can read any more (`crate::lazy`): the check reads a
++    // snapshot of it, made here for each copy (it costs memory: the check is not for timed runs).
++    let mut snapshots: HashMap<u64, ID3D12Resource> = HashMap::new();
++    for (shadow, ..) in &pieces {
++        if snapshots.contains_key(&shadow.id()) {
++            continue;
++        }
++        let len = shadow.span().1 as usize & !3;
++        let (buffer, data) = host.shared_buffer(len.max(4) as u64)?;
++        // SAFETY: the mapping of `len` bytes; the copy's CPU side is that long (committed on touch).
++        unsafe { std::ptr::copy_nonoverlapping(shadow.card_data(), data, len) };
++        snapshots.insert(shadow.id(), buffer);
++    }
+     run(host, |list| {
+-        // SAFETY: an open list; live buffers (held by `pieces`).
++        // SAFETY: an open list; live buffers (held by `pieces` and `snapshots`).
+         unsafe {
+             list.SetComputeRootSignature(&pass.root);
+             list.SetPipelineState(&pass.pso);
+             list.SetComputeRootUnorderedAccessView(3, found.GetGPUVirtualAddress());
+             let mut bound = 0;
+             for (i, (shadow, at, n)) in pieces.iter().enumerate() {
+-                let Some((staging, ..)) = shadow.card_sides() else {
++                let Some(staging) = snapshots.get(&shadow.id()) else {
+                     continue;
+                 };
+                 if bound != shadow.id() {
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index c0899a6..4a9ff00 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -108,6 +108,8 @@ pub mod shader_cache;
+ #[cfg(windows)]
+ mod memory;
+ #[cfg(windows)]
++mod lazy;
++#[cfg(windows)]
+ mod shadow;
+ #[cfg(windows)]
+ mod tiles;
+diff --git a/crates/victory-gpu/src/pool.rs b/crates/victory-gpu/src/pool.rs
+index 4f75ad3..fcc6542 100644
+--- a/crates/victory-gpu/src/pool.rs
++++ b/crates/victory-gpu/src/pool.rs
+@@ -58,12 +58,13 @@ const TEXTURE_KEPT: usize = 1;
+ const STAGING_KEPT: usize = 2;
+ /// The most blocks of staging buffers there are (the pool is asked for no
+ /// more past it, and a staging buffer is made on its own as without the pool):
+-/// 1 GiB, or `VICTORY_STAGING_POOL_MB`.
++/// 1 GiB, or 512 MiB on a PC of 32 GiB or less (Phase 2, §3.4: it is the PC's memory, and the
++/// title takes 16-18 GB of it), or `VICTORY_STAGING_POOL_MB`.
+ fn staging_most() -> usize {
+     static BLOCKS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+     *BLOCKS.get_or_init(|| {
+         let mb = std::env::var("VICTORY_STAGING_POOL_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+-        (mb.unwrap_or(1024).max(STAGING_BLOCK >> 20) / (STAGING_BLOCK >> 20)) as usize
++        (mb.unwrap_or(if crate::residency::small_host_ram() { 512 } else { 1024 }).max(STAGING_BLOCK >> 20) / (STAGING_BLOCK >> 20)) as usize
+     })
+ }
+ /// How many are kept now.
+diff --git a/crates/victory-gpu/src/residency.rs b/crates/victory-gpu/src/residency.rs
+index 1931e0e..3cb5cfd 100644
+--- a/crates/victory-gpu/src/residency.rs
++++ b/crates/victory-gpu/src/residency.rs
+@@ -121,6 +121,19 @@ pub(crate) fn limited_host_ram() -> bool {
+     })
+ }
+ 
++/// Whether the PC has 32 GiB of RAM or less, whatever `VICTORY_RESIDENCY` says: the caps of
++/// idle memory (spare upload buffers, staging) tighten on such a PC by default, as the title
++/// alone takes 16-18 GB of private commit and the rest is paged out (`#126`).
++/// `VICTORY_SMALL_RAM=0|1` decides it by hand.
++pub(crate) fn small_host_ram() -> bool {
++    static SMALL: OnceLock<bool> = OnceLock::new();
++    *SMALL.get_or_init(|| match std::env::var("VICTORY_SMALL_RAM").as_deref() {
++        Ok("1") => true,
++        Ok("0") => false,
++        _ => memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB),
++    })
++}
++
+ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+     if was {
+         physical < 5 * GIB || commit < 6 * GIB
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index 0df7952..9cbe64f 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -61,7 +61,7 @@ pub(crate) struct Shadow {
+     /// shaders write (`pending`), each at its offset in the copy: what the
+     /// GPU wrote differs. Room for the whole copy; only those ranges' bytes
+     /// are set (and read).
+-    before: Mutex<Option<Vec<u8>>>,
++    before: Mutex<Option<crate::lazy::Lazy>>,
+     /// Held shared while pieces of the copy are landed (`crate::land`), each
+     /// its own bytes of it on several threads, and alone while title bytes
+     /// go in under shader writes ([`Shadow::merge_under_writes`]), which
+@@ -114,10 +114,15 @@ pub(crate) struct Shadow {
+ /// What a copy in the card's memory ([`cards`]) has beside the buffer
+ /// shaders see.
+ struct Card {
+-    /// The CPU's side, in the PC's memory: what `data` maps. Title memory
+-    /// is copied into it as into any copy, and what changed in it goes to
+-    /// the card's side before the next submission.
+-    staging: ID3D12Resource,
++    /// The CPU's side: what `data` points into, memory of ours that is
++    /// committed as it is touched ([`crate::lazy`]), not a buffer the card
++    /// could reach (that took 523 MB of the shared memory in the city, whole).
++    /// Title memory is copied into it as into any copy, and what changed in
++    /// it goes to the card's side before the next submission, taken out of
++    /// it by [`crate::host::send`]. `None` only in tests, with their own
++    /// memory.
++    #[allow(dead_code)] // held for its drop: it releases the address range
++    mirror: Option<crate::lazy::Lazy>,
+     /// The card side's bytes as they were when the submission's shaders
+     /// started, in the card's memory too: made when shader writes are
+     /// first declared for the copy, and compared with the card's side, on
+@@ -1302,27 +1307,31 @@ mod relay_tests {
+ }
+ 
+ /// Snapshot memory kept for reuse (already touched, so no page faults).
+-static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
++static POOL: Mutex<Vec<crate::lazy::Lazy>> = Mutex::new(Vec::new());
+ 
+-/// An empty buffer with room for `n` bytes, from the pool if it has one
++/// Memory for `n` bytes of snapshot, from the pool if it has one
+ /// of about that size: a small copy's snapshot took the 174 MB buffer kept
+ /// for the big heap's, which then got another, until eight of them were
+-/// reserved (1.4 GB in run 24).
+-fn pooled(n: usize) -> Vec<u8> {
++/// reserved (1.4 GB in run 24). Reserved, not committed
++/// ([`crate::lazy`], Phase 2 §3.2): only the 64 KiB blocks of the ranges
++/// shaders write are ever committed, where a `Vec` of the copy's size was
++/// committed whole (and kept so, in the pool).
++fn pooled(n: usize) -> crate::lazy::Lazy {
+     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+     let most = n.saturating_mul(4).max(1 << 20);
+     let fit = pool
+         .iter()
+         .enumerate()
+-        .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
+-        .min_by_key(|(_, v)| v.capacity())
++        .filter(|(_, v)| v.len() >= n && v.len() <= most)
++        .min_by_key(|(_, v)| v.len())
+         .map(|(i, _)| i);
+-    let mut v = match fit {
++    match fit {
+         Some(i) => pool.swap_remove(i),
+-        None => Vec::with_capacity(n),
+-    };
+-    v.clear();
+-    v
++        None => {
++            drop(pool);
++            crate::lazy::Lazy::new(n).expect("address space for a snapshot")
++        }
++    }
+ }
+ 
+ /// How many snapshot buffers are kept (`VICTORY_SNAPSHOT_POOL`; `8`: as
+@@ -1342,14 +1351,14 @@ fn snapshots_kept() -> usize {
+ /// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
+ /// the largest, and of those the largest one and the next ones up to `KEPT`
+ /// bytes in all.
+-fn give_back(v: Vec<u8>) {
++fn give_back(v: crate::lazy::Lazy) {
+     const KEPT: usize = 512 << 20;
+     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+     pool.push(v);
+-    pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
++    pool.sort_by_key(|v| std::cmp::Reverse(v.len()));
+     let (mut kept, mut total) = (0, 0usize);
+     for v in pool.iter().take(snapshots_kept()) {
+-        total = total.saturating_add(v.capacity());
++        total = total.saturating_add(v.len());
+         if kept > 0 && total > KEPT {
+             break;
+         }
+@@ -3290,7 +3299,7 @@ pub(crate) fn memory() -> [u64; 6] {
+     };
+     let (kept, kept_bytes) = {
+         let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+-        (pool.len() as u64, pool.iter().map(|v| v.capacity() as u64).sum::<u64>())
++        (pool.len() as u64, pool.iter().map(crate::lazy::Lazy::committed).sum::<u64>())
+     };
+     [
+         LIVE[0].load(Ordering::Relaxed),
+@@ -4713,12 +4722,13 @@ impl Shadow {
+         self.card.as_ref().map_or_else(Vec::new, |c| c.dirty.lock().unwrap_or_else(|e| e.into_inner()).clone())
+     }
+ 
+-    /// Of a copy in the card's memory: the CPU's side (PC memory), the
+-    /// card side's bytes from before if made yet, and their size.
+-    pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<ID3D12Resource>, u64)> {
++    /// Of a copy in the card's memory: the card side's hashes from before if
++    /// made yet, and the copy's size. (The CPU's side is [`Self::card_data`]:
++    /// memory the card cannot reach.)
++    pub(crate) fn card_sides(&self) -> Option<(Option<ID3D12Resource>, u64)> {
+         let card = self.card.as_ref()?;
+         let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
+-        Some((&card.staging, before, card.size))
++        Some((before, card.size))
+     }
+ 
+     /// Shader writes are declared for a copy in the card's memory: makes
+@@ -4950,7 +4960,7 @@ impl Shadow {
+         let mut shadow = Shadow::new(none(), data, 0, start, len);
+         if card {
+             shadow.card = Some(Card {
+-                staging: none(),
++                mirror: None,
+                 before: Mutex::default(),
+                 dirty: Mutex::default(),
+                 sent: Mutex::default(),
+@@ -5052,7 +5062,7 @@ impl Shadow {
+         crate::land::spent(crate::land::stat::LOCK, waiting);
+         // The snapshot's memory stays where it is until the range is done
+         // with (`copy_back_done`), which comes after this.
+-        let Some(held) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(Vec::as_mut_ptr) else {
++        let Some(held) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(crate::lazy::Lazy::as_mut_ptr) else {
+             return 0;
+         };
+         // SAFETY: inside the copy's mapping (checked above), which only the
+@@ -5104,9 +5114,9 @@ mod land_tests {
+         let (buffer, data) = crate::host::host()?.shared_buffer(len as u64)?;
+         // SAFETY: the mapping, `len` bytes.
+         unsafe { std::ptr::write_bytes(data, 0, len) };
+-        let mut shadow = Shadow::new(buffer.clone(), data, 0, title as u64, len as u64);
++        let mut shadow = Shadow::new(buffer, data, 0, title as u64, len as u64);
+         shadow.card = Some(Card {
+-            staging: buffer,
++            mirror: None,
+             before: Mutex::default(),
+             dirty: Mutex::default(),
+             sent: Mutex::default(),
+@@ -5540,11 +5550,12 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+             return entry.shadow.clone();
+         }
+-        let (buffer, data) = host()?.shared_buffer(size)?;
+-        crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
+         // A big one, with `cards`: shaders get a buffer in the card's own
+-        // memory, and the one just made is the CPU's side.
+-        let (buffer, card) = match card_for(size) {
++        // memory, and the CPU's side is memory of ours, committed as it is
++        // touched (only an address range is reserved before: no cost if the
++        // copy is not carded after all).
++        let mirror = crate::lazy::Lazy::new(size as usize)?;
++        let (buffer, data, card) = match card_for(size) {
+             Some(on_card) => {
+                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
+                 tracing::info!(
+@@ -5552,17 +5563,23 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+                     len,
+                     "a buffer's host copy is in the card's memory"
+                 );
++                let data = mirror.as_mut_ptr();
+                 let card = Card {
+-                    staging: buffer,
++                    mirror: Some(mirror),
+                     before: Mutex::default(),
+                     dirty: Mutex::default(),
+                     sent: Mutex::default(),
+-                touched: Default::default(),
++                    touched: Default::default(),
+                     size,
+                 };
+-                (on_card, Some(card))
++                (on_card, data, Some(card))
++            }
++            None => {
++                drop(mirror);
++                let (buffer, data) = host()?.shared_buffer(size)?;
++                crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
++                (buffer, data, None)
+             }
+-            None => (buffer, None),
+         };
+         // SAFETY: a live buffer.
+         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+@@ -5761,7 +5778,8 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
+         mb.unwrap_or(4096) << 20
+     });
+     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
+-    let (staging, data) = host.shared_buffer(len)?;
++    let mirror = crate::lazy::Lazy::new(len as usize)?;
++    let data = mirror.as_mut_ptr();
+     let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
+         host.uav_buffer(len).or_else(|| {
+             USED.fetch_sub(len, Ordering::Relaxed);
+@@ -5780,7 +5798,6 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
+         }
+         None => host.shared_buffer(len)?.0,
+     };
+-    crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
+     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
+     // (Counted down with the windows' on the card when it goes.)
+     WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+@@ -5790,7 +5807,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
+     shadow.window = true;
+     shadow.changes_only.store(true, Ordering::Relaxed);
+     shadow.card = Some(Card {
+-        staging,
++        mirror: Some(mirror),
+         before: Mutex::default(),
+         dirty: Mutex::default(),
+         sent: Mutex::default(),
+@@ -5903,24 +5920,30 @@ fn make_loose(start: u64, len: u64) -> Option<Arc<Shadow>> {
+         shadow.mapped = true;
+         return Some(Arc::new(shadow));
+     }
+-    let (buffer, data) = host()?.shared_buffer(len)?;
+-    crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
+     // With room for windows on the card (`window_card_most`): shaders get a
+-    // buffer there, and the one just made is the CPU's side.
+-    let (buffer, card) = match window_card_for(len) {
++    // buffer there, and the CPU's side is memory of ours, committed as it is
++    // touched ([`crate::lazy`]).
++    let mirror = crate::lazy::Lazy::new(len as usize)?;
++    let (buffer, data, card) = match window_card_for(len) {
+         Some(on_card) => {
+             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
++            let data = mirror.as_mut_ptr();
+             let card = Card {
+-                staging: buffer,
++                mirror: Some(mirror),
+                 before: Mutex::default(),
+                 dirty: Mutex::default(),
+                 sent: Mutex::default(),
+                 touched: Default::default(),
+                 size: len,
+             };
+-            (on_card, Some(card))
++            (on_card, data, Some(card))
++        }
++        None => {
++            drop(mirror);
++            let (buffer, data) = host()?.shared_buffer(len)?;
++            crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
++            (buffer, data, None)
+         }
+-        None => (buffer, None),
+     };
+     // SAFETY: a live buffer.
+     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+diff --git a/crates/victory-gpu/src/vram/mod.rs b/crates/victory-gpu/src/vram/mod.rs
+index 86c81e3..539a785 100644
+--- a/crates/victory-gpu/src/vram/mod.rs
++++ b/crates/victory-gpu/src/vram/mod.rs
+@@ -79,6 +79,7 @@ pub(crate) fn report(now_ms: u64) {
+         return;
+     }
+     report_reads(now_ms);
++    report_process(now_ms);
+     let sample = budget::sample();
+     if sample.budget == 0 {
+         return;
+@@ -234,6 +235,21 @@ fn report_reads(now_ms: u64) {
+ /// The process's private committed bytes, in MiB (the zone of `#126`: over 16 GB the maps and unmaps
+ /// slow down by a factor of 100).
+ fn process_private_mb() -> u64 {
++    process_memory().private_bytes >> 20
++}
++
++/// What the system says of this process's memory.
++#[derive(Default, Clone, Copy)]
++struct ProcessMemory {
++    /// Committed private bytes (`PagefileUsage`).
++    private_bytes: u64,
++    /// Resident bytes (`WorkingSetSize`).
++    working_set: u64,
++    /// Page faults since the process started, hard and soft.
++    page_faults: u64,
++}
++
++fn process_memory() -> ProcessMemory {
+     #[cfg(windows)]
+     {
+         use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+@@ -241,14 +257,54 @@ fn process_private_mb() -> u64 {
+         let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+         // SAFETY: our own process and a sized structure.
+         unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+-        (c.PagefileUsage as u64) >> 20
++        ProcessMemory {
++            private_bytes: c.PagefileUsage as u64,
++            working_set: c.WorkingSetSize as u64,
++            page_faults: u64::from(c.PageFaultCount),
++        }
+     }
+     #[cfg(not(windows))]
+     {
+-        0
++        ProcessMemory::default()
+     }
+ }
+ 
++/// The process's memory, every ten seconds with the ledger's and whatever the read tracking is
++/// (`VICTORY_READ_TRACK=0` in a run): private commit, working set, page faults in the interval
++/// (the soft ones too: a hard fault is a slice of them), and the card's shared (non-local) use.
++/// Phase 2 reads its result off this line from the boot on.
++fn report_process(now_ms: u64) {
++    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++    static FAULTS: AtomicU64 = AtomicU64::new(0);
++    static AT_MS: AtomicU64 = AtomicU64::new(0);
++    let m = process_memory();
++    let before = FAULTS.swap(m.page_faults, Relaxed);
++    let at = AT_MS.swap(now_ms, Relaxed);
++    let (faults, seconds) = if at == 0 {
++        (m.page_faults, now_ms as f64 / 1000.0)
++    } else {
++        (m.page_faults.saturating_sub(before), now_ms.saturating_sub(at) as f64 / 1000.0)
++    };
++    #[cfg(windows)]
++    let (lazy_reserved, lazy_committed, lazy_touched, lazy_made) = crate::lazy::report();
++    #[cfg(not(windows))]
++    let (lazy_reserved, lazy_committed, lazy_touched, lazy_made) = (0u64, 0u64, 0u64, 0u64);
++    tracing::info!(
++        process_private_mb = m.private_bytes >> 20,
++        working_set_mb = m.working_set >> 20,
++        cpu_side_reserved_mb = lazy_reserved,
++        cpu_side_committed_mb = lazy_committed,
++        cpu_side_blocks_touched = lazy_touched,
++        cpu_side_ranges_made = lazy_made,
++        page_faults_total = m.page_faults,
++        page_faults_interval = faults,
++        page_faults_per_s = format!("{:.0}", faults as f64 / seconds.max(0.001)),
++        non_local_used_mb = budget::sample().shared_used >> 20,
++        uptime_s = now_ms / 1000,
++        "process memory (private commit, resident, page faults since the last line)"
++    );
++}
++
+ /// The pools of blocks of textures (the card's memory) and of their staging
+ /// buffers (the PC's): bytes in blocks, held and free in the textures', pieces
+ /// resting before they are used again, and the new blocks refused (for want

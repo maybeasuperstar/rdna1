@@ -1,0 +1,1191 @@
+diff --git a/crates/victory-gpu/src/copystat.rs b/crates/victory-gpu/src/copystat.rs
+index 2838e6d..b5330e8 100644
+--- a/crates/victory-gpu/src/copystat.rs
++++ b/crates/victory-gpu/src/copystat.rs
+@@ -271,11 +271,103 @@ pub(crate) fn command_took(op: &str, ms: f64) {
+     e.2 = e.2.max(us);
+ }
+ 
++/// With `VICTORY_GPU_TIMING`: the runs of indirect mesh passes that follow
++/// each other in a list with no other noted command between them, since the
++/// last line. Per size bin ([`mesh_run_bin`]): runs, passes in them, and the
++/// distinct pipelines summed; then what ended the runs, by command key.
++#[derive(Default)]
++pub(crate) struct MeshRuns {
++    bins: [[u64; 3]; 6],
++    breakers: HashMap<String, u64>,
++}
++
++static MESH_RUNS: Mutex<Option<MeshRuns>> = Mutex::new(None);
++
++/// Bins of run lengths: 1, 2-3, 4-7, 8-15, 16-31, 32 and more.
++fn mesh_run_bin(passes: u64) -> usize {
++    match passes {
++        0..=1 => 0,
++        2..=3 => 1,
++        4..=7 => 2,
++        8..=15 => 3,
++        16..=31 => 4,
++        _ => 5,
++    }
++}
++
++/// The indirect mesh passes of one list's notes, in order, as runs
++/// (`HostList::mesh_runs`): passes, distinct pipelines, and the command
++/// that ended it (`None` at the end of the list).
++pub(crate) fn mesh_runs_seen(runs: &[(u64, u64, Option<String>)]) {
++    let mut seen = MESH_RUNS.lock().unwrap_or_else(|e| e.into_inner());
++    let seen = seen.get_or_insert_with(MeshRuns::default);
++    for (passes, distinct, breaker) in runs {
++        let b = &mut seen.bins[mesh_run_bin(*passes)];
++        b[0] += 1;
++        b[1] += passes;
++        b[2] += distinct;
++        *seen.breakers.entry(breaker.as_ref().map_or_else(|| "(end of the list)".to_owned(), |op| command_key(op))).or_insert(0) += 1;
++    }
++}
++
++/// The line of [`MeshRuns`], per frame.
++fn mesh_runs_line(frames: f64) -> Option<String> {
++    let seen = MESH_RUNS.lock().unwrap_or_else(|e| e.into_inner()).take()?;
++    let all: u64 = seen.bins.iter().map(|b| b[1]).sum();
++    if all == 0 {
++        return None;
++    }
++    let names = ["1", "2-3", "4-7", "8-15", "16-31", "32+"];
++    let bins: Vec<String> = seen
++        .bins
++        .iter()
++        .zip(names)
++        .filter(|(b, _)| b[0] > 0)
++        .map(|(b, n)| {
++            format!(
++                "{n}: {:.1} runs, {:.0} passes ({:.0}%), {:.1} pipelines a run",
++                b[0] as f64 / frames,
++                b[1] as f64 / frames,
++                100.0 * b[1] as f64 / all as f64,
++                b[2] as f64 / b[0] as f64
++            )
++        })
++        .collect();
++    let mut breakers: Vec<_> = seen.breakers.into_iter().collect();
++    breakers.sort_by_key(|b| std::cmp::Reverse(b.1));
++    let breakers: Vec<String> =
++        breakers.into_iter().take(10).map(|(k, n)| format!("{k} {:.1}", n as f64 / frames)).collect();
++    Some(format!(
++        "  indirect mesh passes in uninterrupted runs per frame ({:.0} passes): {}; what ended the runs: {}",
++        all as f64 / frames,
++        bins.join("; "),
++        breakers.join(", ")
++    ))
++}
++
+ /// What a command's note is summed under: its pipeline (`[compute ...]`,
+ /// `[mesh ..., pixel ...]`) with the command's first word, or without a
+ /// pipeline its first two words.
+ fn command_key(op: &str) -> String {
+     let head = op.split(" | ").next().unwrap_or(op);
++    if head == "~end" {
++        return "between commands".to_owned();
++    }
++    // An indirect mesh pass is three commands (the clamp, the compute and the
++    // draw): told apart, with the count of records left out.
++    if let Some(rest) = head.strip_prefix("indirect mesh ") {
++        let kind = if rest.contains("as compute") {
++            "as compute"
++        } else if rest.contains("drawn") {
++            "drawn"
++        } else {
++            "clamp"
++        };
++        return match (head.find('['), head.find(']')) {
++            (Some(a), Some(b)) if a < b => format!("indirect mesh {kind} {}", &head[a..=b]),
++            _ => format!("indirect mesh {kind}"),
++        };
++    }
+     let word = head.split(' ').next().unwrap_or("");
+     match (head.find('['), head.find(']')) {
+         (Some(a), Some(b)) if a < b => format!("{word} {}", &head[a..=b]),
+@@ -506,6 +598,30 @@ mod command_tests {
+         );
+         assert_eq!(command_key("texture upload 0x271b61c28b0 (2048x2048x1 f99 mips 10) sub 0"), "texture upload");
+         assert_eq!(command_key("alias copy of 0x26f66aca780 into 0x26fbdc93890"), "alias copy");
++        assert_eq!(command_key("indirect mesh 3 as compute [mesh aa, pixel bb] | t"), "indirect mesh as compute [mesh aa, pixel bb]");
++        assert_eq!(command_key("indirect mesh 12 drawn [mesh aa, pixel bb]"), "indirect mesh drawn [mesh aa, pixel bb]");
++        assert_eq!(command_key("indirect mesh clamp"), "indirect mesh clamp");
++        assert_eq!(command_key("~end"), "between commands");
++    }
++
++    /// Runs of indirect mesh passes are binned by length, and what ended
++    /// them is counted by command key.
++    #[test]
++    fn mesh_runs_are_binned_and_their_enders_counted() {
++        use super::{mesh_run_bin, mesh_runs_line, mesh_runs_seen};
++        assert_eq!([1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 900].map(mesh_run_bin), [0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5]);
++        assert!(mesh_runs_line(1.0).is_none());
++        mesh_runs_seen(&[
++            (1, 1, Some("dispatch 1x1x1 [compute aa]".to_owned())),
++            (9, 3, Some("dispatch 2x1x1 [compute aa]".to_owned())),
++            (9, 1, None),
++        ]);
++        let line = mesh_runs_line(1.0).unwrap();
++        assert!(line.contains("(19 passes)"), "{line}");
++        assert!(line.contains("1: 1.0 runs, 1 passes (5%), 1.0 pipelines a run"), "{line}");
++        assert!(line.contains("8-15: 2.0 runs, 18 passes (95%), 2.0 pipelines a run"), "{line}");
++        assert!(line.contains("dispatch [compute aa] 2.0, (end of the list) 1.0"), "{line}");
++        assert!(mesh_runs_line(1.0).is_none());
+     }
+ }
+ 
+@@ -1555,6 +1671,9 @@ pub(crate) fn log(frames: f64) {
+             longest as f64 / 1e3
+         );
+     }
++    if let Some(line) = mesh_runs_line(frames) {
++        tracing::info!("{line}");
++    }
+     tracing::info!(
+         "  waits for every earlier shader write, per frame: {:.0} for the title's barrier groups, {:.0} \
+          for its barriers on buffers; {:.0} indirect commands bounded (a dispatch of ours between two \
+@@ -1604,6 +1723,7 @@ pub(crate) fn log(frames: f64) {
+         .map(|r| format!("thread {} {:.0} ms in {:.0} calls", r.0, r.1 as f64 / 1e6 / frames, r.2 as f64 / frames))
+         .collect();
+     tracing::info!("  list calls by thread: {} threads; {}", recorders.len(), busiest.join(", "));
++    crate::methodstat::report(frames);
+     log_memory();
+     #[cfg(feature = "diagnostics")]
+     crate::watch::alone_line(frames);
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index ad937f7..4bf870a 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -496,6 +496,12 @@ fn scissor_test() -> bool {
+ /// is issued), 2 for `scissor` (each runs its shaders but rasterises one
+ /// pixel), 0 otherwise. It tells a card hung by a mesh shader from one hung
+ /// by what the shader's triangles cover.
++#[cfg(feature = "diagnostics")]
++fn barrier_every() -> u32 {
++    static EVERY: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++    *EVERY.get_or_init(|| std::env::var("VICTORY_MESH_BARRIER_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(1))
++}
++
+ fn mesh_test() -> u8 {
+     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+     *ON.get_or_init(|| match std::env::var("VICTORY_MESH_TEST").as_deref() {
+@@ -1659,7 +1665,7 @@ impl State {
+     ) -> bool {
+         let l = &list.list;
+         // Textures picked by index, before anything asks for them.
+-        self.early_textures(list, p, compute);
++        phase!("bind: early textures", self.early_textures(list, p, compute));
+         if crate::host::walls_trace() {
+             self.walls_census(p, compute);
+         }
+@@ -1770,7 +1776,7 @@ impl State {
+             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
+                 crate::picked::runs_in(list);
+             }
+-            let made = self.tables(list, &t.tables, roots);
++            let made = phase!("bind: tables", self.tables(list, &t.tables, roots));
+             STORES.set(true);
+             if made.iter().any(|m| m.1 == u32::MAX) {
+                 once!("a draw whose descriptor table found no free slots is dropped");
+@@ -1793,7 +1799,7 @@ impl State {
+                 } else {
+                     crate::memory::Use::Reads
+                 };
+-                let Some(ready) = self.memory_ready(list, t, roots, use_) else {
++                let Some(ready) = phase!("bind: memory ready", self.memory_ready(list, t, roots, use_)) else {
+                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
+                     return false;
+                 };
+@@ -2973,7 +2979,7 @@ impl State {
+             once!("a dispatch with a graphics pipeline");
+             return;
+         }
+-        if !self.bind(list, p, true) {
++        if !phase!("dispatch: bind", self.bind(list, p, true)) {
+             DROPPED.fetch_add(1, Ordering::Relaxed);
+             // A stage of the structure builder that cannot be bound is a
+             // dropped stage: the others stop too.
+@@ -3008,17 +3014,19 @@ impl State {
+         }
+         // SAFETY: an open list with everything set.
+         unsafe { list.list.Dispatch(x, y, z) };
+-        self.buffers_written();
++        #[cfg(feature = "diagnostics")]
++        list.note_end();
++        phase!("dispatch: buffers written", self.buffers_written());
+         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+             && crate::ambient::on()
+-            && self.ambient(list, p, role)
++            && phase!("dispatch: ambient", self.ambient(list, p, role))
+         {
+             self.host_pipeline = 0;
+             self.host_roots[1] = 0;
+         }
+         if p.stages.first().is_some_and(|s| s.shader.probe.is_some()) {
+-            self.light_probe(list, p, true);
++            phase!("dispatch: light probe", self.light_probe(list, p, true));
+         }
+     }
+ 
+@@ -3532,9 +3540,12 @@ impl State {
+             );
+             return false;
+         };
+-        let (Some(data), Some(commands)) = (
+-            list.mesh_scratch(regions.bytes, ScratchPool::Data),
+-            list.mesh_scratch(commands_len, ScratchPool::Commands),
++        let (Some(data), Some(commands)) = phase!(
++            "mf: scratch",
++            (
++                list.mesh_scratch(regions.bytes, ScratchPool::Data),
++                list.mesh_scratch(commands_len, ScratchPool::Commands),
++            )
+         ) else {
+             return false;
+         };
+@@ -3556,6 +3567,17 @@ impl State {
+             base,
+             draws32,
+         );
++        // Experiment (diagnostics, `VICTORY_MESH_BARRIER_EVERY=<n>`): the
++        // barriers of a pass are recorded in one pass of n only, to time
++        // what batching them would leave. The others race: the picture is
++        // wrong, the timing is what it is for.
++        #[cfg(feature = "diagnostics")]
++        let skip_barriers = barrier_every() > 1 && {
++            static PASSES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++            !PASSES.fetch_add(1, Ordering::Relaxed).is_multiple_of(barrier_every())
++        };
++        #[cfg(not(feature = "diagnostics"))]
++        let skip_barriers = false;
+         let read =
+             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_INDEX_BUFFER;
+         let (common, uav, argument) = (
+@@ -3577,15 +3599,20 @@ impl State {
+         }
+         // The groups past the output buffer are counted in the list's
+         // budget words (the frame line says them).
+-        crate::mesh_indirect::record(l, convert, &plan, args, count, commands_gpu, list.budget());
++        phase!(
++            "mf: convert pass",
++            crate::mesh_indirect::record(l, convert, &plan, args, count, commands_gpu, list.budget())
++        );
+         // SAFETY: an open list and a live buffer.
+-        unsafe { l.ResourceBarrier(&[transition(commands_buffer, uav, argument)]) };
++        if !skip_barriers {
++            unsafe { l.ResourceBarrier(&[transition(commands_buffer, uav, argument)]) };
++        }
+         // The pass replaced the compute root signature and pipeline.
+         self.host_pipeline = 0;
+         self.host_roots[1] = 0;
+         let mut drawn = false;
+         let mut data_read = false;
+-        if self.bind_as(list, p, &f.compute, &p.stages[..1], false, true) {
++        if phase!("mf: bind compute", self.bind_as(list, p, &f.compute, &p.stages[..1], false, true)) {
+             data_read = true;
+             // SAFETY: an open list with the compute pass bound and the
+             // commands in INDIRECT_ARGUMENT.
+@@ -3600,9 +3627,11 @@ impl State {
+                     None,
+                     0,
+                 );
+-                l.ResourceBarrier(&[transition(data_buffer, uav, read)]);
++                if !skip_barriers {
++                    l.ResourceBarrier(&[transition(data_buffer, uav, read)]);
++                }
+             }
+-            drawn = self.prepare_from(list, false, true, true, 1);
++            drawn = phase!("mf: bind draw", self.prepare_from(list, false, true, true, 1));
+             if drawn {
+                 self.mesh_scissor(list, true);
+                 #[cfg(feature = "diagnostics")]
+@@ -3647,14 +3676,16 @@ impl State {
+         }
+         // Both chunks back in UNORDERED_ACCESS for the list's next draws:
+         // one barrier call, one wait.
+-        let mut back = Vec::with_capacity(2);
+-        if data_read {
+-            back.push(transition(data_buffer, read, uav));
++        if !skip_barriers {
++            let mut back = Vec::with_capacity(2);
++            if data_read {
++                back.push(transition(data_buffer, read, uav));
++            }
++            back.push(transition(commands_buffer, argument, uav));
++            // SAFETY: an open list and live buffers.
++            unsafe { l.ResourceBarrier(&back) };
+         }
+-        back.push(transition(commands_buffer, argument, uav));
+-        // SAFETY: an open list and live buffers.
+-        unsafe { l.ResourceBarrier(&back) };
+-        list.mesh_scratch_recycle();
++        phase!("mf: recycle", list.mesh_scratch_recycle());
+         drawn
+     }
+ 
+@@ -4442,12 +4473,12 @@ impl State {
+             return false;
+         }
+         let len = u64::from(stride) * u64::from(max.max(1));
+-        let Some(args) = crate::shadow::find_any(arguments, len) else {
++        let Some(args) = phase!("xi: find buffers", crate::shadow::find_any(arguments, len)) else {
+             why("arguments outside title buffers");
+             return false;
+         };
+         let counter = match count {
+-            Some(at) => match crate::shadow::find_any(at, 4) {
++            Some(at) => match phase!("xi: find buffers", crate::shadow::find_any(at, 4)) {
+                 Some(s) => Some((s, at)),
+                 None => {
+                     why("count outside title buffers");
+@@ -4462,8 +4493,8 @@ impl State {
+         }
+         // One record without a count: clamped in a batch (`batches`).
+         let batch = if batches() > 0 && max == 1 && count.is_none() {
+-            args.refresh(list, arguments, len);
+-            self.batched(list, &args, arguments, kind)
++            phase!("xi: refresh", args.refresh(list, arguments, len));
++            phase!("xi: batched", self.batched(list, &args, arguments, kind))
+         } else {
+             None
+         };
+@@ -4517,9 +4548,9 @@ impl State {
+                     }
+                     _ => (stride, max),
+                 };
+-                args.refresh(list, arguments, len.max(u64::from(step) * u64::from(records)));
++                phase!("xi: refresh", args.refresh(list, arguments, len.max(u64::from(step) * u64::from(records))));
+                 if let Some((s, at)) = &counter {
+-                    s.refresh(list, *at, 4);
++                    phase!("xi: refresh", s.refresh(list, *at, 4));
+                 }
+                 // Bounded first: the clamp binds a compute pipeline of its
+                 // own and copies clamped active records into a scratch
+@@ -4527,11 +4558,14 @@ impl State {
+                 let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                 // More than the record asked for: a window clamped ahead,
+                 // whose unfilled slots must not spend the list's budget.
+-                let bounded = if windowed && records > 1 {
+-                    crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
+-                } else {
+-                    crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
+-                };
++                let bounded = phase!(
++                    "xi: bound (clamp pass)",
++                    if windowed && records > 1 {
++                        crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
++                    } else {
++                        crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
++                    }
++                );
+                 let Some(bounded) = bounded else {
+                     self.window = None;
+                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
+@@ -4563,7 +4597,10 @@ impl State {
+             // SAFETY: a live buffer.
+             let bounded_gpu = unsafe { bounded.GetGPUVirtualAddress() + at };
+             let count = counter.as_ref().map(|(s, at)| s.gpu(*at));
+-            let ran = self.indirect_mesh_fallback(list, p, f, (bounded_gpu, stride, max), count);
++            let ran = phase!(
++                "xi: mesh fallback",
++                self.indirect_mesh_fallback(list, p, f, (bounded_gpu, stride, max), count)
++            );
+             if ran {
+                 DRAWN.fetch_add(1, Ordering::Relaxed);
+             } else {
+@@ -4578,12 +4615,15 @@ impl State {
+             why("no host signature");
+             return false;
+         };
+-        let ran = match kind {
+-            DRAW | INDEXED => self.prepare(list, kind == INDEXED),
+-            MESH => self.prepare_for(list, false, true, false),
+-            DISPATCH => self.bind(list, p, true),
+-            _ => false,
+-        };
++        let ran = phase!(
++            "xi: prepare (bind state)",
++            match kind {
++                DRAW | INDEXED => self.prepare(list, kind == INDEXED),
++                MESH => self.prepare_for(list, false, true, false),
++                DISPATCH => self.bind(list, p, true),
++                _ => false,
++            }
++        );
+         if !ran {
+             why("prepare failed");
+             return false;
+@@ -4599,7 +4639,7 @@ impl State {
+         }
+         // SAFETY: an open list with everything set; the scratch buffer and
+         // host copies are kept alive by the list, and the signature is cached.
+-        unsafe {
++        phase!("xi: D3D ExecuteIndirect", unsafe {
+             list.list.ExecuteIndirect(
+                 &signature,
+                 max,
+@@ -4608,15 +4648,19 @@ impl State {
+                 counter.as_ref().map(|(s, _)| &s.buffer),
+                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+             )
+-        };
++        });
++        #[cfg(feature = "diagnostics")]
++        list.note_end();
+         if kind == MESH {
+             self.mesh_scissor(list, false);
+         }
+-        if kind == DISPATCH {
+-            self.buffers_written();
+-        } else {
+-            self.drew(list, Some(p));
+-        }
++        phase!("xi: after the pass", {
++            if kind == DISPATCH {
++                self.buffers_written();
++            } else {
++                self.drew(list, Some(p));
++            }
++        });
+         // The scratch buffer stays readable as arguments: the next draw of
+         // the window reads it with no barrier, and the next clamp moves it
+         // back (`crate::indirect`).
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 09b690b..2de6f34 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -1178,6 +1178,36 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
+ 
+ #[cfg(test)]
+ mod tests {
++    /// A list let go leaves its budget buffers, and the next list made takes
++    /// them: the same words, the same card copy, nothing made again.
++    #[test]
++    fn a_list_let_go_leaves_its_budget_buffers_to_the_next() {
++        let Some(host) = super::host() else {
++            return;
++        };
++        if !super::budget_pool() {
++            return;
++        }
++        let Ok(mut first) = host.new_list() else {
++            return;
++        };
++        let Some(at) = first.budget() else {
++            return;
++        };
++        let mapped = first.budget.get().and_then(|b| b.as_ref()).map(|b| b.1);
++        // The pool may hold buffers of other tests' lists: drain it, so
++        // the next list is the one that takes ours.
++        let others = std::mem::take(&mut *super::BUDGET_POOL.lock().unwrap());
++        first.leave_budgets();
++        assert!(first.budget.get().is_none(), "the list no longer holds them");
++        let Ok(second) = host.new_list() else {
++            return;
++        };
++        assert_eq!(second.budget.get().and_then(|b| b.as_ref()).map(|b| b.1), mapped);
++        assert_eq!(second.budget(), Some(at), "the same budget words, not new ones");
++        super::BUDGET_POOL.lock().unwrap().extend(others);
++    }
++
+     /// A list of ours is found by its name, with the debug layer's note or not.
+     #[cfg(feature = "diagnostics")]
+     #[test]
+@@ -1945,6 +1975,36 @@ fn card_budget() -> bool {
+     *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_CARD_BUDGET").is_none_or(|v| v != "0"))
+ }
+ 
++/// The budget buffers of a host list (`HostList::budget`): the words in
++/// memory the CPU maps, with their address, and the card's copy.
++pub(crate) struct Budgets {
++    mapped: (ID3D12Resource, usize),
++    card: Option<ID3D12Resource>,
++}
++
++/// Budget buffers of host lists let go, for the lists made next: a list
++/// makes them (two committed resources, some 2.4 ms on the title's
++/// recording thread in run methodstat3, 13 lists a frame) in its first
++/// clamp, and the lists are let go after 16 uses (`list::reuse_most`), so a
++/// list in every 16 paid for them again. A list that has run is done with
++/// them, and each use zeroes the words before the commands run
++/// (`HostList::budget`).
++static BUDGET_POOL: Mutex<Vec<Budgets>> = Mutex::new(Vec::new());
++
++/// The most budget buffers kept for lists to come.
++const BUDGET_POOL_MOST: usize = 64;
++
++/// Budget buffers lists let go left behind and lists made anew took, since
++/// the start (diagnostics: the memory line says them).
++pub(crate) static BUDGETS_POOLED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
++
++/// `VICTORY_BUDGET_POOL=0`: each list makes its own budget buffers, as
++/// before.
++fn budget_pool() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_BUDGET_POOL").is_none_or(|v| v != "0"))
++}
++
+ /// Whether each list of a submission runs and is timed on its own, slow
+ /// ones logged with their commands (`VICTORY_GPU_TIMING`, diagnostics
+ /// builds; the commands are noted with `VICTORY_D3D12_DRED` on).
+@@ -4427,6 +4487,16 @@ impl Host {
+                     ),
+                 );
+             }
++            // The budget buffers of a list let go, if there are some
++            // ([`BUDGET_POOL`]); else made at the list's first clamp.
++            let taken = if budget_pool() { BUDGET_POOL.lock().unwrap_or_else(|e| e.into_inner()).pop() } else { None };
++            let (budget, card_budget) = match taken {
++                Some(Budgets { mapped, card }) => {
++                    BUDGETS_POOLED[1].fetch_add(1, Ordering::Relaxed);
++                    (OnceLock::from(Some(mapped)), card.map_or_else(OnceLock::new, |c| OnceLock::from(Some(c))))
++                }
++                None => (OnceLock::new(), OnceLock::new()),
++            };
+             Ok(HostList {
+                 allocator,
+                 list: rec::Rec::new(list),
+@@ -4439,8 +4509,8 @@ impl Host {
+                 pipelines,
+                 #[cfg(feature = "diagnostics")]
+                 indirects,
+-                budget: OnceLock::new(),
+-                card_budget: OnceLock::new(),
++                budget,
++                card_budget,
+                 indirect_args: Mutex::default(),
+                 batch_args: Mutex::default(),
+                 coming: Mutex::default(),
+@@ -6198,6 +6268,7 @@ impl Host {
+                         crate::copystat::command_took(&op, ms);
+                         noted += ms;
+                     }
++                    crate::copystat::mesh_runs_seen(&runs[run].mesh_runs());
+                 }
+                 crate::copystat::list_took(_kind, wall, (noted * 1e3) as u64);
+             }
+@@ -6663,6 +6734,34 @@ impl HostList {
+         times
+     }
+ 
++    /// The list's indirect mesh passes (the notes `indirect mesh clamp`,
++    /// `... as compute` and `... drawn`) in uninterrupted runs, in order: per
++    /// run the passes, the distinct pipelines among them, and the note that
++    /// ended it (`None` for the end of the list). Diagnostics.
++    #[cfg(feature = "diagnostics")]
++    fn mesh_runs(&self) -> Vec<(u64, u64, Option<String>)> {
++        let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
++        let mut out = Vec::new();
++        let mut run: Option<(u64, std::collections::BTreeSet<&str>)> = None;
++        for (text, _) in notes.iter() {
++            if text.starts_with("indirect mesh") {
++                let (passes, pipelines) = run.get_or_insert_with(|| (0, std::collections::BTreeSet::new()));
++                if text.contains(" as compute") {
++                    *passes += 1;
++                    if let (Some(a), Some(b)) = (text.find('['), text.find(']')) && a < b {
++                        pipelines.insert(&text[a..=b]);
++                    }
++                }
++            } else if let Some((passes, pipelines)) = run.take() {
++                out.push((passes, pipelines.len() as u64, Some(text.clone())));
++            }
++        }
++        if let Some((passes, pipelines)) = run {
++            out.push((passes, pipelines.len() as u64, None));
++        }
++        out
++    }
++
+     pub(crate) fn close(&self) {
+         let _closing = crate::timeline::span("closing a host list");
+         self.twins_to_depth();
+@@ -6734,13 +6833,15 @@ impl HostList {
+         self.changed_something();
+         #[cfg(feature = "diagnostics")]
+         let started = std::time::Instant::now();
+-        let _resetting = crate::timeline::span("resetting a host list");
++        let mut resetting = crate::timeline::span("resetting a host list: what it held");
+         self._alive.used();
+         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
+         *self.deferred() = Deferred::default();
++        resetting.next("resetting a host list: states");
+         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
+         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
++        resetting.next("resetting a host list: scratch");
+         #[cfg(feature = "diagnostics")]
+         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
+         #[cfg(feature = "diagnostics")]
+@@ -6754,7 +6855,9 @@ impl HostList {
+                 give_chunks(std::mem::take(&mut scratch.chunks));
+             }
+         }
++        resetting.next("resetting a host list: mesh chunks");
+         self.mesh_scratch.lock().unwrap_or_else(|e| e.into_inner()).reset();
++        resetting.next("resetting a host list: argument buffers");
+         {
+             let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
+             let left = std::mem::take(&mut args.1);
+@@ -6764,6 +6867,7 @@ impl HostList {
+                 give_batch_buffers(buffers);
+             }
+         }
++        resetting.next("resetting a host list: the command allocator");
+         // SAFETY: the list is not executing.
+         let reset = unsafe {
+             self.allocator
+@@ -7201,6 +7305,18 @@ impl HostList {
+         self.note(what, None);
+     }
+ 
++    /// With `VICTORY_GPU_TIMING`: a stamp right after the command just
++    /// recorded, so that its note's interval is the command alone and the
++    /// next interval (`~end`, summed as "between commands") holds what is
++    /// recorded before the next note: the command's bookkeeping and the next
++    /// command's preparation (refreshes of host copies, state changes).
++    #[cfg(feature = "diagnostics")]
++    pub(crate) fn note_end(&self) {
++        if timing() {
++            self.note(|| "~end".to_owned(), None);
++        }
++    }
++
+     /// As [`HostList::note_op`], for a copy that reads the host GPU range
+     /// `(address, bytes)`: the report places the faulting address in it.
+     #[cfg(feature = "diagnostics")]
+@@ -7210,7 +7326,9 @@ impl HostList {
+ 
+     #[cfg(feature = "diagnostics")]
+     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
+-        if !dred_on() {
++        // (A timing run notes the commands too: their stamps and the order
++        // of the notes are what it reports.)
++        if !dred_on() && !timing() {
+             crate::capture::op(std::ptr::from_ref(self) as usize, what);
+             return;
+         }
+@@ -7495,6 +7613,25 @@ impl HostList {
+             .recycle();
+     }
+ 
++    /// A list that has run and is let go leaves its budget buffers for the
++    /// lists made next ([`BUDGET_POOL`]). The card's copy rests in common
++    /// as every recording ends (`card_budget_out`), and the words are
++    /// zeroed at the next use's submission, whoever left them.
++    pub(crate) fn leave_budgets(&mut self) {
++        if !budget_pool() {
++            return;
++        }
++        let Some(Some(mapped)) = self.budget.take() else {
++            return;
++        };
++        let card = self.card_budget.take().flatten();
++        let mut pool = BUDGET_POOL.lock().unwrap_or_else(|e| e.into_inner());
++        if pool.len() < BUDGET_POOL_MOST {
++            pool.push(Budgets { mapped, card });
++            BUDGETS_POOLED[0].fetch_add(1, Ordering::Relaxed);
++        }
++    }
++
+     /// The host address of the list's indirect-work budget, zeroed at each
+     /// submission of the list from the first use after a reset on.
+     pub(crate) fn budget(&self) -> Option<u64> {
+diff --git a/crates/victory-gpu/src/indirect.rs b/crates/victory-gpu/src/indirect.rs
+index 988bd15..f099950 100644
+--- a/crates/victory-gpu/src/indirect.rs
++++ b/crates/victory-gpu/src/indirect.rs
+@@ -588,9 +588,9 @@ pub(crate) fn open_batch(
+     recent: &[(u64, ID3D12Resource)],
+ ) -> Option<(batch::Table, ID3D12Resource)> {
+     let c = batch_clamp()?;
+-    let budget = list.budget()?;
+-    let (jobs, at) = list.scratch(batch::TABLE)?;
+-    let (dst, base, before) = list.batch_place()?;
++    let budget = phase!("ob: budget", list.budget())?;
++    let (jobs, at) = phase!("ob: scratch", list.scratch(batch::TABLE))?;
++    let (dst, base, before) = phase!("ob: batch place", list.batch_place())?;
+     let gpu = |b: &ID3D12Resource| {
+         // SAFETY: a live buffer.
+         Some(unsafe { b.GetGPUVirtualAddress() }).filter(|at| at.is_multiple_of(4))
+@@ -610,7 +610,7 @@ pub(crate) fn open_batch(
+     }
+     #[cfg(feature = "diagnostics")]
+     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
+-    batch::record(c, &list.list, (&dst, before), budget, sources, jobs);
++    phase!("ob: record", batch::record(c, &list.list, (&dst, before), budget, sources, jobs));
+     // SAFETY: the list's own upload memory of that many bytes, 256-byte
+     // aligned, until it is reset.
+     Some((unsafe { batch::Table::new(at, base, ids) }, dst))
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index 8100baf..acca645 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -15,6 +15,16 @@
+ //! share, [`console`] which console model the title sees. Planned:
+ //! `present` (swap chain).
+ 
++/// Diagnostics: the time of the expression is added to the row `$name` of
++/// `methodstat`; nothing otherwise. (Before the modules, so they all see it.)
++macro_rules! phase {
++    ($name:literal, $e:expr) => {{
++        #[cfg(all(windows, feature = "diagnostics"))]
++        let _phase = crate::methodstat::time($name);
++        $e
++    }};
++}
++
+ #[cfg(windows)]
+ mod ambient;
+ #[cfg(windows)]
+@@ -31,6 +41,8 @@ pub mod console;
+ #[cfg(all(windows, feature = "diagnostics"))]
+ mod copystat;
+ #[cfg(all(windows, feature = "diagnostics"))]
++mod methodstat;
++#[cfg(all(windows, feature = "diagnostics"))]
+ mod faultbook;
+ #[cfg(windows)]
+ mod cores;
+diff --git a/crates/victory-gpu/src/list.rs b/crates/victory-gpu/src/list.rs
+index aee0b5c..e92aa6f 100644
+--- a/crates/victory-gpu/src/list.rs
++++ b/crates/victory-gpu/src/list.rs
+@@ -21,6 +21,14 @@ use crate::resource::PAGEABLE_IIDS;
+ #[cfg(windows)]
+ pub(crate) mod thin;
+ 
++/// Diagnostics: times the method it opens (`methodstat`); nothing otherwise.
++macro_rules! timed {
++    ($name:literal) => {
++        #[cfg(all(windows, feature = "diagnostics"))]
++        let _timed = crate::methodstat::time($name);
++    };
++}
++
+ const ALLOCATOR_IIDS: [Iid; 4] = [
+     guid(
+         0x6102dee4,
+@@ -151,6 +159,9 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
+ #[cfg(windows)]
+ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+     let Some(list) = host_list(this) else { return };
++    // Named by the closure's type: the method that called.
++    #[cfg(feature = "diagnostics")]
++    let _timed = crate::methodstat::time(std::any::type_name_of_val(&f));
+     #[cfg(feature = "diagnostics")]
+     let started = std::time::Instant::now();
+     // SAFETY: the title passes one of our lists.
+@@ -318,11 +329,16 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+     if !pools() {
+         return;
+     }
+-    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
++    for (i, Detached { mut host, _uploads, _state }) in lists.into_iter().enumerate() {
+         // The descriptor slots and the upload memory its commands named.
+         drop(_state);
+         drop(_uploads);
+-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
++        if !ran.contains(&i) {
++            continue;
++        }
++        // A list that ran and goes leaves what it made once for the next.
++        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
++            host.leave_budgets();
+             continue;
+         }
+         // Its command allocators keep what it ever recorded at its largest:
+@@ -330,6 +346,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+         let reuses = host.reuses.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+         if retires(reuses, reuse_most()) {
+             LISTS_RETIRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            host.leave_budgets();
+             continue;
+         }
+         // As the title's reset does: what the list kept for its commands
+@@ -704,6 +721,7 @@ extern "system" fn list_type(this: This) -> u32 {
+     unsafe { (*this.cast::<List>()).kind }
+ }
+ extern "system" fn close(this: This) -> HRESULT {
++    timed!("list::close");
+     let _called = crate::timeline::span("the title's Close");
+     #[cfg(windows)]
+     if let Some(host) = host_list(this) {
+@@ -712,6 +730,7 @@ extern "system" fn close(this: This) -> HRESULT {
+     S_OK
+ }
+ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
++    timed!("list::reset");
+     if allocator.is_null() {
+         return E_INVALIDARG;
+     }
+@@ -832,6 +851,7 @@ const UAV_BARRIER: Barrier = Barrier {
+ 
+ /// Returns the console's barrier "actions" (none).
+ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
++    timed!("list::barrier");
+     #[cfg(windows)]
+     if let Some(list) = host_list(this)
+         && !barriers.is_null()
+@@ -930,6 +950,7 @@ extern "system" fn copy_buffer_region(
+     src_offset: u64,
+     len: u64,
+ ) {
++    timed!("list::copy_buffer_region");
+     #[cfg(windows)]
+     if let Some(list) = host_list(this)
+         && let Some(to) = buffer_range(dst, dst_offset, len)
+@@ -962,6 +983,7 @@ fn unlike(dst: This, src: This) -> bool {
+ pub(crate) static SELF_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+ 
+ extern "system" fn copy_resource(this: This, dst: This, src: This) {
++    timed!("list::copy_resource");
+     #[cfg(windows)]
+     {
+         let Some(list) = host_list(this) else {
+@@ -1027,6 +1049,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
+ }
+ 
+ extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
++    timed!("list::copy_resource_x");
+     copy_resource(this, dst, src);
+ }
+ 
+@@ -1052,6 +1075,7 @@ extern "system" fn copy_texture_region(
+     src: *const CopyLocation,
+     source_box: *const [u32; 6],
+ ) {
++    timed!("list::copy_texture_region");
+     #[cfg(windows)]
+     {
+         use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
+@@ -1324,6 +1348,7 @@ extern "system" fn copy_texture_region_x(
+     source_box: *const [u32; 6],
+     _flags: u32,
+ ) {
++    timed!("list::copy_texture_region_x");
+     copy_texture_region(this, dst, x, y, z, src, source_box);
+ }
+ 
+@@ -1335,6 +1360,7 @@ extern "system" fn resolve(
+     src_sub: u32,
+     format: u32,
+ ) {
++    timed!("list::resolve");
+     #[cfg(windows)]
+     if let Some(list) = host_list(this)
+         && let (Some(to), Some(from)) = (
+@@ -1411,6 +1437,7 @@ extern "system" fn clear_rtv(
+     count: u32,
+     rects: *const Rect,
+ ) {
++    timed!("list::clear_rtv");
+     #[cfg(windows)]
+     {
+         let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
+@@ -1461,6 +1488,7 @@ extern "system" fn clear_dsv(
+     count: u32,
+     rects: *const Rect,
+ ) {
++    timed!("list::clear_dsv");
+     #[cfg(windows)]
+     {
+         use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
+@@ -1500,6 +1528,7 @@ extern "system" fn clear_dsv(
+ /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
+ /// are title memory, copied at submission like buffer copies (if mapped).
+ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
++    timed!("list::copy_memory");
+     #[cfg(windows)]
+     if let Some(list) = host_list(this)
+         && dst != 0
+@@ -1559,6 +1588,7 @@ extern "system" fn resolve_queries(
+     buffer: This,
+     offset: u64,
+ ) {
++    timed!("list::resolve_queries");
+     const OCCLUSION: u32 = 0;
+     const BINARY: u32 = 1;
+     const TIMESTAMP: u32 = 2;
+@@ -1617,6 +1647,7 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
+ /// (Arguments may be what earlier shaders wrote from here on:
+ /// `State::synced`.)
+ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
++    timed!("list::sync");
+     #[cfg(windows)]
+     {
+         with_state(this, |_, state| state.synced());
+@@ -1652,6 +1683,7 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
+ /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
+ /// tune the console's command memory.
+ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
++    timed!("list::reset_x");
+     reset(this, allocator, pipeline)
+ }
+ 
+@@ -1678,6 +1710,7 @@ impl Upload {
+ /// its instance descriptions there (and wrote through our old
+ /// `E_NOTIMPL` as a pointer).
+ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
++    timed!("list::allocate_upload");
+     let align = usize::try_from(alignment).unwrap_or(0).max(16);
+     let Some(len) = usize::try_from(size).ok().and_then(|s| s.checked_add(align)) else {
+         return std::ptr::null_mut();
+@@ -1951,6 +1984,7 @@ extern "system" fn execute_indirect(
+     count: This,
+     count_offset: u64,
+ ) {
++    timed!("list::execute_indirect");
+     count_draw();
+     let Some((stride, args)) = crate::signature::layout(signature) else {
+         return;
+@@ -2187,9 +2221,11 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
+         .push((this as usize, wait));
+ }
+ extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
++    timed!("list::wait_value");
+     wait_for(this, address, comparison, reference, false);
+ }
+ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
++    timed!("list::wait_value64");
+     wait_for(this, address, comparison, reference, true);
+ }
+ 
+@@ -2199,6 +2235,7 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
+ /// first, so only their ordering matters: one barrier on every shader
+ /// write (the title's buffer barriers order compute passes).
+ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
++    timed!("list::barrier_groups");
+     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
+     #[cfg(all(windows, feature = "diagnostics"))]
+     if count > 0 {
+@@ -2226,10 +2263,12 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+ /// 64 bits: done when the list has run, as the GPU would. Flag 1 writes the
+ /// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
+ extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
++    timed!("list::write32");
+     defer_write(this, address, Written::Value(u64::from(value)), 4);
+     value_written(this, address, u64::from(value));
+ }
+ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
++    timed!("list::write64");
+     const GPU_TIMESTAMP: u32 = 1;
+     const SYSTEM_TIMESTAMP: u32 = 2;
+     let what = match flags {
+diff --git a/crates/victory-gpu/src/mesh_indirect/tests.rs b/crates/victory-gpu/src/mesh_indirect/tests.rs
+index 26cd7da..f9e54f2 100644
+--- a/crates/victory-gpu/src/mesh_indirect/tests.rs
++++ b/crates/victory-gpu/src/mesh_indirect/tests.rs
+@@ -322,3 +322,5 @@ fn the_buffer_fits_its_regions() {
+     }
+     assert!(regions(&layout(0)).bytes <= bytes());
+ }
++
++mod bench;
+diff --git a/crates/victory-gpu/src/replay/gpu.rs b/crates/victory-gpu/src/replay/gpu.rs
+index 97ff62e..cc5b4f7 100644
+--- a/crates/victory-gpu/src/replay/gpu.rs
++++ b/crates/victory-gpu/src/replay/gpu.rs
+@@ -88,7 +88,11 @@ impl Worker {
+                 self.fence.SetEventOnCompletion(value, self.event)?;
+                 WaitForSingleObject(self.event, INFINITE);
+             }
+-            self.device.GetDeviceRemovedReason()
++            let reason = self.device.GetDeviceRemovedReason();
++            if reason.is_err() && std::env::var_os("VICTORY_REPLAY_TRACE").is_some() {
++                removal_report(&self.device);
++            }
++            reason
+         }
+     }
+ 
+@@ -467,3 +471,43 @@ mod tests {
+         assert_eq!(subresources(&d), 8);
+     }
+ }
++
++/// With `VICTORY_REPLAY_TRACE` and `--breadcrumbs`: where a lost device was
++/// (page fault address, the allocations it lies in, the command each list
++/// that did not finish stopped at), printed to the error stream.
++pub(super) fn removal_report(device: &ID3D12Device) {
++    let Ok(dred) = device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
++        eprintln!("replay: no DRED data");
++        return;
++    };
++    // SAFETY: the outputs are the runtime's, valid while the device lives;
++    // nodes are walked as linked and histories have their counts.
++    unsafe {
++        if let Ok(fault) = dred.GetPageFaultAllocationOutput1() {
++            eprintln!("replay: page fault at {:#x}", fault.PageFaultVA);
++            for (what, head) in [
++                ("inside", fault.pHeadExistingAllocationNode),
++                ("inside freed", fault.pHeadRecentFreedAllocationNode),
++            ] {
++                let mut node = head;
++                while let Some(n) = node.as_ref() {
++                    let name = if n.ObjectNameW.is_null() { "unnamed".to_owned() } else { n.ObjectNameW.to_string().unwrap_or_default() };
++                    eprintln!("replay:   {what}: {name} (type {})", n.AllocationType.0);
++                    node = n.pNext;
++                }
++            }
++        }
++        if let Ok(crumbs) = dred.GetAutoBreadcrumbsOutput() {
++            let mut node = crumbs.pHeadAutoBreadcrumbNode;
++            while let Some(p) = node.as_ref() {
++                let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
++                if done < p.BreadcrumbCount && !p.pCommandHistory.is_null() {
++                    let history = std::slice::from_raw_parts(p.pCommandHistory, p.BreadcrumbCount as usize);
++                    let at = (done as usize).min(history.len().saturating_sub(1));
++                    eprintln!("replay: a list stopped at command {done}/{}: op {:?} (before: {:?})", p.BreadcrumbCount, history[at].0, history.get(at.wrapping_sub(1)).map(|h| h.0));
++                }
++                node = p.pNext;
++            }
++        }
++    }
++}
+diff --git a/crates/victory-gpu/src/replay/play.rs b/crates/victory-gpu/src/replay/play.rs
+index 2c8d84f..f2b9966 100644
+--- a/crates/victory-gpu/src/replay/play.rs
++++ b/crates/victory-gpu/src/replay/play.rs
+@@ -44,6 +44,11 @@ pub const COMPARE: &str = "victory: card compare";
+ /// An upload buffer contents come back through.
+ const STAGING: u64 = 256 << 20;
+ 
++/// The size of a batch of an upload (`VICTORY_REPLAY_STAGING_MB` makes it smaller, to find a part that loses the device).
++fn staging_limit() -> u64 {
++    std::env::var("VICTORY_REPLAY_STAGING_KB").ok().and_then(|v| v.parse::<u64>().ok()).map_or(STAGING, |k| k << 10)
++}
++
+ /// Where buffers the CPU saw lie in a replay.
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ pub enum Buffers {
+@@ -798,6 +803,14 @@ impl Player {
+                 .with_context(|| format!("heap {}", h.id))?;
+             self._heaps.extend(heap.map(|heap| (h.id, heap)));
+         }
++        if std::env::var_os("VICTORY_REPLAY_TRACE").is_some() {
++            let mut by: BTreeMap<String, (u32, u64)> = BTreeMap::new();
++            for h in &self.frame.heaps {
++                let e = by.entry(format!("kind {} cpu {} pool {}", h.props.kind, h.props.cpu, h.props.pool)).or_default();
++                *e = (e.0 + 1, e.1 + h.size);
++            }
++            eprintln!("replay heaps (count, bytes) by properties: {by:?}");
++        }
+         let mut failed = 0;
+         let mut moves: BTreeMap<String, (u32, u64)> = BTreeMap::new();
+         for (index, r) in self.frame.resources.iter().enumerate() {
+@@ -1395,7 +1408,7 @@ impl Player {
+         let (mut at, mut most) = (0u64, 0u64);
+         for (i, (_, len, _)) in parts.iter().enumerate() {
+             at = at.next_multiple_of(512);
+-            if at + len > STAGING && at > 0 {
++            if at + len > staging_limit() && at > 0 {
+                 batches.push(Vec::new());
+                 at = 0;
+             }
+@@ -1416,6 +1429,10 @@ impl Player {
+                 most,
+                 D3D12_RESOURCE_FLAG_NONE,
+             )?;
++            if std::env::var_os("VICTORY_REPLAY_TRACE").is_some() {
++                // SAFETY: a live buffer.
++                eprintln!("replay staging buffer {:#x} + {} bytes", unsafe { b.GetGPUVirtualAddress() }, most);
++            }
+             stagings.push((b, data as usize, 0));
+         }
+         for (n, batch) in batches.iter().enumerate() {
+@@ -1456,12 +1473,18 @@ impl Player {
+                 .map(|&(i, at)| (&parts[i].0, parts[i].1, at))
+                 .collect();
+             let buffer = stagings[k].0.clone();
++            if std::env::var_os("VICTORY_REPLAY_TRACE").is_some() {
++                eprintln!("replay upload: batch {n}/{} with {} parts", batches.len(), batch.len());
++            }
+             // The worker is another part of the player than `copy` uses.
+             let other = Worker::new(&self.device, &self.worker.queue)?;
+             let mut worker = std::mem::replace(&mut self.worker, other);
+             let sent = worker.send(|l| copy(self, l, &list, &buffer));
+             self.worker = worker;
+             stagings[k].2 = sent?;
++            if std::env::var_os("VICTORY_REPLAY_TRACE").is_some() {
++                self.worker.wait(stagings[k].2)?;
++            }
+         }
+         self.worker.idle()?;
+         Ok(())
+@@ -1478,6 +1501,14 @@ impl Player {
+                 continue;
+             };
+             let loaded = !r.idle && known.contains(&r.id);
++            // Bisecting a loss of the device: barriers of the resources `a..b` only.
++            if let Some((a, b)) = std::env::var("VICTORY_REPLAY_BARRIER_RES")
++                .ok()
++                .and_then(|v| v.split_once("..").map(|(a, b)| (a.parse::<u32>().unwrap_or(0), b.parse::<u32>().unwrap_or(u32::MAX))))
++                && !(a..=b).contains(&r.id)
++            {
++                continue;
++            }
+             gpu::moves(
+                 &o.res,
+                 &[COMMON],
+@@ -1505,6 +1536,9 @@ impl Player {
+                 }
+             }
+         })?;
++        if std::env::var_os("VICTORY_REPLAY_TRACE").is_some() {
++            eprintln!("replay load: early barriers ({}) and into ({}) done", early.len(), into.len());
++        }
+         let file = File::open(self.folder.join("contents.bin"))?;
+         self.upload(&textures, &file, |player, list, parts, staging| {
+             for (c, len, at) in parts {
+@@ -1512,6 +1546,23 @@ impl Player {
+                     continue;
+                 };
+                 let r = &player.frame.resources[o.index];
++                if std::env::var_os("VICTORY_REPLAY_TRACE").is_some() {
++                    eprintln!(
++                        "  res {} {:?} dim {} first {} count {} len {} at {} va {:#x}",
++                        c.res, r.name, r.desc.dimension, c.first, c.count, len, at, o.va
++                    );
++                }
++                if std::env::var("VICTORY_REPLAY_SKIP_RES").is_ok_and(|v| v.split(',').any(|x| x.trim().parse::<u32>().ok() == Some(c.res))) {
++                    continue;
++                }
++                // Bisecting a loss of the device: only the resources `a..b`.
++                if let Some((a, b)) = std::env::var("VICTORY_REPLAY_ONLY_RES")
++                    .ok()
++                    .and_then(|v| v.split_once("..").map(|(a, b)| (a.parse::<u32>().unwrap_or(0), b.parse::<u32>().unwrap_or(u32::MAX))))
++                    && !(a..=b).contains(&c.res)
++                {
++                    continue;
++                }
+                 // SAFETY: an open list; live resources.
+                 unsafe {
+                     if r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 {
+@@ -1545,6 +1596,13 @@ impl Player {
+             let (Some(o), Some(state)) = (self.objects.get(&r.id), self.start.get(&r.id)) else {
+                 continue;
+             };
++            if let Some((a, b)) = std::env::var("VICTORY_REPLAY_BARRIER_RES")
++                .ok()
++                .and_then(|v| v.split_once("..").map(|(a, b)| (a.parse::<u32>().unwrap_or(0), b.parse::<u32>().unwrap_or(u32::MAX))))
++                && !(a..=b).contains(&r.id)
++            {
++                continue;
++            }
+             if !r.idle && known.contains(&r.id) {
+                 gpu::moves(&o.res, &[COPY_DEST], state, &mut back);
+             }
+@@ -1605,6 +1663,9 @@ impl Player {
+             for (d, len, at) in parts {
+                 if let Some(o) = player.objects.get(&d.res) {
+                     // SAFETY: an open list; live buffers.
++                    if std::env::var_os("VICTORY_REPLAY_TRACE").is_some() {
++                        eprintln!("  delta res {} {:?} at {} len {} (size {})", d.res, player.frame.resources[o.index].name, d.at, len, player.frame.resources[o.index].desc.width);
++                    }
+                     unsafe { list.CopyBufferRegion(&o.res, d.at, staging, *at, *len) };
+                 }
+             }

@@ -1,0 +1,5 @@
+# Wave32 x wave64 nos CS da cidade (2026-12-06)
+Reusa o pipeline de /mnt/project-files/analise-rgp-cidade/ (rdf_index, sqtt1, own4 -> /tmp/work/dec). Ordem: rdf_index.py; extrair os 2 SqttData; sqtt1; pipe_table -> P.pkl; own4.py (gera owned2.pkl); scripts/co2.py (tabela dos CS com wave/vgpr/lds do metadado PAL e ELFs em /tmp/work/elf); scripts/own6.py (ms por pipeline); scripts/isa1.py (llvm-objdump --mcpu=gfx1010: readlane/mbcnt/dpp/LDS/barreira); scripts/own7.py (dispatches por pipeline).
+Relacao de hash (verificada): api_shader_hash do RGP (lo,hi) == bytes[4:20] do DXBC salvo, com as metades trocadas (hi_le||lo_le).
+wt/: ferramenta local (nao commitada) que traduz .cdxil com set_host_max_wave(32|64); compila no Linux (cargo build --release, RUSTUP_TOOLCHAIN=1.98.1), path dep para crates/victory-shader. Serve para gerar a variante "wave32 com troca por LDS" de um CS wave64 e levar ao RGA no Windows.
+Limite: "ms" = posse de tempo (ultimo evento antes), inclui drenagem de barreira; nao e tempo de execucao do shader.

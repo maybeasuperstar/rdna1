@@ -1,0 +1,2 @@
+
+**15.1 Resultado do 2C.** `sweep` por frame 15,1 | 11,4 | **4,8 ms** (2A | 2B | 2C), execução cheia 41 | 44 | **17,7 ms**, `SweepSettle` n = 0 (bolhas de 70–660 ms acabaram), espera do GUARDS 41 → 4,4 ms. Não atingiu ≤ 3 ms: sobram ~26 mil cópias ociosas seguradas por slot/lista revistas a cada olhada (`has_host` não filtrou nada, `LetNoHost = 0`). `behind` típico não caiu (banda `8k+`, mediana 34 | 38 | 49 ms): `last_refreshes`/`TexTail` voltaram a subir sem `REFRESH_FRONT`. Run curto (4,25 min). Detalhe e veredito: `DESIGN-FASE3-CPU-GPU.md §7.16`.

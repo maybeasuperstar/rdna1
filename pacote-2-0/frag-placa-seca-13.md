@@ -1,0 +1,4 @@
+
+## 13. Sub-timers do Pacote 2.0 (2026-12-06; offline, ainda sem run)
+
+Branch `fase3-passo2-cpu` (`e966028`). Linhas novas de 1 s, em release, atrás de `seca::line` (código em `crates/victory-gpu/src/seca/sub.rs`): `sweep() per frame`, `the batch's flushes per frame`, `work spread over the kept threads, per call`, `the lists' steps per frame`, `Shadow::update per frame`, `the sub-timers' own cost`; no boot, `switches fixed for the whole run` e `sub-timers (Pacote 2.0): one span costs about N ns here`. Para filtrar no log: `grep -n "sweep() per frame\|the batch's flushes\|work spread over\|the lists' steps\|Shadow::update per frame\|sub-timers\|switches fixed"`. Como ler e o protocolo dos runs 2A/2B: [DESIGN-FASE3-CPU-GPU.md §7.13](DESIGN-FASE3-CPU-GPU.md). Os valores de partes de `Copy`, `Refresh`, `GpuWrite`, `Placed` e `Shadow::update` são **estimados de amostras** (1 em 8 a 128).

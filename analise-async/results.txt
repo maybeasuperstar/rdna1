@@ -1,0 +1,73 @@
+base 103.28
+TETO S1 gain 3.41 (3.3%)
+TETO S2 gain 19.90 (19.3%)
+TETO S3 gain 15.40 (14.9%)
+TETO S4 gain 24.14 (23.4%)
+== p sweep (eta=.15, L=20us, H=3ms, R=2)
+S1 p=0.00:3.00±0.00  p=0.25:1.80±0.76  p=0.50:0.58±0.16  p=0.75:0.17±0.21  p=1.00:-0.40±0.00
+S2 p=0.00:17.22±0.00  p=0.25:15.93±0.39  p=0.50:14.84±0.19  p=0.75:13.99±0.19  p=1.00:12.78±0.00
+S3 p=0.00:10.88±0.00  p=0.25:9.62±0.30  p=0.50:8.55±0.65  p=0.75:7.80±0.36  p=1.00:6.79±0.00
+S4 p=0.00:16.17±0.00  p=0.25:15.12±0.37  p=0.50:14.36±0.40  p=0.75:13.58±0.25  p=1.00:12.97±0.00
+== L sweep p=.5 eta=.15 H=3
+S1 L=0us:0.76  L=5us:0.71  L=10us:0.67  L=20us:0.58  L=50us:0.32
+S2 L=0us:15.44  L=5us:15.30  L=10us:15.14  L=20us:14.84  L=50us:13.85
+S3 L=0us:10.35  L=5us:10.23  L=10us:10.07  L=20us:8.55  L=50us:-6.47
+S4 L=0us:15.44  L=5us:15.29  L=10us:15.09  L=20us:14.36  L=50us:-0.33
+== S4 p=.5: ring R sweep (L=10us)
+R=1: 1.00
+R=2: 15.09
+R=4: 15.25
+R=8: 15.36
+== eta sweep p=.5 L=10us H=3
+S1 eta=0.00:0.81  eta=0.15:0.67  eta=0.30:0.53  eta=0.50:0.35
+S2 eta=0.00:16.53  eta=0.15:15.14  eta=0.30:13.68  eta=0.50:11.64
+S3 eta=0.00:10.47  eta=0.15:10.07  eta=0.30:9.68  eta=0.50:9.15
+S4 eta=0.00:15.97  eta=0.15:15.09  eta=0.30:14.17  eta=0.50:12.90
+FINO (cada troca de fila e aresta com prob p), eta=.15 H=3ms
+S1 L=20us  p=0.00:3.00 p=0.25:2.04 p=0.50:1.39 p=0.75:0.15
+S2 L=20us  p=0.00:17.22 p=0.25:5.84 p=0.50:-2.93 p=0.75:-14.05
+S3 L=20us  p=0.00:10.88 p=0.25:3.83 p=0.50:-4.37 p=0.75:-14.27
+S4 L=20us  p=0.00:16.17 p=0.25:8.09 p=0.50:0.92 p=0.75:-7.32
+S4 fino p=.25 L=0us: 12.80
+S4 fino p=.25 L=10us: 11.57
+S4 fino p=.25 L=20us: 8.09
+S4 fino p=.25 L=50us: -13.40
+lotes de malha (Cv+MC+MD) no frame: 597
+MeshDraw 4393 MeshCS 5602 Convert 4791
+own em lotes: Cv 11.04 MC 17.43 MD 9.45
+nativos api2 own por wave size: {32: np.float64(29.42), 64: np.float64(6.92)}
+util ativa: slots 23.7%  VGPR 28.2%
+nativos: act 37.68 own 41.85  util slots 33.1% VGPR 41.5%
+TOP nativos (total 41.85 ms)
+api2 0x<hash>  own 5.39 ms act 5.39  n=1  ms/disp 5.388 vgpr=7 wave=32 lds=0 dims~(47, 1, 1)  cum 5.39
+api4 0xffffffffffffffff  own 3.02 ms act 2.79  n=861  ms/disp 0.004 vgpr=None wave=None lds=None dims~(1, 1, 1)  cum 8.41
+api2 0xd1992c24ceaca96  own 2.53 ms act 0.99  n=203  ms/disp 0.012 vgpr=26 wave=64 lds=1024 dims~(4, 1, 1)  cum 10.94
+api5 0xffffffffffffffff  own 2.45 ms act 2.42  n=16  ms/disp 0.153 vgpr=None wave=None lds=None dims~(512, 1, 1)  cum 13.39
+api2 0x<hash>  own 1.78 ms act 1.50  n=143  ms/disp 0.012 vgpr=48 wave=32 lds=0 dims~(2, 1, 1)  cum 15.17
+api2 0x<hash>  own 1.15 ms act 1.15  n=1  ms/disp 1.153 vgpr=197 wave=32 lds=0 dims~(15, 270, 1)  cum 16.33
+api2 0x<hash>  own 1.07 ms act 1.05  n=1  ms/disp 1.075 vgpr=110 wave=32 lds=18432 dims~(60, 34, 1)  cum 17.40
+api2 0x<hash>  own 1.03 ms act 1.03  n=1  ms/disp 1.032 vgpr=7 wave=32 lds=0 dims~(47, 1, 1)  cum 18.43
+api2 0x<hash>  own 0.78 ms act 0.78  n=1  ms/disp 0.782 vgpr=150 wave=32 lds=0 dims~(15, 540, 1)  cum 19.21
+api2 0x<hash>  own 0.77 ms act 0.77  n=1  ms/disp 0.767 vgpr=7 wave=32 lds=0 dims~(94, 1, 1)  cum 19.98
+api2 0x<hash>  own 0.74 ms act 0.74  n=1  ms/disp 0.736 vgpr=95 wave=32 lds=0 dims~(20, 45, 1)  cum 20.72
+api2 0x<hash>  own 0.65 ms act 0.59  n=15  ms/disp 0.044 vgpr=128 wave=32 lds=0 dims~(2, 1, 1)  cum 21.37
+S1 sum min(Tc,Tg) = 4.0  (limite trivial)  Tc total 17.4
+S2 sum min(Tc,Tg) = 21.2  (limite trivial)  Tc total 41.8
+S4 sum min(Tc,Tg) = 30.0  (limite trivial)  Tc total 43.5
+intervalos 42 maiores: [np.float64(23.3), np.float64(19.9), np.float64(13.8), np.float64(10.4), np.float64(7.5), np.float64(4.4), np.float64(3.3), np.float64(2.3)]
+total cs-nativo 41.849392881166615
+5.39 ms (ativo 5.39, inbar 5.39) cs-nativo(api2) 0x<hash> vgpr=7 lds=0 scr=0 w=32  occ/ativo=91
+3.02 ms (ativo 2.79, inbar 2.66) cs-nativo(api4) 0xffffffffffffffff vgpr=None lds=None scr=None w=None  occ/ativo=471
+2.53 ms (ativo 0.99, inbar 2.47) cs-nativo(api2) 0xd1992c24ceaca96 vgpr=26 lds=1024 scr=0 w=64  occ/ativo=2
+2.45 ms (ativo 2.42, inbar 1.94) cs-nativo(api5) 0xffffffffffffffff vgpr=None lds=None scr=None w=None  occ/ativo=541
+1.78 ms (ativo 1.50, inbar 1.76) cs-nativo(api2) 0x<hash> vgpr=48 lds=0 scr=0 w=32  occ/ativo=15
+1.15 ms (ativo 1.15, inbar 1.15) cs-nativo(api2) 0x<hash> vgpr=197 lds=0 scr=0 w=32  occ/ativo=175
+1.07 ms (ativo 1.05, inbar 1.05) cs-nativo(api2) 0x<hash> vgpr=110 lds=18432 scr=0 w=32  occ/ativo=263
+1.03 ms (ativo 1.03, inbar 1.03) cs-nativo(api2) 0x<hash> vgpr=7 lds=0 scr=0 w=32  occ/ativo=212
+0.78 ms (ativo 0.78, inbar 0.78) cs-nativo(api2) 0x<hash> vgpr=150 lds=0 scr=0 w=32  occ/ativo=213
+0.77 ms (ativo 0.77, inbar 0.77) cs-nativo(api2) 0x<hash> vgpr=7 lds=0 scr=0 w=32  occ/ativo=214
+0.74 ms (ativo 0.74, inbar 0.74) cs-nativo(api2) 0x<hash> vgpr=95 lds=0 scr=0 w=32  occ/ativo=231
+0.65 ms (ativo 0.59, inbar 0.65) cs-nativo(api2) 0x<hash> vgpr=128 lds=0 scr=0 w=32  occ/ativo=60
+0.65 ms (ativo 0.62, inbar 0.65) cs-nativo(api2) 0x<hash> vgpr=63 lds=0 scr=0 w=64  occ/ativo=110
+0.57 ms (ativo 0.55, inbar 0.57) cs-nativo(api2) 0x<hash> vgpr=256 lds=512 scr=1008 w=32  occ/ativo=120
+0.55 ms (ativo 0.47, inbar 0.54) cs-nativo(api2) 0x<hash> vgpr=42 lds=0 scr=0 w=32  occ/ativo=47

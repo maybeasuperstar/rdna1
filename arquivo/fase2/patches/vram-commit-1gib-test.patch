@@ -1,0 +1,62 @@
+diff --git a/crates/victory-gpu/src/host/place.rs b/crates/victory-gpu/src/host/place.rs
+index 99c9068..a2325ea 100644
+--- a/crates/victory-gpu/src/host/place.rs
++++ b/crates/victory-gpu/src/host/place.rs
+@@ -386,4 +386,57 @@ mod tests {
+         );
+         drop((card, pc));
+     }
++
++    /// TEMPORARY (not committed): does 1 GiB of committed DEFAULT-heap VRAM count in
++    /// the process's PagefileUsage (private commit)?
++    #[test]
++    #[ignore]
++    fn vram_commit_counts_in_private() {
++        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
++        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
++        use windows_sys::Win32::System::Threading::GetCurrentProcess;
++        let Some(host) = super::host() else {
++            println!("NO HOST");
++            return;
++        };
++        let proc = || {
++            let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
++            unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
++            (c.PagefileUsage as u64, c.WorkingSetSize as u64)
++        };
++        let sys = || {
++            let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
++            m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
++            unsafe { GlobalMemoryStatusEx(&mut m) };
++            (m.ullTotalPageFile - m.ullAvailPageFile, m.ullAvailPhys)
++        };
++        let vm = || host.video_memory().map_or([0; 4], |m| m.map(|x| x >> 20));
++        let mb = |x: u64| x as f64 / 1048576.0;
++        let line = |tag: &str| {
++            let (pf, ws) = proc();
++            let (commit, avail) = sys();
++            let v = vm();
++            println!(
++                "{tag:>22}: PagefileUsage {:9.1} MiB | WorkingSet {:9.1} MiB | system commit {:9.1} MiB | avail phys {:9.1} MiB | DXGI local use {} MiB, shared use {} MiB",
++                mb(pf), mb(ws), mb(commit), mb(avail), v[1], v[3]
++            );
++            (pf, ws, commit)
++        };
++        for round in 0..2 {
++            println!("--- round {round}");
++            std::thread::sleep(std::time::Duration::from_millis(500));
++            let a = line("before");
++            let buffer = host.uav_buffer(1 << 30);
++            println!("created: {}", buffer.is_some());
++            std::thread::sleep(std::time::Duration::from_millis(500));
++            let b = line("after (alive)");
++            drop(buffer);
++            std::thread::sleep(std::time::Duration::from_millis(500));
++            let c = line("after drop");
++            println!(
++                "DELTA alive: PagefileUsage {:+.1} MiB, WorkingSet {:+.1} MiB, system commit {:+.1} MiB; after drop vs before: PagefileUsage {:+.1} MiB",
++                mb(b.0) - mb(a.0), mb(b.1) - mb(a.1), mb(b.2) - mb(a.2), mb(c.0) - mb(a.0)
++            );
++        }
++    }
+ }

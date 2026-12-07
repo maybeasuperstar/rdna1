@@ -1,0 +1,1515 @@
+diff --git a/apps/victory/src/run.rs b/apps/victory/src/run.rs
+index ed9b7ed..4e002ac 100644
+--- a/apps/victory/src/run.rs
++++ b/apps/victory/src/run.rs
+@@ -234,6 +234,22 @@ pub fn run(
+         // SAFETY: the image stays mapped and nothing of it has run yet.
+         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+     }
++    // The title's level-of-detail and cull settings (VICTORY_LOD_SCALE,
++    // VICTORY_SMALL_CULL, VICTORY_VEHICLE_LOD_BIAS; each off without it).
++    #[cfg(windows)]
++    if execute {
++        let size = image.info().size_of_image as usize;
++        // `VICTORY_AB=<s>,VICTORY_LOD_DETAIL`: the values asked for and the
++        // title's own take turns (a run without `ab` keeps the asked ones).
++        fn live() -> Option<bool> {
++            #[cfg(any(feature = "diagnostics", feature = "ab"))]
++            return victory_hle::switched(victory_loader::detail::AB_SWITCH);
++            #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
++            None
++        }
++        // SAFETY: the image stays mapped and nothing of it has run yet.
++        unsafe { victory_loader::detail::apply_asked(image.base(), size, live) };
++    }
+     if !execute {
+         println!("not executing (pass --execute to start the title)");
+         return Ok(());
+diff --git a/crates/victory-gpu/src/descriptor/host.rs b/crates/victory-gpu/src/descriptor/host.rs
+index 279b8a5..11991c6 100644
+--- a/crates/victory-gpu/src/descriptor/host.rs
++++ b/crates/victory-gpu/src/descriptor/host.rs
+@@ -1680,6 +1680,7 @@ impl HostHeap {
+         };
+         let raw = if sampler { 0 } else { victory_shader::emit::raw_views() };
+         let extra = if sampler { 0 } else { dynamic_slots(count, null) };
++        let asked = count;
+         let (heap, count, size) = if sampler {
+             let fitted = count.min(SAMPLERS - 1);
+             match make(SAMPLERS) {
+@@ -1800,6 +1801,18 @@ impl HostHeap {
+             tracing::warn!(error = %e, "host descriptor heap not made null");
+         }
+         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
++        // What the title asked for against what the host made (a view heap
++        // always ends at the null slot, and with raw twins past it).
++        static MADE_HEAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++        tracing::info!(
++            sampler,
++            title_count = asked,
++            dynamic = extra,
++            host_size = size,
++            host_mib = (u64::from(size) * u64::from(step)) >> 20,
++            made_so_far = MADE_HEAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
++            "host descriptor heap made for a title heap"
++        );
+         Some(h)
+     }
+ 
+@@ -1878,6 +1891,7 @@ impl HostHeap {
+     /// `n` consecutive free dynamic slots (view heaps only), taken until
+     /// [`HostHeap::release`]: the first's index.
+     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
++        crate::placar::dynamic(n);
+         if self.sampler || n == 0 || n > self.dynamic {
+             return None;
+         }
+@@ -2945,6 +2959,7 @@ impl HostHeap {
+     /// As [`HostHeap::copy_to`], from the slot `from`, which the card does not
+     /// see.
+     fn copy_from(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
++        crate::placar::descriptor(crate::placar::Desc::CopyFrom);
+         #[cfg(feature = "diagnostics")]
+         if let Some(written) = self.written.get(to as usize) {
+             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+@@ -3251,6 +3266,7 @@ impl HostHeap {
+     }
+ 
+     fn copy_to(&self, to: u32, which: u32) {
++        crate::placar::descriptor(crate::placar::Desc::CopyTo);
+         #[cfg(feature = "diagnostics")]
+         if let Some(written) = self.written.get(to as usize) {
+             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 74eed42..5c8db55 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -1014,6 +1014,12 @@ pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
+ /// (`crate::resource::room`), for the memory line.
+ pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
+ 
++/// The last pass of textures picked by index on a full card: slots whose
++/// new host copy was refused for want of the card's room, and the bytes of
++/// title memory their views show (0 for texture objects). Not the slots
++/// "waiting for their memory": those wait for the title to map it.
++pub(crate) static HEAP_TEXTURES_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++
+ /// Frames after a whole upload of a texture picked by index at which its
+ /// memory is looked at again, each counted from the look before.
+ const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
+@@ -2668,6 +2674,10 @@ impl State {
+             once!("textures picked by index: the card has no room for more; they wait");
+         }
+         let mut refused = 0;
++        let mut refused_bytes = 0u64;
++        for c in &HEAP_TEXTURES_REFUSED {
++            c.store(0, Ordering::Relaxed);
++        }
+         // Room again: the slots held back while the card was full are due
+         // now (`full_card_pass`).
+         if room {
+@@ -2843,10 +2853,12 @@ impl State {
+             }
+             let mut partly = None;
+             let mut there = None;
++            let mut need = 0u64;
+             if let Some(View::Placed(false, resource, desc)) = heap.handle(index).and_then(crate::descriptor::view) {
+                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                 let first = crate::resource::first_mip(&desc);
+                 let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
++                need = len;
+                 let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
+                 if mapped == 0 {
+                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
+@@ -2898,6 +2910,9 @@ impl State {
+                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
+                 if !has_its_texture {
+                     refused += 1;
++                    refused_bytes += need;
++                    HEAP_TEXTURES_REFUSED[0].store(refused, Ordering::Relaxed);
++                    HEAP_TEXTURES_REFUSED[1].store(refused_bytes, Ordering::Relaxed);
+                     if full_card_pass() {
+                         // Held back for the frames of about four seconds
+                         // (`most`), or until the card has room; the pass
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index 47cf14a..10378a4 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -3976,6 +3976,7 @@ mod card_steps;
+ mod close_report;
+ #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+ pub(crate) mod indirects;
++pub(crate) mod local;
+ mod panel;
+ mod place;
+ pub(crate) mod rec;
+@@ -3993,7 +3994,6 @@ pub(super) fn retired_pending() -> usize {
+ }
+ #[cfg(feature = "diagnostics")]
+ pub(crate) mod spans;
+-#[cfg(any(feature = "diagnostics", test))]
+ #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+ pub(crate) mod sysmem;
+ mod torn;
+@@ -7621,7 +7621,7 @@ impl HostList {
+             return None;
+         }
+         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
+-        let buffer = host()?.uav_buffer(256)?;
++        let buffer = host()?.uav_buffer_local(256)?;
+         name(&buffer, || "indirect budget".to_owned());
+         Some(buffer)
+     }
+@@ -7702,7 +7702,7 @@ impl HostList {
+             .saturating_mul(2)
+             .max(needed)
+             .next_multiple_of(64 << 10);
+-        let buffer = host()?.uav_buffer(alloc)?;
++        let buffer = host()?.uav_buffer_local(alloc)?;
+         name(&buffer, || format!("indirect arguments {alloc:#x}"));
+         let old = slot.replace((buffer.clone(), alloc));
+         drop(slot);
+@@ -9371,6 +9371,14 @@ impl Host {
+         {
+             sysmem::made(b, sysmem::Kind::ReadBack);
+         }
++        // The scoreboard counts them in release builds too (`crate::placar`).
++        #[cfg(not(feature = "diagnostics"))]
++        if crate::placar::on()
++            && made.is_ok()
++            && let Some(b) = &buffer
++        {
++            sysmem::made(b, sysmem::Kind::ReadBack);
++        }
+         match made {
+             Ok(()) => buffer,
+             Err(e) => {
+@@ -9426,6 +9434,14 @@ impl Host {
+             crate::book::made(b, || "an upload buffer".into());
+             sysmem::made(b, sysmem::Kind::Upload);
+         }
++        // The scoreboard counts them in release builds too (`crate::placar`).
++        #[cfg(not(feature = "diagnostics"))]
++        if crate::placar::on()
++            && made.is_ok()
++            && let Some(b) = &buffer
++        {
++            sysmem::made(b, sysmem::Kind::Upload);
++        }
+         match made {
+             Ok(()) => Some((buffer?, data.cast())),
+             Err(e) => {
+@@ -9705,12 +9721,15 @@ impl Meter {
+                 if mesh.total > 0 || mesh.made > 0 {
+                     let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
+                     tracing::info!(
+-                        "mesh_chunks={:.1}MiB(live={:.1}, free={:.1}, retiring={:.1}, made={})",
++                        "mesh_chunks={:.1}MiB(live={:.1}, free={:.1}, retiring={:.1}, made={}); list-private scratch made without residency waits (VICTORY_SCRATCH_LOCAL): on={} made={} {:.0}MiB since the start",
+                         mib(mesh.total),
+                         mib(mesh.live),
+                         mib(mesh.free),
+                         mib(mesh.retiring),
+                         mesh.made,
++                        local::on(),
++                        local::LOCAL[0].load(Ordering::Relaxed),
++                        mib(local::LOCAL[1].load(Ordering::Relaxed)),
+                     );
+                 }
+                 tracing::info!(
+@@ -9718,6 +9737,18 @@ impl Meter {
+                     crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
+                 );
+                 crate::tiles::status();
++                crate::placar::lines();
++                {
++                    let [refused, refused_bytes] =
++                        [0, 1].map(|i| crate::draw::HEAP_TEXTURES_REFUSED[i].load(Ordering::Relaxed));
++                    tracing::info!(
++                        refused,
++                        refused_mib = refused_bytes >> 20,
++                        full_passes = crate::draw::HEAP_TEXTURES_FULL.load(Ordering::Relaxed),
++                        "textures picked by index refused a host copy for want of the card's room in the last pass \
++                         (the title memory their views show; not those waiting for the title to map theirs)"
++                    );
++                }
+                 {
+                     let [queued, due, away, partly, oldest] =
+                         [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));
+@@ -10461,6 +10492,14 @@ impl Host {
+             crate::book::made(b, || "a shared buffer".into());
+             sysmem::made(b, sysmem::Kind::Shared);
+         }
++        // The scoreboard counts them in release builds too (`crate::placar`).
++        #[cfg(not(feature = "diagnostics"))]
++        if crate::placar::on()
++            && made.is_ok()
++            && let Some(b) = &buffer
++        {
++            sysmem::made(b, sysmem::Kind::Shared);
++        }
+         match made {
+             Ok(()) => Some((buffer?, data.cast())),
+             Err(e) => {
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index d09db59..601bb33 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -40,6 +40,7 @@ mod compose;
+ pub mod console;
+ #[cfg(all(windows, feature = "diagnostics"))]
+ mod copystat;
++mod placar;
+ #[cfg(all(windows, feature = "diagnostics"))]
+ mod methodstat;
+ #[cfg(all(windows, feature = "diagnostics"))]
+@@ -133,7 +134,7 @@ pub use host::on_failure;
+ 
+ /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
+ /// off while the title runs (`ab`).
+-#[cfg(all(windows, feature = "diagnostics"))]
++#[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
+ pub fn switched(switch: &str) -> Option<bool> {
+     ab::pick(switch)
+ }
+diff --git a/crates/victory-gpu/src/list.rs b/crates/victory-gpu/src/list.rs
+index 1bc43bb..f511648 100644
+--- a/crates/victory-gpu/src/list.rs
++++ b/crates/victory-gpu/src/list.rs
+@@ -1699,7 +1699,7 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
+ /// host follows one: the counts are threads, not groups (`draw.rs`
+ /// `THREAD_DIMENSIONS`; the ray-tracing structure builder dispatches this way).
+ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
+-    count_dispatch();
++    count_dispatch(this);
+     #[cfg(windows)]
+     with_state(this, |list, s| s.dispatch(list, x, y, z, flags));
+     #[cfg(not(windows))]
+@@ -2012,19 +2012,19 @@ mod state {
+         first: u32,
+         first_instance: u32,
+     ) {
+-        super::count_draw();
++        super::count_draw(this);
+         with_state(this, |list, s| {
+             s.draw(list, vertices, instances, first, first_instance)
+         });
+     }
+     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
+-        super::count_dispatch();
++        super::count_dispatch(this);
+         with_state(this, |list, s| s.dispatch(list, x, y, z, 0));
+     }
+     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
+     /// programs take `x` groups only.
+     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+-        super::count_draw();
++        super::count_draw(this);
+         if y * z != 1 {
+             static ONCE: std::sync::Once = std::sync::Once::new();
+             ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
+@@ -2041,7 +2041,7 @@ mod state {
+         indirect: u64,
+         _payload: u64,
+     ) {
+-        super::count_draw();
++        super::count_draw(this);
+         if indirect != 0 {
+             static ONCE: std::sync::Once = std::sync::Once::new();
+             ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
+@@ -2057,7 +2057,7 @@ mod state {
+         base: i32,
+         first_instance: u32,
+     ) {
+-        super::count_draw();
++        super::count_draw(this);
+         with_state(this, |list, s| {
+             s.draw_indexed(list, indices, instances, first, base, first_instance)
+         });
+@@ -2092,16 +2092,26 @@ mod state {
+     pub(super) use super::ignored_state as viewports;
+ }
+ 
+-fn count_draw() {
++fn count_draw(this: This) {
+     DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++    placar_op(this, crate::placar::Op::Draw);
++}
++
++/// For the scoreboard (`crate::placar`): `op` recorded by `this` list, by
++/// its kind.
++fn placar_op(this: This, op: crate::placar::Op) {
++    if crate::placar::on() && !this.is_null() {
++        // SAFETY: the title passes one of our lists.
++        crate::placar::list_op(unsafe { (*this.cast::<List>()).kind }, op);
++    }
+ }
+ 
+ /// Draws of the kinds the host does not run yet (indirect, mesh), and
+ /// dispatches, counted per frame for the log.
+ /// shortcut: dropped until their shaders translate (decision 0007).
+ #[cfg(not(windows))]
+-extern "system" fn draw(_: This) {
+-    count_draw();
++extern "system" fn draw(this: This) {
++    count_draw(this);
+ }
+ 
+ /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
+@@ -2123,7 +2133,7 @@ extern "system" fn execute_indirect(
+     count_offset: u64,
+ ) {
+     timed!("list::execute_indirect");
+-    count_draw();
++    count_draw(this);
+     let Some((stride, args)) = crate::signature::layout(signature) else {
+         return;
+     };
+@@ -2188,12 +2198,13 @@ pub(crate) fn take_indirect() -> u64 {
+     INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
+ }
+ static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+-fn count_dispatch() {
++fn count_dispatch(this: This) {
+     DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++    placar_op(this, crate::placar::Op::Dispatch);
+ }
+ #[cfg(not(windows))]
+-extern "system" fn dispatch(_: This) {
+-    count_dispatch();
++extern "system" fn dispatch(this: This) {
++    count_dispatch(this);
+ }
+ static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+ static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+@@ -2337,6 +2348,7 @@ pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
+ }
+ 
+ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
++    placar_op(this, crate::placar::Op::Wait);
+     let wait = ValueWait {
+         address,
+         comparison,
+@@ -2418,11 +2430,13 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+ /// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
+ extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+     timed!("list::write32");
++    placar_op(this, crate::placar::Op::Write);
+     defer_write(this, address, Written::Value(u64::from(value)), 4);
+     value_written(this, address, u64::from(value));
+ }
+ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
+     timed!("list::write64");
++    placar_op(this, crate::placar::Op::Write);
+     const GPU_TIMESTAMP: u32 = 1;
+     const SYSTEM_TIMESTAMP: u32 = 2;
+     let what = match flags {
+diff --git a/crates/victory-gpu/src/mesh_scratch.rs b/crates/victory-gpu/src/mesh_scratch.rs
+index 2051850..3960ab4 100644
+--- a/crates/victory-gpu/src/mesh_scratch.rs
++++ b/crates/victory-gpu/src/mesh_scratch.rs
+@@ -47,7 +47,7 @@ impl MeshScratch {
+                     return Some(free.swap_remove(i).0);
+                 }
+             }
+-            let buffer = host()?.uav_buffer(size)?;
++            let buffer = host()?.uav_buffer_local(size)?;
+             MESH_CHUNKS_MADE.fetch_add(1, Ordering::Relaxed);
+             let total = MESH_CHUNK_BYTES.fetch_add(size, Ordering::Relaxed) + size;
+             tracing::debug!(size, total_mib = total >> 20, "mesh fallback chunk made");
+diff --git a/crates/victory-gpu/src/queue.rs b/crates/victory-gpu/src/queue.rs
+index 6e88a93..055dd66 100644
+--- a/crates/victory-gpu/src/queue.rs
++++ b/crates/victory-gpu/src/queue.rs
+@@ -586,6 +586,9 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
+     if lists.is_null() {
+         return;
+     }
++    if crate::placar::on() && !this.is_null() {
++        crate::placar::submitted(queue(this).kind, count as usize);
++    }
+     let _called = crate::timeline::span("the title's ExecuteCommandLists");
+     #[cfg(all(windows, feature = "diagnostics"))]
+     crate::timeline::title_thread();
+diff --git a/crates/victory-gpu/src/resource.rs b/crates/victory-gpu/src/resource.rs
+index 3c63e6e..777e782 100644
+--- a/crates/victory-gpu/src/resource.rs
++++ b/crates/victory-gpu/src/resource.rs
+@@ -1684,6 +1684,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
+                 base = 0;
+                 prefill = Some(found);
+             }
++            crate::placar::texture_made(over_cap(&r.desc), base);
+         }
+         let texture = match texture {
+             Some(texture) => Some(texture),
+@@ -1849,7 +1850,98 @@ pub(crate) fn targets_room_kept() -> u64 {
+     if *FLAT.get_or_init(|| std::env::var_os("VICTORY_CARD_ROOM_FOR_TARGETS_MB").is_some()) {
+         return most.saturating_sub(targets);
+     }
+-    targets_kept_from_peak(most, targets, peak)
++    let kept = targets_kept_from_peak(most, targets, peak);
++    if !targets_settle_on() {
++        return kept;
++    }
++    let settled = {
++        let mut mark = TARGETS_MARK.lock().unwrap_or_else(|e| e.into_inner());
++        targets_settled(&mut mark, crate::host::now_ms(), targets, peak, targets_settle_min())
++    };
++    if TARGETS_SETTLED.swap(settled, Relaxed) != settled {
++        tracing::info!(
++            settled,
++            targets_mb = targets >> 20,
++            peak_mb = peak >> 20,
++            kept_mb = if settled { SETTLED_KEPT >> 20 } else { kept >> 20 },
++            "render target room (VICTORY_TARGETS_SETTLE): {}",
++            if settled {
++                "the targets have not grown for a while; only a little room is kept for them"
++            } else {
++                "the targets grow; their full room is kept again"
++            }
++        );
++    }
++    if settled { kept.min(SETTLED_KEPT) } else { kept }
++}
++
++/// Whether the room kept for render targets ([`targets_room_kept`]) comes
++/// down to [`SETTLED_KEPT`] once they have stopped growing
++/// ([`targets_settled`]); `VICTORY_TARGETS_SETTLE=1`, off by default.
++///
++/// Half as much again as their peak is kept so that the targets a world
++/// makes in its first frame, without asking for room, find it. Once they
++/// hold their peak and stop growing, that room is kept for nothing: in the
++/// city (run #119) 718 MB of it, at 1,436 MB of targets equal to their
++/// peak, put the card's use as the texture queue counts it at 108 % of the
++/// budget with 460 MB of it free. The queue then refused 100 to 500 slots a
++/// pass (characters and plants white: their neutral stand-in), and the
++/// textures idle for 3 s went (`host::vram_keep`, which counts the same
++/// room), to be asked for again and refused. As soon as they grow the full
++/// room is kept again, and `vram_keep` lets idle textures go to make it.
++#[cfg(windows)]
++fn targets_settle_on() -> bool {
++    #[cfg(any(feature = "diagnostics", feature = "ab"))]
++    if let Some(on) = crate::ab::pick("VICTORY_TARGETS_SETTLE") {
++        return on;
++    }
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_TARGETS_SETTLE").is_some_and(|v| v == "1"))
++}
++
++/// The least peak of render targets that settles (`VICTORY_TARGETS_SETTLE_MIN_MB`,
++/// default 1,024): below it are the menus and loading screens (652 MB in
++/// runs 193–198 before the world), whose room must stay for the world's
++/// first frame.
++#[cfg(windows)]
++fn targets_settle_min() -> u64 {
++    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *MIN.get_or_init(|| {
++        std::env::var("VICTORY_TARGETS_SETTLE_MIN_MB")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .unwrap_or(1024)
++            << 20
++    })
++}
++
++/// What [`targets_room_kept`] keeps once the targets have settled.
++const SETTLED_KEPT: u64 = 64 << 20;
++/// Growth of their peak that counts as the targets growing, and how long
++/// they must not grow to settle. (16 MiB from the bytes, run #120: the
++/// targets creep and shrink by a few MB in the city, 1,464 to 1,477 to
++/// 1,520 MB, and the full room came back twice in two minutes for that.)
++const SETTLE_GROWTH: u64 = 64 << 20;
++const SETTLE_MS: u64 = 20_000;
++
++/// The targets' peak when it last grew and when: [`targets_settled`].
++#[cfg(windows)]
++static TARGETS_MARK: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
++/// Whether they were settled at the last look (for the log line).
++#[cfg(windows)]
++static TARGETS_SETTLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// Whether render targets of `targets` bytes, at most `peak`, have settled
++/// at `now_ms`: their peak has not grown past `mark`'s by [`SETTLE_GROWTH`]
++/// for [`SETTLE_MS`], they hold nine tenths of it or more, and it is
++/// `min_peak` or more. `mark` (peak, since) moves when the peak grows that
++/// much: targets that shrink and grow back within their peak are not growth.
++#[cfg(any(windows, test))]
++fn targets_settled(mark: &mut (u64, u64), now_ms: u64, targets: u64, peak: u64, min_peak: u64) -> bool {
++    if peak > mark.0.saturating_add(SETTLE_GROWTH) || mark.1 == 0 {
++        *mark = (peak, now_ms.max(1));
++    }
++    peak >= min_peak && targets >= peak / 10 * 9 && now_ms.saturating_sub(mark.1) >= SETTLE_MS
+ }
+ 
+ /// The most bytes the render targets ([`targets_room_kept`]) have held this
+@@ -1899,6 +1991,7 @@ fn say_no_room(weighed: [u64; 7]) {
+         targets_kept_mb = mb(targets_kept),
+         targets_mb = mb(targets),
+         targets_peak_mb = mb(TARGETS_PEAK.load(Relaxed)),
++        targets_settled = TARGETS_SETTLED.load(Relaxed),
+         line_mb = mb(line),
+         textures_mb = mb(filled),
+         "texture queue: the card has no room"
+@@ -2371,6 +2464,38 @@ pub(crate) fn targets_census() -> [u64; 12] {
+     c
+ }
+ 
++/// For the scoreboard (`crate::placar`): textures the host renders to or
++/// writes (host copies not filled by the title, or filled and written
++/// since) and their bytes on the card, twins in; then
++/// [`crate::placar::overlap`] of their title memory (count, card bytes,
++/// title bytes summed, as a union, card bytes beyond the largest of each
++/// overlapping group).
++#[cfg(windows)]
++pub(crate) fn placar_targets() -> [u64; 7] {
++    let mut ranges = Vec::new();
++    {
++        let all = textures();
++        for &at in all.iter() {
++            // SAFETY: as in `let_go_idle`.
++            let r = unsafe { &*(at as *const Resource) };
++            let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
++            let Some((host, twin)) = made.as_ref() else {
++                continue;
++            };
++            if host.filled && !crate::texture::host_wrote(at) {
++                continue;
++            }
++            let bytes = host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes);
++            let len = footprint(&r.desc).map_or(0, |f| f.size);
++            ranges.push((r.data() as u64, len, bytes));
++        }
++    }
++    let count = ranges.len() as u64;
++    let bytes = ranges.iter().map(|r| r.2).sum();
++    let o = crate::placar::overlap(ranges);
++    [count, bytes, o[0], o[1], o[2], o[3], o[4]]
++}
++
+ /// For the memory line: title textures with a host copy the host renders
+ /// to or writes and those copies' bytes (twins included); title textures
+ /// without a host copy and the bytes of title memory they are; host copies
+@@ -4737,6 +4862,40 @@ float4 lit() : SV_Target { return 1.0; }
+         assert_eq!(targets_kept_from_peak(most, 0, 2900 * MIB), most);
+     }
+ 
++    /// The targets settle after 20 s without growing, at their peak, past
++    /// the least peak; growth unsettles them at once.
++    #[test]
++    fn targets_settle_when_they_stop_growing_and_not_before_the_world() {
++        const MIB: u64 = 1 << 20;
++        let min = 1024 * MIB;
++        let mut mark = (0, 0);
++        // The menus: 652 MB for a minute never settle (below the least peak).
++        assert!(!targets_settled(&mut mark, 1_000, 652 * MIB, 652 * MIB, min));
++        assert!(!targets_settled(&mut mark, 61_000, 652 * MIB, 652 * MIB, min));
++        // The world's first frame: they grow, the clock starts again.
++        assert!(!targets_settled(&mut mark, 62_000, 1436 * MIB, 1436 * MIB, min));
++        assert!(!targets_settled(&mut mark, 81_999, 1436 * MIB, 1436 * MIB, min));
++        // 20 s at their peak: settled.
++        assert!(targets_settled(&mut mark, 82_000, 1436 * MIB, 1436 * MIB, min));
++        // The peak creeping by less than 64 MiB keeps them settled.
++        assert!(targets_settled(&mut mark, 83_000, 1446 * MIB, 1446 * MIB, min));
++        assert!(targets_settled(&mut mark, 84_000, 1400 * MIB, 1446 * MIB, min));
++        // Far below their peak (a tenth or more): not settled.
++        assert!(!targets_settled(&mut mark, 85_000, 1200 * MIB, 1446 * MIB, min));
++        // Back up to the peak they had: no growth, settled again at once
++        // (run #120 lost the room twice in two minutes this way).
++        assert!(targets_settled(&mut mark, 85_500, 1446 * MIB, 1446 * MIB, min));
++        // The peak growing past 64 MiB unsettles them at once, and they
++        // settle 20 s later.
++        assert!(!targets_settled(&mut mark, 86_000, 2059 * MIB, 2059 * MIB, min));
++        assert!(!targets_settled(&mut mark, 105_999, 2059 * MIB, 2059 * MIB, min));
++        assert!(targets_settled(&mut mark, 106_000, 2059 * MIB, 2059 * MIB, min));
++        // Creeping growth adds up from the mark: 32 + 32 + 1 MiB unsettles.
++        assert!(targets_settled(&mut mark, 107_000, 2091 * MIB, 2091 * MIB, min));
++        assert!(targets_settled(&mut mark, 108_000, 2123 * MIB, 2123 * MIB, min));
++        assert!(!targets_settled(&mut mark, 109_000, 2124 * MIB, 2124 * MIB, min));
++    }
++
+     /// A 6 GB card with the SeriesS profile, and a run that has made no
+     /// targets yet.
+     #[test]
+diff --git a/crates/victory-gpu/src/shadow.rs b/crates/victory-gpu/src/shadow.rs
+index 9d980fd..be354bb 100644
+--- a/crates/victory-gpu/src/shadow.rs
++++ b/crates/victory-gpu/src/shadow.rs
+@@ -259,6 +259,16 @@ fn card_limits() -> (u64, u64) {
+ /// Bytes alive of copies' card sides, and of their "before" twins.
+ static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+ 
++/// For the scoreboard (`crate::placar`): bytes alive of copies' card sides,
++/// of their "before" twins, and of windows' card sides.
++pub(crate) fn card_side_bytes() -> [u64; 3] {
++    [
++        CARD_BYTES[0].load(Ordering::Relaxed),
++        CARD_BYTES[1].load(Ordering::Relaxed),
++        WINDOW_CARD_BYTES.load(Ordering::Relaxed),
++    ]
++}
++
+ /// Bytes of title-memory-by-address (RT BVH) arenas placed in local VRAM.
+ static BY_ADDRESS_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
+ 
+diff --git a/crates/victory-gpu/src/texture.rs b/crates/victory-gpu/src/texture.rs
+index 869ce7c..e1926df 100644
+--- a/crates/victory-gpu/src/texture.rs
++++ b/crates/victory-gpu/src/texture.rs
+@@ -365,6 +365,13 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
+ /// yet is filled with what is there all the same ([`fill_unlocked`]): a list
+ /// has recorded the upload from it by then.
+ fn no_wait() -> bool {
++    // A/B-able in one run (`VICTORY_AB=<s>,VICTORY_TEXTURE_NO_WAIT`): the
++    // windows where the runtime remaps slowly come and go with the world,
++    // so two runs do not meet the same ones (ROADMAP #124).
++    #[cfg(any(feature = "diagnostics", feature = "ab"))]
++    if let Some(on) = crate::ab::pick("VICTORY_TEXTURE_NO_WAIT") {
++        return on;
++    }
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_NO_WAIT").is_some_and(|v| v == "1"))
+ }
+diff --git a/crates/victory-hle/Cargo.toml b/crates/victory-hle/Cargo.toml
+index 6a91adf..a7736c1 100644
+--- a/crates/victory-hle/Cargo.toml
++++ b/crates/victory-hle/Cargo.toml
+@@ -29,6 +29,7 @@ windows-sys = { workspace = true, features = [
+     "Win32_System_LibraryLoader",
+     "Win32_System_Memory",
+     "Win32_System_Power",
++    "Win32_System_SystemInformation",
+     "Win32_System_ProcessStatus",
+     "Win32_System_Threading",
+     "Win32_UI_Input_KeyboardAndMouse",
+diff --git a/crates/victory-hle/src/lib.rs b/crates/victory-hle/src/lib.rs
+index 1318087..9f74e8e 100644
+--- a/crates/victory-hle/src/lib.rs
++++ b/crates/victory-hle/src/lib.rs
+@@ -13,9 +13,14 @@
+ 
+ mod host;
+ mod image_watch;
++mod placar;
+ #[cfg(all(windows, feature = "diagnostics"))]
+ pub use victory_gpu::frame_phase;
+ pub use victory_gpu::frames_begun;
++/// Whether a switch `VICTORY_AB` turns on and off is on now (for the loader's
++/// `VICTORY_LOD_DETAIL`).
++#[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
++pub use victory_gpu::switched;
+ 
+ pub mod modules;
+ mod registry;
+diff --git a/crates/victory-hle/src/modules/dstorage.rs b/crates/victory-hle/src/modules/dstorage.rs
+index 020dd12..6051928 100644
+--- a/crates/victory-hle/src/modules/dstorage.rs
++++ b/crates/victory-hle/src/modules/dstorage.rs
+@@ -700,7 +700,8 @@ fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::
+ /// status entry written (`S`: array, number, when enqueued, when written),
+ /// the title's first look at it after (`P`: array, when written, when
+ /// seen), every file opened (`F`), and each second what the title's mapping
+-/// calls cost (`M`, `xmem::map_costs`). Times are milliseconds since the
++/// calls cost (`M`, `xmem::map_costs`) and the PC's memory (`W`,
++/// `stream_log::ram`). Times are milliseconds since the
+ /// Unix epoch.
+ pub(crate) mod stream_log {
+     use super::*;
+@@ -719,6 +720,9 @@ pub(crate) mod stream_log {
+                     if let Some(costs) = super::super::xmem::map_costs() {
+                         line(format_args!("M\t{}\t{costs}", now()));
+                     }
++                    if let Some(ram) = ram() {
++                        line(format_args!("W\t{}\t{ram}", now()));
++                    }
+                     if let Some(log) = log() {
+                         let _ = log.lock().unwrap_or_else(|e| e.into_inner()).flush();
+                     }
+@@ -734,6 +738,61 @@ pub(crate) mod stream_log {
+         *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_LOG").is_some())
+     }
+ 
++    /// The PC's memory each second (`W`), beside what the title's mapping
++    /// calls cost (`M`): physical memory available and in the file cache,
++    /// commit and its limit (all MB), and of this process the working set,
++    /// the private commit (MB) and the page faults since the last line
++    /// (soft and hard). A mapping call costs 0.03 ms in some windows of a
++    /// run and 3-7 ms in others (ROADMAP #123-#124): these say whether the
++    /// slow ones are the PC short of memory.
++    fn ram() -> Option<String> {
++        use std::sync::atomic::AtomicU64;
++        use windows_sys::Win32::System::ProcessStatus::{
++            K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION, PROCESS_MEMORY_COUNTERS,
++        };
++        use windows_sys::Win32::System::Threading::GetCurrentProcess;
++        static FAULTS: AtomicU64 = AtomicU64::new(0);
++        const MB: usize = 1 << 20;
++        let mut system = PERFORMANCE_INFORMATION { cb: size_of::<PERFORMANCE_INFORMATION>() as u32, ..Default::default() };
++        let mut process =
++            PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
++        // SAFETY: structures of the sizes given, written by the calls.
++        let asked = unsafe {
++            K32GetPerformanceInfo(&mut system, system.cb) != 0
++                && K32GetProcessMemoryInfo(GetCurrentProcess(), &mut process, process.cb) != 0
++        };
++        if !asked {
++            return None;
++        }
++        let pages = |n: usize| n * system.PageSize / MB;
++        let faults = u64::from(process.PageFaultCount);
++        let before = FAULTS.swap(faults, Ordering::Relaxed);
++        Some(format!(
++            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
++            pages(system.PhysicalAvailable),
++            pages(system.SystemCache),
++            pages(system.CommitTotal),
++            pages(system.CommitLimit),
++            process.WorkingSetSize / MB,
++            process.PagefileUsage / MB,
++            if before == 0 { 0 } else { faults.wrapping_sub(before) & u64::from(u32::MAX) }
++        ))
++    }
++
++    #[cfg(test)]
++    #[test]
++    fn the_memory_line_has_seven_numbers_that_make_sense() {
++        let first: Vec<u64> = ram().unwrap().split('\t').map(|n| n.parse().unwrap()).collect();
++        assert_eq!(first.len(), 7);
++        let [available, _cache, commit, limit, working_set, private, faults] = first[..] else { unreachable!() };
++        assert!(available > 0 && commit > 0 && commit <= limit, "{first:?}");
++        assert!(working_set > 0 && private > 0, "{first:?}");
++        assert_eq!(faults, 0, "the first line has no faults before it");
++        let _touched: Vec<u8> = vec![1; 64 << 20];
++        let second: Vec<u64> = ram().unwrap().split('\t').map(|n| n.parse().unwrap()).collect();
++        assert!(second[6] > 0, "64 MB touched fault pages in: {second:?}");
++    }
++
+     /// Milliseconds since the Unix epoch.
+     pub(super) fn now() -> u64 {
+         std::time::SystemTime::now()
+diff --git a/crates/victory-hle/src/modules/kernel.rs b/crates/victory-hle/src/modules/kernel.rs
+index 5b8fb20..a505705 100644
+--- a/crates/victory-hle/src/modules/kernel.rs
++++ b/crates/victory-hle/src/modules/kernel.rs
+@@ -429,9 +429,53 @@ fn title_priority(asked: i32) -> i32 {
+ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+     let as_set = *AS_SET.get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
+-    let priority = if as_set { priority } else { title_priority(priority) };
++    let given = if as_set { priority } else { title_priority(priority) };
+     // SAFETY: the title passes a thread handle.
+-    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
++    let ok = unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, given) };
++    if crate::placar::on() && crate::placar::first(&PRIORITIES_SEEN, 96) {
++        // SAFETY: the same handle.
++        let id = unsafe { windows_sys::Win32::System::Threading::GetThreadId(thread) };
++        tracing::info!(thread = id, asked = priority, given, ok, "placar: the title sets a thread's priority");
++    }
++    ok
++}
++
++/// Calls of [`SetThreadPriority`] and [`SetThreadGroupAffinity`] logged.
++static PRIORITIES_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static AFFINITIES_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
++/// The title pins its threads to processors with the console's masks: as
++/// asked, on the PC's processors of the same numbers. Passed through; with
++/// `VICTORY_PLACAR=1` the first calls are logged (thread, mask asked, what
++/// the thread had, whether the system took it).
++pub extern "system" fn SetThreadGroupAffinity(
++    thread: *mut c_void,
++    affinity: *const windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY,
++    previous: *mut windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY,
++) -> i32 {
++    let mut had = windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY::default();
++    let out = if previous.is_null() { &raw mut had } else { previous };
++    // SAFETY: the title's arguments, passed on; `out` is valid either way.
++    let ok = unsafe { windows_sys::Win32::System::Threading::SetThreadGroupAffinity(thread, affinity, out) };
++    if crate::placar::on() && crate::placar::first(&AFFINITIES_SEEN, 96) {
++        let error = if ok == 0 { std::io::Error::last_os_error().raw_os_error().unwrap_or(0) } else { 0 };
++        // SAFETY: the same handle.
++        let id = unsafe { windows_sys::Win32::System::Threading::GetThreadId(thread) };
++        // SAFETY: the title's affinity, if any, and ours.
++        let (asked, group) = if affinity.is_null() { (0, 0) } else { unsafe { ((*affinity).Mask, (*affinity).Group) } };
++        // SAFETY: filled by the call (or zero).
++        let before = unsafe { (*out).Mask };
++        tracing::info!(
++            thread = id,
++            group,
++            asked = format_args!("{asked:#x}"),
++            before = format_args!("{before:#x}"),
++            ok,
++            error,
++            "placar: the title pins a thread to processors"
++        );
++    }
++    ok
+ }
+ 
+ pub(crate) fn module() -> HleModule {
+@@ -442,6 +486,7 @@ pub(crate) fn module() -> HleModule {
+             "kernelbase.dll",
+             "api-ms-win-core-libraryloader-*",
+             "api-ms-win-core-processthreads-*",
++            "api-ms-win-core-processtopology-*",
+             "api-ms-win-core-debug-*",
+             "api-ms-win-core-errorhandling-*",
+             "api-ms-win-crt-runtime-*",
+@@ -469,6 +514,7 @@ pub(crate) fn module() -> HleModule {
+             hle_export!(TerminateProcess),
+             hle_export!(SetUnhandledExceptionFilter),
+             hle_export!(SetThreadPriority),
++            hle_export!(SetThreadGroupAffinity),
+         ],
+     }
+ }
+diff --git a/crates/victory-hle/src/modules/xmem.rs b/crates/victory-hle/src/modules/xmem.rs
+index 6365808..4e81ce6 100644
+--- a/crates/victory-hle/src/modules/xmem.rs
++++ b/crates/victory-hle/src/modules/xmem.rs
+@@ -402,6 +402,9 @@ struct Section {
+     window: std::sync::OnceLock<usize>,
+     /// A bit per page: committed, as far as [`Section::window`] asked.
+     committed: Box<[std::sync::atomic::AtomicU64]>,
++    /// Pages of it the title freed ([`XMemFreePhysicalPages`]): their memory
++    /// goes back to the system only with the whole section.
++    freed: AtomicUsize,
+ }
+ 
+ impl Section {
+@@ -498,6 +501,9 @@ impl Drop for Section {
+                 })
+             };
+         }
++        PHYSICAL_TALLY[3].fetch_add(1, Ordering::Relaxed);
++        PHYSICAL_TALLY[4].fetch_add((self.pages * PAGE) as u64, Ordering::Relaxed);
++        PHYSICAL_TALLY[5].fetch_add((self.freed.load(Ordering::Relaxed) * PAGE) as u64, Ordering::Relaxed);
+         victory_gpu::title_memory_section_gone(self.handle as usize);
+         // SAFETY: our handle; views keep the section alive on their own.
+         unsafe { CloseHandle(self.handle) };
+@@ -688,12 +694,20 @@ pub extern "system" fn XMemAllocatePhysicalPages(
+     // For the GPU side's in-place census: only a committed section can be
+     // opened as a host heap.
+     victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
++    PHYSICAL_TALLY[0].fetch_add(size as u64, Ordering::Relaxed);
++    PHYSICAL_TALLY[1].fetch_add(1, Ordering::Relaxed);
++    say_physical_tally();
+     let section = Arc::new(Section {
+         handle,
+         pages: n,
+         window: std::sync::OnceLock::new(),
+         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
++        freed: AtomicUsize::new(0),
+     });
++    if crate::placar::on() {
++        PLACAR_SECTIONS.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&section));
++        crate::placar::start();
++    }
+     let mut table = page_table_mut();
+     let first = table.next_page;
+     table.next_page += n * FRAMES;
+@@ -730,10 +744,45 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
+     // Dropped without the lock: the last page of a section unmaps its window.
+     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
+     drop(table);
++    for slice in &gone {
++        slice.section.freed.fetch_add(1, Ordering::Relaxed);
++    }
++    PHYSICAL_TALLY[2].fetch_add((gone.len() * PAGE) as u64, Ordering::Relaxed);
+     drop(gone);
++    say_physical_tally();
+     1
+ }
+ 
++/// Bytes of physical pages the title allocated (0) in how many calls (1),
++/// freed (2); sections gone (3), their bytes (4), and the bytes of freed
++/// pages among them (5). Freed pages of sections still alive keep their
++/// memory, committed if they were ever touched: (2) less (5).
++static PHYSICAL_TALLY: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
++
++/// [`PHYSICAL_TALLY`] in the log, at most every ten seconds.
++fn say_physical_tally() {
++    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
++    {
++        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
++        if last.is_some_and(|t| t.elapsed().as_secs() < 10) {
++            return;
++        }
++        *last = Some(std::time::Instant::now());
++    }
++    let [allocated, calls, freed, sections_gone, gone_bytes, freed_gone] =
++        PHYSICAL_TALLY.each_ref().map(|c| c.load(Ordering::Relaxed));
++    let mib = |b: u64| b >> 20;
++    tracing::info!(
++        allocated_mib = mib(allocated),
++        calls,
++        freed_mib = mib(freed),
++        sections_gone,
++        sections_gone_mib = mib(gone_bytes),
++        freed_still_held_mib = mib(freed.saturating_sub(freed_gone)),
++        "title physical pages since the start (freed pages keep their memory until their whole section goes)"
++    );
++}
++
+ /// A view of our own on consecutive slices of one section, committed and
+ /// writable, unmapped when dropped.
+ struct View {
+@@ -1948,9 +1997,20 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
+     // shortcut: the figure is not yet the title's own memory alone (its
+     // heaps and the pages it mapped); count those if this line shows the
+     // title asking.
++    // At the first asking and at most every ten seconds after it (every
++    // 1,024th asking showed only the first in a whole run).
+     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++    static SAID: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+     let asked = ASKED.fetch_add(1, Ordering::Relaxed);
+-    if asked.is_multiple_of(1024) {
++    let say = {
++        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
++        let due = said.is_none_or(|t| t.elapsed().as_secs() >= 10);
++        if due {
++            *said = Some(std::time::Instant::now());
++        }
++        due
++    };
++    if say {
+         tracing::info!(
+             asked = asked + 1,
+             which = _which,
+@@ -2020,6 +2080,76 @@ pub(crate) fn module() -> HleModule {
+     }
+ }
+ 
++/// The title's sections, for the scoreboard (`VICTORY_PLACAR=1`).
++static PLACAR_SECTIONS: Mutex<Vec<std::sync::Weak<Section>>> = Mutex::new(Vec::new());
++
++/// Pages of a scoreboard chunk: 16 MiB of a section, the unit a section of
++/// its own per chunk would be committed in.
++const PLACAR_CHUNK_PAGES: usize = (16 << 20) / PAGE;
++
++/// The scoreboard's line of the title's physical pages: sections and their
++/// pages; the views mapped now, their bytes and the distinct pages they
++/// show; the 16 MiB chunks of the sections with a page mapped now, by how
++/// full of mapped pages (under a quarter, to three quarters, more), and
++/// what committing those chunks whole would take against the pages mapped.
++pub(crate) fn placar_line() {
++    let sections: Vec<Arc<Section>> = PLACAR_SECTIONS
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .iter()
++        .filter_map(std::sync::Weak::upgrade)
++        .collect();
++    let pages: usize = sections.iter().map(|s| s.pages).sum();
++    let chunks_all: usize = sections.iter().map(|s| s.pages.div_ceil(PLACAR_CHUNK_PAGES)).sum();
++    // Taken under the mapping lock and let go at once: section, first page,
++    // pages, per view.
++    let views: Vec<(usize, usize, usize)> = {
++        let physical = physical();
++        physical
++            .views
++            .values()
++            .map(|(len, slice)| (Arc::as_ptr(&slice.section) as usize, slice.index, len / PAGE))
++            .collect()
++    };
++    let mapped_bytes: usize = views.iter().map(|v| v.2 * PAGE).sum();
++    let mut shown = std::collections::HashSet::new();
++    for &(section, first, n) in &views {
++        for page in first..first + n {
++            shown.insert((section, page));
++        }
++    }
++    let mut per_chunk: HashMap<(usize, usize), usize> = HashMap::new();
++    for &(section, page) in &shown {
++        *per_chunk.entry((section, page / PLACAR_CHUNK_PAGES)).or_default() += 1;
++    }
++    let mut fill = [0usize; 3];
++    for &n in per_chunk.values() {
++        let i = if n * 4 < PLACAR_CHUNK_PAGES {
++            0
++        } else if n * 4 <= PLACAR_CHUNK_PAGES * 3 {
++            1
++        } else {
++            2
++        };
++        fill[i] += 1;
++    }
++    let mib = |pages: usize| (pages * PAGE) >> 20;
++    tracing::info!(
++        sections = sections.len(),
++        pages_mib = mib(pages),
++        views = views.len(),
++        mapped_mib = mapped_bytes >> 20,
++        distinct_pages_mapped_mib = mib(shown.len()),
++        chunks_touched = per_chunk.len(),
++        chunks_all,
++        chunks_under_a_quarter = fill[0],
++        chunks_to_three_quarters = fill[1],
++        chunks_fuller = fill[2],
++        touched_chunks_whole_mib = mib(per_chunk.len() * PLACAR_CHUNK_PAGES),
++        "placar xmem: the title's physical pages by 16 MiB chunk of their sections"
++    );
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/victory-loader/src/lib.rs b/crates/victory-loader/src/lib.rs
+index e28b5e8..4488fb8 100644
+--- a/crates/victory-loader/src/lib.rs
++++ b/crates/victory-loader/src/lib.rs
+@@ -24,6 +24,7 @@
+ #[cfg(windows)]
+ mod console_insn;
+ mod crash;
++pub mod detail;
+ #[cfg(windows)]
+ pub mod descriptor_sites;
+ pub mod frame_rate;
+diff --git a/crates/victory-gpu/src/placar.rs b/crates/victory-gpu/src/placar.rs
+new file mode 100644
+index 0000000..58a6c55
+--- /dev/null
++++ b/crates/victory-gpu/src/placar.rs
+@@ -0,0 +1,402 @@
++//! The scoreboard (`VICTORY_PLACAR=1`, Fase 0 of the structural plan): a
++//! few lines with the frame-rate lines, in release builds too, that say
++//! where the card's memory and the PC's memory the card sees go by class,
++//! how much the render targets' title memory overlaps, how many textures
++//! were made smaller for want of room, what the paging does, how the
++//! title's work splits between list kinds, and how many descriptors are
++//! copied one by one. Counting only: with it off nothing is counted, and
++//! with it on nothing behaves otherwise.
++
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++
++/// Whether the scoreboard is on (read once).
++pub(crate) fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| crate::switch::on("VICTORY_PLACAR"))
++}
++
++/// What a list records, for [`list_op`].
++#[derive(Clone, Copy)]
++pub(crate) enum Op {
++    Draw = 0,
++    Dispatch = 1,
++    /// A wait for a memory value.
++    Wait = 2,
++    /// A write of a memory value.
++    Write = 3,
++}
++
++/// List kinds counted (D3D12 numbering: 0 direct, 1 bundle, 2 compute,
++/// 3 copy; the rest folded into the last).
++const KINDS: usize = 8;
++
++/// Per list kind: draws, dispatches, value waits, value writes recorded
++/// since the last line.
++static BY_LIST_KIND: [[AtomicU64; 4]; KINDS] = [const { [const { AtomicU64::new(0) }; 4] }; KINDS];
++
++/// Per queue kind: submissions and lists submitted since the last line.
++static BY_QUEUE_KIND: [[AtomicU64; 2]; KINDS] = [const { [const { AtomicU64::new(0) }; 2] }; KINDS];
++
++/// A list of `kind` recorded `op`.
++pub(crate) fn list_op(kind: u32, op: Op) {
++    if on() {
++        BY_LIST_KIND[(kind as usize).min(KINDS - 1)][op as usize].fetch_add(1, Relaxed);
++    }
++}
++
++/// A queue of `kind` was given `lists` lists in one submission.
++pub(crate) fn submitted(kind: u32, lists: usize) {
++    if on() {
++        let k = (kind as usize).min(KINDS - 1);
++        BY_QUEUE_KIND[k][0].fetch_add(1, Relaxed);
++        BY_QUEUE_KIND[k][1].fetch_add(lists as u64, Relaxed);
++    }
++}
++
++/// Descriptor work since the last line: single slots copied into the
++/// shader-visible heap from a view made for them (`copy_from`), single
++/// slots copied from the view table (`copy_to`), dynamic table requests and
++/// the slots they asked for.
++static DESCRIPTORS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
++
++/// What descriptor work was done, for [`DESCRIPTORS`].
++#[derive(Clone, Copy)]
++pub(crate) enum Desc {
++    CopyFrom = 0,
++    CopyTo = 1,
++}
++
++pub(crate) fn descriptor(what: Desc) {
++    if on() {
++        DESCRIPTORS[what as usize].fetch_add(1, Relaxed);
++    }
++}
++
++/// A dynamic table of `slots` slots was asked for.
++pub(crate) fn dynamic(slots: u32) {
++    if on() {
++        DESCRIPTORS[2].fetch_add(1, Relaxed);
++        DESCRIPTORS[3].fetch_add(u64::from(slots), Relaxed);
++    }
++}
++
++/// Host copies of textures the title fills, made through the levels-viewed
++/// path, by levels skipped for the size cap (`resource::over_cap`: 0, 1, 2,
++/// 3 or more), then by levels skipped in all (the cap or the first level
++/// viewed), since the start.
++static OVER_CAP: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
++static BASE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
++
++/// A host copy was made with `capped` levels skipped for the size cap and
++/// `base` levels skipped in all.
++pub(crate) fn texture_made(capped: u32, base: u32) {
++    if on() {
++        OVER_CAP[(capped as usize).min(3)].fetch_add(1, Relaxed);
++        BASE[(base as usize).min(3)].fetch_add(1, Relaxed);
++    }
++}
++
++/// Of title memory ranges `(start, length, host bytes)`: their count, the
++/// host bytes, the title bytes summed, the title bytes of their union, and
++/// the host bytes beyond the largest copy of each group of overlapping
++/// ranges (what one host texture per group would not need).
++pub(crate) fn overlap(mut ranges: Vec<(u64, u64, u64)>) -> [u64; 5] {
++    ranges.retain(|r| r.1 > 0);
++    ranges.sort_unstable_by_key(|r| r.0);
++    let host: u64 = ranges.iter().map(|r| r.2).sum();
++    let sum: u64 = ranges.iter().map(|r| r.1).sum();
++    let mut union = 0u64;
++    let mut beyond = 0u64;
++    let mut group: Option<(u64, u64, u64, u64)> = None; // start, end, host sum, host largest
++    let close = |g: (u64, u64, u64, u64), union: &mut u64, beyond: &mut u64| {
++        *union += g.1 - g.0;
++        *beyond += g.2 - g.3;
++    };
++    for &(start, len, bytes) in &ranges {
++        let end = start.saturating_add(len);
++        group = match group {
++            Some((s, e, h, most)) if start < e => Some((s, e.max(end), h + bytes, most.max(bytes))),
++            Some(g) => {
++                close(g, &mut union, &mut beyond);
++                Some((start, end, bytes, bytes))
++            }
++            None => Some((start, end, bytes, bytes)),
++        };
++    }
++    if let Some(g) = group {
++        close(g, &mut union, &mut beyond);
++    }
++    [ranges.len() as u64, host, sum, union, beyond]
++}
++
++/// Rates of the system's paging counters: hard-fault page reads per
++/// second, pages read in per second, and pages written to the page file
++/// per second (`\Memory\...`, averaged since the last call).
++#[cfg(windows)]
++fn paging() -> Option<[f64; 3]> {
++    use windows_sys::Win32::System::Performance::{
++        PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE, PdhAddEnglishCounterW, PdhCollectQueryData, PdhGetFormattedCounterValue,
++        PdhOpenQueryW,
++    };
++    struct Query {
++        query: usize,
++        counters: [usize; 3],
++    }
++    static QUERY: std::sync::Mutex<Option<Option<Query>>> = std::sync::Mutex::new(None);
++    let mut q = QUERY.lock().unwrap_or_else(|e| e.into_inner());
++    let q = q.get_or_insert_with(|| {
++        let mut query = std::ptr::null_mut();
++        // SAFETY: an out pointer for a new query.
++        if unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut query) } != 0 {
++            return None;
++        }
++        let mut counters = [0usize; 3];
++        for (i, path) in ["\\Memory\\Page Reads/sec", "\\Memory\\Pages Input/sec", "\\Memory\\Pages Output/sec"]
++            .iter()
++            .enumerate()
++        {
++            let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
++            let mut counter = std::ptr::null_mut();
++            // SAFETY: the open query, a terminated path, an out pointer.
++            if unsafe { PdhAddEnglishCounterW(query, wide.as_ptr(), 0, &mut counter) } != 0 {
++                return None;
++            }
++            counters[i] = counter as usize;
++        }
++        // The first sample: rates need two.
++        // SAFETY: the open query.
++        unsafe { PdhCollectQueryData(query) };
++        Some(Query { query: query as usize, counters })
++    });
++    let q = q.as_ref()?;
++    // SAFETY: the open query.
++    if unsafe { PdhCollectQueryData(q.query as _) } != 0 {
++        return None;
++    }
++    let mut out = [0f64; 3];
++    for (i, &counter) in q.counters.iter().enumerate() {
++        let mut value = PDH_FMT_COUNTERVALUE::default();
++        // SAFETY: a counter of the open query and a value to fill in.
++        if unsafe { PdhGetFormattedCounterValue(counter as _, PDH_FMT_DOUBLE, std::ptr::null_mut(), &mut value) } == 0 {
++            // SAFETY: asked as a double.
++            out[i] = unsafe { value.Anonymous.doubleValue };
++        }
++    }
++    Some(out)
++}
++
++/// The process's memory in bytes: in physical memory, and committed.
++#[cfg(windows)]
++fn process_memory() -> (u64, u64) {
++    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
++    use windows_sys::Win32::System::Threading::GetCurrentProcess;
++    let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
++    // SAFETY: our own process and a sized structure.
++    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
++    (c.WorkingSetSize as u64, c.PagefileUsage as u64)
++}
++
++/// The PC's physical memory free and the commit left, in bytes.
++#[cfg(windows)]
++fn system_memory() -> (u64, u64, u64) {
++    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
++    // SAFETY: plain data the call fills in.
++    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
++    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
++    // SAFETY: a sized structure.
++    unsafe { GlobalMemoryStatusEx(&mut m) };
++    (m.ullAvailPhys, m.ullAvailPageFile, m.ullTotalPageFile)
++}
++
++/// Once: what the card can do with reserved (tiled) resources and heaps.
++#[cfg(windows)]
++fn capabilities(host: &crate::host::Host) {
++    use windows::Win32::Graphics::Direct3D12::{D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS};
++    static ONCE: std::sync::Once = std::sync::Once::new();
++    ONCE.call_once(|| {
++        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
++        // SAFETY: a sized structure for its feature.
++        let ok = unsafe {
++            host.device.CheckFeatureSupport(
++                D3D12_FEATURE_D3D12_OPTIONS,
++                std::ptr::from_mut(&mut o).cast(),
++                size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32,
++            )
++        };
++        tracing::info!(
++            ok = ok.is_ok(),
++            tiled_resources_tier = o.TiledResourcesTier.0,
++            resource_heap_tier = o.ResourceHeapTier.0,
++            resource_binding_tier = o.ResourceBindingTier.0,
++            "placar: the card's resource tiers"
++        );
++    });
++}
++
++/// The scoreboard's lines, with the frame-rate lines every 5 s (rates per
++/// frame presented since the last).
++#[cfg(windows)]
++pub(crate) fn lines() {
++    if !on() {
++        return;
++    }
++    static LAST_FRAME: AtomicU64 = AtomicU64::new(0);
++    let now = crate::frame::current();
++    let frames = now.saturating_sub(LAST_FRAME.swap(now, Relaxed)) as f64;
++    let mb = |b: u64| b as f64 / (1 << 20) as f64;
++    let frames = frames.max(1.0);
++    let Some(host) = crate::host::host() else { return };
++    capabilities(host);
++    let [budget, used, shared_budget, shared_used] = host.video_memory().unwrap_or_default();
++
++    // The card's memory by class.
++    let targets = crate::resource::placar_targets();
++    let all_textures = crate::resource::HOST_TEXTURES[1].load(Relaxed);
++    let target_bytes = targets[1];
++    let mesh = crate::mesh_scratch::chunk_bytes();
++    let card = crate::shadow::card_side_bytes();
++    let blocks = crate::pool::memory();
++    let local = crate::host::local::LOCAL[1].load(Relaxed);
++    let named = all_textures + mesh.total + card[0] + card[1] + card[2] + (blocks[0] << 20);
++    tracing::info!(
++        "placar vram: in use {:.0} of {:.0} MB; render targets and written textures {} {:.0} MB (twins in), \
++         textures the title fills {:.0} MB, mesh chunks {:.0} MB (live {:.0}, free {:.0}, retiring {:.0}), \
++         buffer copies on the card {:.0} MB + before twins {:.0} MB + window card sides {:.0} MB, texture blocks {} MB; \
++         named {:.0} MB, not named {:.0} MB (indirect arguments, list-private scratch {:.0} MB made so far, \
++         descriptor heaps, driver)",
++        mb(used),
++        mb(budget),
++        targets[0],
++        mb(target_bytes),
++        mb(all_textures.saturating_sub(target_bytes)),
++        mb(mesh.total),
++        mb(mesh.live),
++        mb(mesh.free),
++        mb(mesh.retiring),
++        mb(card[0]),
++        mb(card[1]),
++        mb(card[2]),
++        blocks[0],
++        mb(named),
++        mb(used.saturating_sub(named)),
++        mb(local),
++    );
++    tracing::info!(
++        "placar targets: {} textures the host writes, {:.0} MB on the card; their title memory {:.0} MB summed, \
++         {:.0} MB as a union ({:.0}%); card bytes beyond the largest of each overlapping group {:.0} MB",
++        targets[2],
++        mb(targets[3]),
++        mb(targets[4]),
++        mb(targets[5]),
++        if targets[4] > 0 { targets[5] as f64 * 100.0 / targets[4] as f64 } else { 100.0 },
++        mb(targets[6]),
++    );
++    let capped = OVER_CAP.each_ref().map(|c| c.load(Relaxed));
++    let based = BASE.each_ref().map(|c| c.load(Relaxed));
++    tracing::info!(
++        "placar texture sizes since the start: host copies made by levels skipped for the size cap 0/1/2/3+: \
++         {}/{}/{}/{}; by levels skipped in all: {}/{}/{}/{}; the card at {}% of its budget now",
++        capped[0],
++        capped[1],
++        capped[2],
++        capped[3],
++        based[0],
++        based[1],
++        based[2],
++        based[3],
++        used * 100 / budget.max(1),
++    );
++
++    // The PC's memory the card sees, and paging.
++    let (working, private) = process_memory();
++    let (free, commit_left, commit_limit) = system_memory();
++    let ours = crate::host::sysmem::alive();
++    let copies = crate::shadow::memory();
++    let staging = crate::texture::live_staging_bytes();
++    let alive = |i: usize| crate::host::ALIVE[i].load(Relaxed);
++    let ours_sum: u64 = ours.iter().map(|k| k[1]).sum();
++    let paging = paging().unwrap_or_default();
++    tracing::info!(
++        "placar ram: private {:.0} MB, in memory {:.0} MB; the PC: {:.0} MB free, commit {:.0} of {:.0} MB; \
++         paging: {:.0} hard-fault reads/s, {:.0} pages in/s, {:.0} pages out/s; shared with the card in use \
++         {:.0} of {:.0} MB, of it ours {:.0} MB (upload {:.0}: list scratch {:.0} + spare {:.0} + other list uploads \
++         {:.0} + texture staging {:.0}; shared {:.0}: host copies of title memory {} {:.0} MB, of them windows {} \
++         {:.0} MB; read-back {:.0}), not ours {:.0} MB (command allocators, descriptor heaps, card memory moved out); \
++         snapshot buffers kept {} {:.0} MB",
++        mb(private),
++        mb(working),
++        mb(free),
++        mb(commit_limit.saturating_sub(commit_left)),
++        mb(commit_limit),
++        paging[0],
++        paging[1],
++        paging[2],
++        mb(shared_used),
++        mb(shared_budget),
++        mb(ours_sum),
++        mb(ours[0][1]),
++        mb(alive(2)),
++        mb(alive(4)),
++        mb(alive(7)),
++        mb(staging),
++        mb(ours[1][1]),
++        copies[0],
++        mb(copies[1]),
++        copies[2],
++        mb(copies[3]),
++        mb(ours[2][1]),
++        mb(shared_used.saturating_sub(ours_sum)),
++        copies[4],
++        mb(copies[5]),
++    );
++
++    // The title's work by list kind and queue kind.
++    let mut kinds = Vec::new();
++    for (k, c) in BY_LIST_KIND.iter().enumerate() {
++        let c = c.each_ref().map(|v| v.swap(0, Relaxed));
++        let q = BY_QUEUE_KIND[k].each_ref().map(|v| v.swap(0, Relaxed));
++        if c.iter().chain(&q).any(|&v| v > 0) {
++            kinds.push(format!(
++                "kind {k}: lists record {:.0} draws, {:.0} dispatches, {:.1} value waits, {:.1} value writes; \
++                 queues get {:.1} submissions of {:.1} lists",
++                c[0] as f64 / frames,
++                c[1] as f64 / frames,
++                c[2] as f64 / frames,
++                c[3] as f64 / frames,
++                q[0] as f64 / frames,
++                q[1] as f64 / frames,
++            ));
++        }
++    }
++    tracing::info!("placar queues per frame (0 direct, 2 compute, 3 copy): {}", kinds.join("; "));
++    let d = DESCRIPTORS.each_ref().map(|v| v.swap(0, Relaxed));
++    tracing::info!(
++        "placar descriptors per frame: {:.0} slots copied from views made for them, {:.0} from the view table, \
++         {:.0} dynamic tables of {:.0} slots",
++        d[0] as f64 / frames,
++        d[1] as f64 / frames,
++        d[2] as f64 / frames,
++        d[3] as f64 / frames,
++    );
++}
++
++#[cfg(test)]
++mod tests {
++    use super::overlap;
++
++    #[test]
++    fn overlapping_ranges_count_once_in_the_union() {
++        // Two targets over the same memory (one bigger on the card), one apart.
++        let [count, host, sum, union, beyond] = overlap(vec![(0x1000, 0x1000, 10), (0x1800, 0x1000, 30), (0x8000, 0x100, 5)]);
++        assert_eq!((count, host, sum), (3, 45, 0x2100));
++        assert_eq!(union, 0x1800 + 0x100);
++        assert_eq!(beyond, 10);
++    }
++
++    #[test]
++    fn ranges_side_by_side_do_not_overlap() {
++        let [_, _, sum, union, beyond] = overlap(vec![(0, 0x100, 1), (0x100, 0x100, 1)]);
++        assert_eq!((sum, union, beyond), (0x200, 0x200, 0));
++    }
++}
+diff --git a/crates/victory-hle/src/placar.rs b/crates/victory-hle/src/placar.rs
+new file mode 100644
+index 0000000..62e747a
+--- /dev/null
++++ b/crates/victory-hle/src/placar.rs
+@@ -0,0 +1,35 @@
++//! The scoreboard's lines from this side (`VICTORY_PLACAR=1`, see
++//! `victory_gpu`'s `placar`): the title's thread priorities and processor
++//! masks as asked ([`crate::modules::kernel`]) and, every ten seconds, the
++//! title's physical pages by 16 MiB chunk of their sections. Counting only.
++
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++
++/// Whether the scoreboard is on (read once).
++pub(crate) fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACAR").is_some_and(|v| v != "0"))
++}
++
++/// Whether this is one of the first `most` events counted by `seen`.
++pub(crate) fn first(seen: &AtomicU64, most: u64) -> bool {
++    seen.fetch_add(1, Relaxed) < most
++}
++
++/// Starts the thread of the periodic lines, once, when the scoreboard is on.
++pub(crate) fn start() {
++    static STARTED: std::sync::Once = std::sync::Once::new();
++    if !on() {
++        return;
++    }
++    STARTED.call_once(|| {
++        let _ = std::thread::Builder::new().name("victory-placar".into()).spawn(|| {
++            loop {
++                std::thread::sleep(std::time::Duration::from_secs(10));
++                #[cfg(windows)]
++                crate::modules::xmem::placar_line();
++            }
++        });
++    });
++}

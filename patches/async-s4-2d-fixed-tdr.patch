@@ -1,0 +1,2832 @@
+diff --git a/crates/victory-gpu/src/async_probe.rs b/crates/victory-gpu/src/async_probe.rs
+index 46eddd8..1d0effa 100644
+--- a/crates/victory-gpu/src/async_probe.rs
++++ b/crates/victory-gpu/src/async_probe.rs
+@@ -56,7 +56,7 @@ pub(crate) fn on() -> bool {
+ 
+ /// Starts observing resource bindings for one batched `MeshCS` pass.
+ pub(crate) fn begin_cs_pass() {
+-    if on() {
++    if on() || crate::host::async_mesh::on() {
+         PASS_FLAGS.with(|f| f.set(ACTIVE));
+     }
+ }
+@@ -116,35 +116,46 @@ fn classify_cs_pass(flags: u8) -> CsClass {
+     }
+ }
+ 
+-/// Finishes observing one batched `MeshCS` pass and tallies its resource class.
+-pub(crate) fn end_cs_pass(uses_memory: bool, has_root_uav: bool) {
+-    if !on() {
+-        return;
++/// Finishes observing one batched `MeshCS` pass, tallies probe metrics if
++/// `VICTORY_ASYNC_PROBE=1`, and returns `true` when the pass touches a
++/// resource unsafe for overlapped `COMPUTE` execution (`rt_ds_tex`,
++/// `tex_uav`, `tex_twin`, `SLOT_MEMORY`, `root_uav`, or `static_tex` when
++/// `pure_only` is true).
++pub(crate) fn end_cs_pass_hazard(uses_memory: bool, has_root_uav: bool, pure_only: bool) -> bool {
++    let async_on = crate::host::async_mesh::on();
++    let probe_on = on();
++    if !async_on && !probe_on {
++        return false;
+     }
+     let flags = PASS_FLAGS.with(|f| f.replace(0));
+-    let cls = classify_cs_pass(flags);
+-    CS_PASSES.fetch_add(1, Ordering::Relaxed);
+-    if cls.pure_buf {
+-        CS_PURE_BUF.fetch_add(1, Ordering::Relaxed);
+-    }
+-    if cls.static_tex_only {
+-        CS_STATIC_TEX.fetch_add(1, Ordering::Relaxed);
+-    }
+-    if cls.rt_ds_tex {
+-        CS_RT_DS_TEX.fetch_add(1, Ordering::Relaxed);
+-    }
+-    if cls.tex_uav {
+-        CS_TEX_UAV.fetch_add(1, Ordering::Relaxed);
+-    }
+-    if cls.tex_twin {
+-        CS_TEX_TWIN.fetch_add(1, Ordering::Relaxed);
+-    }
+-    if uses_memory {
+-        CS_MEM.fetch_add(1, Ordering::Relaxed);
+-    }
+-    if has_root_uav {
+-        CS_ROOT_UAV.fetch_add(1, Ordering::Relaxed);
++    if probe_on {
++        let cls = classify_cs_pass(flags);
++        CS_PASSES.fetch_add(1, Ordering::Relaxed);
++        if cls.pure_buf {
++            CS_PURE_BUF.fetch_add(1, Ordering::Relaxed);
++        }
++        if cls.static_tex_only {
++            CS_STATIC_TEX.fetch_add(1, Ordering::Relaxed);
++        }
++        if cls.rt_ds_tex {
++            CS_RT_DS_TEX.fetch_add(1, Ordering::Relaxed);
++        }
++        if cls.tex_uav {
++            CS_TEX_UAV.fetch_add(1, Ordering::Relaxed);
++        }
++        if cls.tex_twin {
++            CS_TEX_TWIN.fetch_add(1, Ordering::Relaxed);
++        }
++        if uses_memory {
++            CS_MEM.fetch_add(1, Ordering::Relaxed);
++        }
++        if has_root_uav {
++            CS_ROOT_UAV.fetch_add(1, Ordering::Relaxed);
++        }
+     }
++    let hazard_tex = flags & (TEX_RT_DS_UAV | TEX_UAV | TEX_TWIN) != 0;
++    let static_tex = pure_only && (flags & TEX_STATIC != 0);
++    uses_memory || has_root_uav || hazard_tex || static_tex
+ }
+ 
+ fn run_bucket(batches: u32) -> usize {
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 0be5749..e007dc3 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -474,6 +474,8 @@ pub(crate) struct State {
+     /// (`crate::async_probe`).
+     mesh_run_batches: u32,
+     mesh_run_passes: u32,
++    /// `R=2` ping-pong async compute chunk state (`VICTORY_MESH_ASYNC=1`).
++    async_state: AsyncChunkState,
+ }
+ 
+ /// What the title had set for a batched pass ([`MeshBatch`]): what the calls
+@@ -569,6 +571,49 @@ struct BatchedPass {
+ /// brought up to date where the batch ends, as the binds there find it; a
+ /// title buffer rewritten between two passes of a batch is read as of the
+ /// end by the earlier pass.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++enum PairState {
++    #[default]
++    Common,
++    Uav,
++    Read,
++}
++
++struct InFlightChunk {
++    batches: Vec<MeshBatch>,
++    compute_tok: u32,
++    pair: usize,
++}
++
++#[derive(Default)]
++struct AsyncChunkState {
++    pair: usize,
++    cmd_cursor: [u64; 2],
++    data_state: [[PairState; 2]; 2],
++    cmd_state: [PairState; 2],
++    pending: Vec<MeshBatch>,
++    inflight: Option<InFlightChunk>,
++}
++
++impl AsyncChunkState {
++    /// Decays implicit read-only promotion back to `COMMON` after closing a
++    /// Direct command list segment (D3D12 common-state promotion decay).
++    fn decay_reads(&mut self) {
++        for pair in &mut self.data_state {
++            for st in pair {
++                if *st == PairState::Read {
++                    *st = PairState::Common;
++                }
++            }
++        }
++        for st in &mut self.cmd_state {
++            if *st == PairState::Read {
++                *st = PairState::Common;
++            }
++        }
++    }
++}
++
+ struct MeshBatch {
+     data: ID3D12Resource,
+     data_offset: u64,
+@@ -583,6 +628,24 @@ struct MeshBatch {
+     host_om: OmState,
+     /// Whether the title updated primitive topology while this batch was open.
+     topology_dirty: bool,
++    /// Disjoint ping-pong pair index when allocated for Async Compute S4 2d.
++    async_pair: Option<usize>,
++}
++
++/// Collects unique command buffer resources referenced across `batches`.
++fn seen_cmds_resources(batches: &[MeshBatch]) -> Vec<ID3D12Resource> {
++    let mut seen: Vec<*const core::ffi::c_void> = Vec::new();
++    let mut out = Vec::new();
++    for b in batches {
++        for c in &b.commands {
++            let raw = c.as_raw().cast_const();
++            if !seen.contains(&raw) {
++                seen.push(raw);
++                out.push(c.clone());
++            }
++        }
++    }
++    out
+ }
+ 
+ /// Indirect mesh passes batched and batches closed since the frame line
+@@ -2036,7 +2099,7 @@ impl State {
+             self.bind(list, p, false)
+         } else {
+             let stages = &p.stages[first.min(p.stages.len())..];
+-            self.bind_as(list, p, &p.pso, stages, false, false)
++            self.bind_as(list, None, p, &p.pso, stages, false, false)
+         };
+         if !bound {
+             return false;
+@@ -2158,19 +2221,21 @@ impl State {
+     /// False if the draw or dispatch must not run: a root SRV it reads
+     /// could not be given a view.
+     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+-        self.bind_as(list, p, &p.pso, &p.stages, compute, compute)
++        self.bind_as(list, None, p, &p.pso, &p.stages, compute, compute)
+     }
+ 
++    #[allow(clippy::too_many_arguments)]
+     fn bind_as(
+         &mut self,
+         list: &HostList,
++        cmd_override: Option<&ID3D12GraphicsCommandList>,
+         p: &HostPipeline,
+         pso: &ID3D12PipelineState,
+         stages: &[crate::pipeline::host::Stage],
+         roots: bool,
+         compute: bool,
+     ) -> bool {
+-        let l = &list.list;
++        let l: &ID3D12GraphicsCommandList = cmd_override.unwrap_or(&*list.list);
+         // Textures picked by index, before anything asks for them.
+         phase!("bind: early textures", self.early_textures(list, p, compute));
+         if crate::host::walls_trace() {
+@@ -2402,7 +2467,7 @@ impl State {
+                     else {
+                         once!(slot, "a shader reads a root view the title did not set");
+                         // A table left unset is undefined: a null view.
+-                        if tabled && !self.root_srv_table(list, None, param, compute, false) {
++                        if tabled && !self.root_srv_table(list, cmd_override, None, param, compute, false) {
+                             return false;
+                         }
+                         continue;
+@@ -2414,7 +2479,7 @@ impl State {
+                                 && u.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
+                         });
+                     if tabled {
+-                        if !self.root_srv_table(list, Some(address), param, compute, biased) {
++                        if !self.root_srv_table(list, cmd_override, Some(address), param, compute, biased) {
+                             return false;
+                         }
+                         continue;
+@@ -2501,7 +2566,7 @@ impl State {
+                         None
+                     }
+                 };
+-                if !self.root_uav(list, address, param, compute, writes) {
++                if !self.root_uav(list, cmd_override, address, param, compute, writes) {
+                     return false;
+                 }
+             }
+@@ -2526,6 +2591,7 @@ impl State {
+     fn root_uav(
+         &mut self,
+         list: &HostList,
++        cmd_override: Option<&ID3D12GraphicsCommandList>,
+         address: Option<u64>,
+         param: u32,
+         compute: bool,
+@@ -2569,12 +2635,13 @@ impl State {
+             let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+             let gpu = base + ((s.gpu(a) - base) & !15);
+             if self.bind_cache.should_set_uav(compute, param, gpu) {
++                let l: &ID3D12GraphicsCommandList = cmd_override.unwrap_or(&*list.list);
+                 // SAFETY: an open list; the address is in a live buffer.
+                 unsafe {
+                     if compute {
+-                        list.list.SetComputeRootUnorderedAccessView(param, gpu);
++                        l.SetComputeRootUnorderedAccessView(param, gpu);
+                     } else {
+-                        list.list.SetGraphicsRootUnorderedAccessView(param, gpu);
++                        l.SetGraphicsRootUnorderedAccessView(param, gpu);
+                     }
+                 }
+             }
+@@ -2654,12 +2721,13 @@ impl State {
+         }
+         let handle = host.gpu_handle(index);
+         if self.bind_cache.should_set_table(compute, param, handle.ptr) {
++            let l: &ID3D12GraphicsCommandList = cmd_override.unwrap_or(&*list.list);
+             // SAFETY: an open list; the slot is in the bound view heap.
+             unsafe {
+                 if compute {
+-                    list.list.SetComputeRootDescriptorTable(param, handle);
++                    l.SetComputeRootDescriptorTable(param, handle);
+                 } else {
+-                    list.list.SetGraphicsRootDescriptorTable(param, handle);
++                    l.SetGraphicsRootDescriptorTable(param, handle);
+                 }
+             }
+         }
+@@ -2675,6 +2743,7 @@ impl State {
+     fn root_srv_table(
+         &mut self,
+         list: &HostList,
++        cmd_override: Option<&ID3D12GraphicsCommandList>,
+         address: Option<u64>,
+         param: u32,
+         compute: bool,
+@@ -2758,12 +2827,13 @@ impl State {
+         }
+         let handle = host.gpu_handle(index);
+         if self.bind_cache.should_set_table(compute, param, handle.ptr) {
++            let l: &ID3D12GraphicsCommandList = cmd_override.unwrap_or(&*list.list);
+             // SAFETY: an open list; the slot is in the bound view heap.
+             unsafe {
+                 if compute {
+-                    list.list.SetComputeRootDescriptorTable(param, handle);
++                    l.SetComputeRootDescriptorTable(param, handle);
+                 } else {
+-                    list.list.SetGraphicsRootDescriptorTable(param, handle);
++                    l.SetGraphicsRootDescriptorTable(param, handle);
+                 }
+             }
+         }
+@@ -4138,7 +4208,7 @@ impl State {
+             );
+         }
+         // The mesh stage, with the title's graphics arguments, as compute.
+-        if !self.bind_as(list, p, &f.compute, &p.stages[..1], false, true) {
++        if !self.bind_as(list, None, p, &f.compute, &p.stages[..1], false, true) {
+             return false;
+         }
+         // SAFETY: the buffer lives until the list is reset.
+@@ -4267,8 +4337,11 @@ impl State {
+         self.mesh_batch_passes() >= mesh_batch_limit() as usize
+     }
+ 
+-    /// Flushes any accumulated back-to-back `MeshBatch` run metrics.
+-    pub(crate) fn finish_mesh_run(&mut self) {
++    /// Flushes any accumulated back-to-back `MeshBatch` run (draining any
++    /// remaining async `pending`/`inflight` chunks and returning shared slots
++    /// to `COMMON`) and reports run metrics.
++    pub(crate) fn finish_mesh_run(&mut self, list: &HostList) {
++        self.flush_async_run(list);
+         if self.mesh_run_batches > 0 {
+             crate::async_probe::note_run(self.mesh_run_batches, self.mesh_run_passes);
+             self.mesh_run_batches = 0;
+@@ -4279,7 +4352,425 @@ impl State {
+     /// The open batch, given up unrecorded (the title's list is reset).
+     pub(crate) fn drop_mesh_batch(&mut self) {
+         self.mesh_batch = None;
+-        self.finish_mesh_run();
++        self.async_state = AsyncChunkState::default();
++        if self.mesh_run_batches > 0 {
++            crate::async_probe::note_run(self.mesh_run_batches, self.mesh_run_passes);
++            self.mesh_run_batches = 0;
++            self.mesh_run_passes = 0;
++        }
++    }
++
++    fn draw_mesh_batch_list(
++        &mut self,
++        list: &HostList,
++        batches: &[MeshBatch],
++        ran_flags: Option<&[Vec<bool>]>,
++        host_om: OmState,
++        final_om: OmState,
++        saved_bound: &Bound,
++    ) -> bool {
++        let mut drew_any = false;
++        let mut cur_om = host_om;
++        let any_topo_dirty = batches.iter().any(|b| b.topology_dirty);
++        mesh_stage(list, "batch draw");
++        for (bi, batch) in batches.iter().enumerate() {
++            for (pi, pass) in batch.passes.iter().enumerate() {
++                if let Some(flags) = ran_flags
++                    && !flags[bi][pi]
++                {
++                    continue;
++                }
++                let Some(p) = pass.held.get() else { continue };
++                let Some(signatures) = p.fallback.as_ref().and_then(|f| f.signatures.as_ref()) else { continue };
++                self.restore(&pass.bound);
++                if !phase!("mf: bind draw", self.prepare_with(list, p, false, true, true, 1)) {
++                    continue;
++                }
++                drew_any = true;
++                apply_om_diff(list, &mut cur_om, pass.om);
++                self.mesh_scissor(list, true);
++                #[cfg(feature = "diagnostics")]
++                list.ran_indirect(p.pso.as_raw() as usize, &p.name, 10, pass.records, &self.user);
++                // SAFETY: an open list with the draw bound.
++                unsafe {
++                    let l = &list.list;
++                    l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4)); // triangle list
++                    if let Some(index) = &pass.index {
++                        l.IASetIndexBuffer(Some(index));
++                        self.bind_cache.invalidate_ib();
++                    }
++                    #[cfg(feature = "diagnostics")]
++                    list.note_op(|| self.op_text(format!("indirect mesh {} drawn (batched)", pass.records), false));
++                    l.ExecuteIndirect(
++                        &signatures.draw,
++                        pass.records,
++                        &pass.commands,
++                        pass.offset + u64::from(pass.draws),
++                        None,
++                        0,
++                    );
++                    self.bind_cache.invalidate_roots(false);
++                }
++                self.drew(list, Some(p));
++                self.mesh_scissor(list, false);
++            }
++        }
++        self.restore(saved_bound);
++        apply_om_diff(list, &mut cur_om, final_om);
++        if (drew_any || any_topo_dirty) && self.topology_set {
++            self.set_topology(list, self.topology);
++        }
++        drew_any
++    }
++
++    fn run_batches_direct_serial(
++        &mut self,
++        list: &HostList,
++        batches: Vec<MeshBatch>,
++        pair: Option<usize>,
++        leave_in_common: bool,
++    ) {
++        if batches.is_empty() {
++            return;
++        }
++        let (uav, argument, read) = (
++            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
++            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_INDEX_BUFFER,
++        );
++        let mut to_args: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
++        let mut seen_cmds: Vec<*const core::ffi::c_void> = Vec::new();
++        for b in &batches {
++            for c in &b.commands {
++                let raw = c.as_raw().cast_const();
++                if !seen_cmds.contains(&raw) {
++                    seen_cmds.push(raw);
++                    to_args.push(transition(c, uav, argument));
++                }
++            }
++            to_args.push(uav_barrier(&b.data));
++        }
++        if !to_args.is_empty() {
++            list.list.mark(crate::ebarrier::site::MESH_TO_ARGS);
++            // SAFETY: open list and live buffers.
++            unsafe { list.list.barriers(&to_args) };
++        }
++        let now = self.bound_now();
++        let host_om = batches.first().map_or_else(|| self.om_now(), |b| b.host_om);
++        let final_om = self.om_now();
++        let mut ran_flags = Vec::with_capacity(batches.len());
++        mesh_stage(list, "batch compute");
++        for b in &batches {
++            let mut batch_ran = vec![false; b.passes.len()];
++            for (pass, ran) in b.passes.iter().zip(&mut batch_ran) {
++                let Some(p) = pass.held.get() else { continue };
++                let (Some(f), false) = (&p.fallback, p.compute) else { continue };
++                let Some(signatures) = &f.signatures else { continue };
++                self.restore(&pass.bound);
++                crate::async_probe::begin_cs_pass();
++                let bound_ok = phase!("mf: bind compute", self.bind_as(list, None, p, &f.compute, &p.stages[..1], false, true));
++                if crate::async_probe::on() || crate::host::async_mesh::on() {
++                    let stage = &p.stages[0];
++                    let uses_mem = stage.translated().host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY);
++                    let has_root_uav = stage.root_uavs.iter().any(|&(slot, _)| {
++                        slot != victory_shader::emit::SLOT_READS && slot != victory_shader::emit::SLOT_FAULTS
++                    });
++                    let _ = crate::async_probe::end_cs_pass_hazard(uses_mem, has_root_uav, false);
++                }
++                if bound_ok {
++                    *ran = true;
++                    // SAFETY: open list with compute state bound.
++                    unsafe {
++                        #[cfg(feature = "diagnostics")]
++                        list.note_op(|| self.op_text(format!("indirect mesh {} as compute (batched)", pass.records), false));
++                        list.list.ExecuteIndirect(&signatures.compute, pass.records, &pass.commands, pass.offset, None, 0);
++                        self.bind_cache.invalidate_roots(true);
++                    }
++                }
++            }
++            ran_flags.push(batch_ran);
++        }
++        let to_read: Vec<_> = batches.iter().map(|b| transition(&b.data, uav, read)).collect();
++        if !to_read.is_empty() {
++            list.list.mark(crate::ebarrier::site::MESH_DATA_READ);
++            // SAFETY: open list and live buffers.
++            unsafe { list.list.barriers(&to_read) };
++        }
++        self.draw_mesh_batch_list(list, &batches, Some(&ran_flags), host_om, final_om, &now);
++        if leave_in_common {
++            let mut to_common: Vec<D3D12_RESOURCE_BARRIER> = batches
++                .iter()
++                .map(|b| transition(&b.data, read, D3D12_RESOURCE_STATE_COMMON))
++                .collect();
++            for c in seen_cmds_resources(&batches) {
++                to_common.push(transition(&c, argument, D3D12_RESOURCE_STATE_COMMON));
++            }
++            if !to_common.is_empty() {
++                // SAFETY: open list and live buffers.
++                unsafe { list.list.barriers(&to_common) };
++            }
++            if let Some(p) = pair {
++                let target = if leave_in_common { PairState::Common } else { PairState::Read };
++                for sub in 0..batches.len().min(2) {
++                    self.async_state.data_state[p][sub] = target;
++                }
++                self.async_state.cmd_state[p] = target;
++                self.async_state.cmd_cursor[p] = 0;
++            }
++        } else if let Some(p) = pair {
++            for sub in 0..batches.len().min(2) {
++                self.async_state.data_state[p][sub] = PairState::Read;
++            }
++            self.async_state.cmd_state[p] = PairState::Read;
++            self.async_state.cmd_cursor[p] = 0;
++        }
++        for _ in &batches {
++            MESH_BATCHED[1].fetch_add(1, Ordering::Relaxed);
++        }
++    }
++
++    fn drain_pair_to_common(&mut self, list: &HostList, pair: usize) {
++        let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_INDEX_BUFFER;
++        let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++        let common = D3D12_RESOURCE_STATE_COMMON;
++        let mut barriers = Vec::with_capacity(3);
++        for sub in 0..2 {
++            let st = self.async_state.data_state[pair][sub];
++            if st == PairState::Common {
++                continue;
++            }
++            if let Some(buf) = crate::vram::data_slots::slot_resource(pair * 2 + sub) {
++                let from = if st == PairState::Read { read } else { uav };
++                barriers.push(transition(&buf, from, common));
++            }
++            self.async_state.data_state[pair][sub] = PairState::Common;
++        }
++        let cmd_st = self.async_state.cmd_state[pair];
++        if cmd_st != PairState::Common {
++            if let Some(cmd) = crate::host::async_mesh::cmd_slot(pair) {
++                let from = if cmd_st == PairState::Read {
++                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
++                } else {
++                    uav
++                };
++                barriers.push(transition(&cmd, from, common));
++            }
++            self.async_state.cmd_state[pair] = PairState::Common;
++        }
++        if !barriers.is_empty() {
++            // SAFETY: open list and live buffers.
++            unsafe { list.list.barriers(&barriers) };
++        }
++        self.async_state.cmd_cursor[pair] = 0;
++    }
++
++    fn draw_async_chunk(&mut self, list: &HostList, chunk: InFlightChunk) {
++        let now = self.bound_now();
++        let om = self.om_now();
++        self.draw_mesh_batch_list(list, &chunk.batches, None, om, om, &now);
++        for sub in 0..chunk.batches.len().min(2) {
++            self.async_state.data_state[chunk.pair][sub] = PairState::Read;
++        }
++        self.async_state.cmd_state[chunk.pair] = PairState::Read;
++        self.async_state.cmd_cursor[chunk.pair] = 0;
++        for _ in &chunk.batches {
++            MESH_BATCHED[1].fetch_add(1, Ordering::Relaxed);
++        }
++    }
++
++    fn drain_inflight_async(&mut self, list: &HostList) {
++        let Some(prev) = self.async_state.inflight.take() else {
++            return;
++        };
++        if list.split_direct_async(false).is_some() {
++            self.async_state.decay_reads();
++            list.push_async_step(crate::host::async_mesh::SubStep::DirectWaitCompute(prev.compute_tok));
++            self.replay(list);
++            self.draw_async_chunk(list, prev);
++        } else {
++            self.run_batches_direct_serial(list, prev.batches, Some(prev.pair), true);
++        }
++    }
++
++    fn dispatch_async_chunk(&mut self, list: &HostList) {
++        let batches = std::mem::take(&mut self.async_state.pending);
++        if batches.is_empty() {
++            return;
++        }
++        let pair = self.async_state.pair;
++        let total_passes: usize = batches.iter().map(|b| b.passes.len()).sum();
++
++        let Some(c_pooled) = list.take_async_compute() else {
++            crate::host::async_mesh::note_fallback_hazard();
++            self.drain_inflight_async(list);
++            self.run_batches_direct_serial(list, batches, Some(pair), false);
++            self.async_state.pair ^= 1;
++            return;
++        };
++
++        let saved_heaps = self.host_heaps;
++        let saved_heaps_set = self.host_heaps_set;
++        let saved_roots = self.host_roots;
++        let saved_pipeline = self.host_pipeline;
++        let now = self.bound_now();
++
++        self.host_heaps = [0; 2];
++        self.host_heaps_set = false;
++        self.host_roots = [0; 2];
++        self.host_pipeline = 0;
++        self.bind_cache.invalidate_all();
++
++        let common = D3D12_RESOURCE_STATE_COMMON;
++        let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++        let pure_only = crate::host::async_mesh::pure_only();
++        let to_uav: Vec<_> = batches.iter().map(|b| transition(&b.data, common, uav)).collect();
++        if !to_uav.is_empty() {
++            // SAFETY: open compute list and live data buffers.
++            unsafe { c_pooled.list.ResourceBarrier(&to_uav) };
++        }
++
++        let mut hazard = false;
++        'outer: for b in &batches {
++            for pass in &b.passes {
++                let Some(p) = pass.held.get() else { continue };
++                let (Some(f), false) = (&p.fallback, p.compute) else { continue };
++                let Some(signatures) = &f.signatures else { continue };
++                self.restore(&pass.bound);
++                crate::async_probe::begin_cs_pass();
++                let bound_ok = phase!(
++                    "mf: bind compute",
++                    self.bind_as(list, Some(&c_pooled.list), p, &f.compute, &p.stages[..1], false, true)
++                );
++                let stage = &p.stages[0];
++                let uses_mem = stage.translated().host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY);
++                let has_root_uav = stage.root_uavs.iter().any(|&(slot, _)| {
++                    slot != victory_shader::emit::SLOT_READS && slot != victory_shader::emit::SLOT_FAULTS
++                });
++                if crate::async_probe::end_cs_pass_hazard(uses_mem, has_root_uav, pure_only) {
++                    hazard = true;
++                    break 'outer;
++                }
++                if bound_ok {
++                    // SAFETY: compute list with compute pipeline bound and commands in COMMON->ARGUMENT.
++                    unsafe {
++                        c_pooled.list.ExecuteIndirect(&signatures.compute, pass.records, &pass.commands, pass.offset, None, 0);
++                        self.bind_cache.invalidate_roots(true);
++                    }
++                }
++            }
++        }
++
++        self.restore(&now);
++        self.host_heaps = saved_heaps;
++        self.host_heaps_set = saved_heaps_set;
++        self.host_roots = saved_roots;
++        self.host_pipeline = saved_pipeline;
++        self.bind_cache.invalidate_all();
++
++        if hazard {
++            // SAFETY: close unsubmitted list before returning to pool.
++            let _ = unsafe { c_pooled.list.Close() };
++            crate::host::async_mesh::return_compute(c_pooled);
++            crate::host::async_mesh::note_fallback_hazard();
++            self.drain_inflight_async(list);
++            self.run_batches_direct_serial(list, batches, Some(pair), false);
++            self.async_state.pair ^= 1;
++            return;
++        }
++
++        let to_common_c: Vec<_> = batches.iter().map(|b| transition(&b.data, uav, common)).collect();
++        if !to_common_c.is_empty() {
++            // SAFETY: open compute list and live data buffers.
++            unsafe { c_pooled.list.ResourceBarrier(&to_common_c) };
++        }
++        if let Err(e) = unsafe { c_pooled.list.Close() } {
++            tracing::warn!(error = %e, "async compute mesh list failed to close; falling back");
++            crate::host::async_mesh::return_compute(c_pooled);
++            self.drain_inflight_async(list);
++            self.run_batches_direct_serial(list, batches, Some(pair), false);
++            self.async_state.pair ^= 1;
++            return;
++        }
++        let Ok(c_cmd) = windows::core::Interface::cast::<ID3D12CommandList>(&c_pooled.list) else {
++            crate::host::async_mesh::return_compute(c_pooled);
++            self.drain_inflight_async(list);
++            self.run_batches_direct_serial(list, batches, Some(pair), false);
++            self.async_state.pair ^= 1;
++            return;
++        };
++
++        let mut to_common_d: Vec<_> = batches.iter().map(|b| transition(&b.data, uav, common)).collect();
++        for c in seen_cmds_resources(&batches) {
++            to_common_d.push(transition(&c, uav, common));
++        }
++        if !to_common_d.is_empty() {
++            // SAFETY: open direct list and live buffers.
++            unsafe { list.list.barriers(&to_common_d) };
++        }
++        for sub in 0..batches.len().min(2) {
++            self.async_state.data_state[pair][sub] = PairState::Common;
++        }
++        self.async_state.cmd_state[pair] = PairState::Common;
++        self.async_state.cmd_cursor[pair] = 0;
++
++        let Some(d_tok) = list.split_direct_async(true) else {
++            crate::host::async_mesh::return_compute(c_pooled);
++            self.drain_inflight_async(list);
++            let mut back_uav: Vec<_> = batches.iter().map(|b| transition(&b.data, common, uav)).collect();
++            for c in seen_cmds_resources(&batches) {
++                back_uav.push(transition(&c, common, uav));
++            }
++            if !back_uav.is_empty() {
++                // SAFETY: open direct list and live buffers.
++                unsafe { list.list.barriers(&back_uav) };
++            }
++            for sub in 0..batches.len().min(2) {
++                self.async_state.data_state[pair][sub] = PairState::Uav;
++            }
++            self.async_state.cmd_state[pair] = PairState::Uav;
++            self.run_batches_direct_serial(list, batches, Some(pair), false);
++            self.async_state.pair ^= 1;
++            return;
++        };
++        self.async_state.decay_reads();
++        let c_tok = list.alloc_async_compute_tok();
++        list.push_async_step(crate::host::async_mesh::SubStep::ComputeWaitDirect(d_tok));
++        list.push_async_step(crate::host::async_mesh::SubStep::Compute(c_cmd));
++        list.push_async_step(crate::host::async_mesh::SubStep::ComputeSignal(c_tok));
++        list.keep_async_compute(c_pooled);
++        crate::host::async_mesh::note_async_chunk(batches.len(), total_passes);
++
++        if let Some(prev) = self.async_state.inflight.take() {
++            list.push_async_step(crate::host::async_mesh::SubStep::DirectWaitCompute(prev.compute_tok));
++            self.replay(list);
++            self.draw_async_chunk(list, prev);
++        } else {
++            self.replay(list);
++        }
++
++        self.async_state.inflight = Some(InFlightChunk {
++            batches,
++            compute_tok: c_tok,
++            pair,
++        });
++        self.async_state.pair ^= 1;
++        self.async_state.cmd_cursor[self.async_state.pair] = 0;
++    }
++
++    fn flush_async_run(&mut self, list: &HostList) {
++        if !self.async_state.pending.is_empty() {
++            if self.async_state.inflight.is_some() {
++                self.dispatch_async_chunk(list);
++            } else {
++                let pair = self.async_state.pair;
++                let batches = std::mem::take(&mut self.async_state.pending);
++                crate::host::async_mesh::note_serial_batch();
++                self.run_batches_direct_serial(list, batches, Some(pair), true);
++            }
++        }
++        self.drain_inflight_async(list);
++        self.drain_pair_to_common(list, 0);
++        self.drain_pair_to_common(list, 1);
+     }
+ 
+     /// Ends the open batch ([`MeshBatch`]), if one is, in host list `list`
+@@ -4293,6 +4784,32 @@ impl State {
+         let batch_passes = batch.passes.len() as u32;
+         self.mesh_run_batches = self.mesh_run_batches.saturating_add(1);
+         self.mesh_run_passes = self.mesh_run_passes.saturating_add(batch_passes);
++
++        if let Some(pair) = batch.async_pair {
++            if !continuing && self.async_state.inflight.is_none() {
++                let mut batches = std::mem::take(&mut self.async_state.pending);
++                batches.push(*batch);
++                crate::host::async_mesh::note_serial_batch();
++                self.run_batches_direct_serial(list, batches, Some(pair), true);
++                self.drain_pair_to_common(list, 0);
++                self.drain_pair_to_common(list, 1);
++                self.finish_mesh_run(list);
++                return;
++            }
++            self.async_state.pending.push(*batch);
++            if self.async_state.pending.len() >= crate::host::async_mesh::chunk_batches() {
++                self.dispatch_async_chunk(list);
++            }
++            if !continuing {
++                self.finish_mesh_run(list);
++            }
++            return;
++        }
++
++        if !self.async_state.pending.is_empty() || self.async_state.inflight.is_some() {
++            self.flush_async_run(list);
++        }
++
+         let (uav, argument, read) = (
+             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+@@ -4319,8 +4836,8 @@ impl State {
+             let Some(signatures) = &f.signatures else { continue };
+             self.restore(&pass.bound);
+             crate::async_probe::begin_cs_pass();
+-            let bound_ok = phase!("mf: bind compute", self.bind_as(list, p, &f.compute, &p.stages[..1], false, true));
+-            if crate::async_probe::on() {
++            let bound_ok = phase!("mf: bind compute", self.bind_as(list, None, p, &f.compute, &p.stages[..1], false, true));
++            if crate::async_probe::on() || crate::host::async_mesh::on() {
+                 let stage = &p.stages[0];
+                 let uses_mem = stage
+                     .translated()
+@@ -4330,7 +4847,7 @@ impl State {
+                 let has_root_uav = stage.root_uavs.iter().any(|&(slot, _)| {
+                     slot != victory_shader::emit::SLOT_READS && slot != victory_shader::emit::SLOT_FAULTS
+                 });
+-                crate::async_probe::end_cs_pass(uses_mem, has_root_uav);
++                let _ = crate::async_probe::end_cs_pass_hazard(uses_mem, has_root_uav, false);
+             }
+             if bound_ok {
+                 *ran = true;
+@@ -4418,7 +4935,7 @@ impl State {
+         list.mesh_scratch_recycle();
+         MESH_BATCHED[1].fetch_add(1, Ordering::Relaxed);
+         if !continuing {
+-            self.finish_mesh_run();
++            self.finish_mesh_run(list);
+         }
+     }
+ 
+@@ -4441,60 +4958,151 @@ impl State {
+             return open.then_some(false);
+         };
+         let (common, uav) = (D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++        let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_INDEX_BUFFER;
++        let argument = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
++        let aligned_cmd = commands_len.next_multiple_of(256);
+         let mut batch = match self.mesh_batch.take() {
+             Some(batch) => batch,
+             None => {
+-                let data = list.mesh_scratch(crate::mesh_indirect::bytes(), ScratchPool::Data)?;
+-                list.keep(&data.buffer);
+-                // Atomic mode: the counter is zeroed by the list itself
+-                // (`WriteBufferImmediate`, as the budget words are), once,
+-                // before the first pass; the pass then needs no `reset`
+-                // and none stands between two passes.
+-                // (Not with enhanced barriers: its zeroing is a legacy
+-                // transition of the same buffer.)
+-                let mut atomic = crate::mesh_indirect::atomic_on()
+-                    && !crate::ebarrier::mesh_on()
+-                    && crate::mesh_indirect::atomic_fits(mesh_batch_limit());
+-                if atomic {
+-                    // SAFETY: the buffer is live; its GPU address names the header.
+-                    let header = unsafe { data.buffer.GetGPUVirtualAddress() } + data.offset;
+-                    atomic = zero_counter(list, &data.buffer, header, if data.first { common } else { uav });
+-                    MESH_ATOMIC[if atomic { 0 } else { 3 }].fetch_add(1, Ordering::Relaxed);
++                let async_active = crate::host::async_mesh::on() && crate::vram::data_slots::on();
++                if async_active {
++                    if self.async_state.pending.is_empty() && self.async_state.inflight.is_none() {
++                        let shared = list.take_shared_data_slots();
++                        if !shared.is_empty() {
++                            let bar: Vec<_> = shared.iter().map(|b| transition(b, uav, common)).collect();
++                            // SAFETY: open list and live buffers.
++                            unsafe { list.list.barriers(&bar) };
++                        }
++                    }
++                    let pair = self.async_state.pair;
++                    let sub = self.async_state.pending.len();
++                    if sub >= crate::host::async_mesh::chunk_batches()
++                        || self.async_state.cmd_cursor[pair] + aligned_cmd > crate::host::async_mesh::CMD_SLOT_BYTES
++                    {
++                        self.flush_async_run(list);
++                    }
+                 }
+-                if data.first && !atomic {
+-                    // A buffer in COMMON at its first use in the list.
+-                    mesh_barriers(
+-                        list,
+-                        crate::ebarrier::site::MESH_FIRST,
+-                        || vec![crate::ebarrier::mesh_first(&data.buffer)],
+-                        || vec![transition(&data.buffer, common, uav)],
+-                    );
++                let pair = self.async_state.pair;
++                let sub = self.async_state.pending.len();
++                let async_try = if async_active
++                    && sub < crate::host::async_mesh::chunk_batches()
++                    && self.async_state.cmd_cursor[pair] + aligned_cmd <= crate::host::async_mesh::CMD_SLOT_BYTES
++                {
++                    crate::vram::data_slots::slot_resource(pair * 2 + sub)
++                        .zip(crate::host::async_mesh::cmd_slot(pair))
++                } else {
++                    if async_active && aligned_cmd > crate::host::async_mesh::CMD_SLOT_BYTES {
++                        crate::host::async_mesh::note_fallback_overflow();
++                    }
++                    None
++                };
++                if let Some((data_buf, cmd_buf)) = async_try {
++                    list.keep(&data_buf);
++                    list.keep(&cmd_buf);
++                    let data_st = self.async_state.data_state[pair][sub];
++                    let need_data_from = match data_st {
++                        PairState::Read => read,
++                        PairState::Common => common,
++                        PairState::Uav => uav,
++                    };
++                    let mut atomic = crate::mesh_indirect::atomic_on()
++                        && !crate::ebarrier::mesh_on()
++                        && crate::mesh_indirect::atomic_fits(mesh_batch_limit());
++                    if atomic {
++                        // SAFETY: live buffer.
++                        let header = unsafe { data_buf.GetGPUVirtualAddress() };
++                        atomic = zero_counter(list, &data_buf, header, need_data_from);
++                        MESH_ATOMIC[if atomic { 0 } else { 3 }].fetch_add(1, Ordering::Relaxed);
++                    }
++                    let mut init_bar = Vec::with_capacity(2);
++                    if !atomic && data_st != PairState::Uav {
++                        init_bar.push(transition(&data_buf, need_data_from, uav));
++                    }
++                    match self.async_state.cmd_state[pair] {
++                        PairState::Common => init_bar.push(transition(&cmd_buf, common, uav)),
++                        PairState::Read => init_bar.push(transition(&cmd_buf, argument, uav)),
++                        PairState::Uav => {}
++                    }
++                    if !init_bar.is_empty() {
++                        // SAFETY: open list and live buffers.
++                        unsafe { list.list.barriers(&init_bar) };
++                    }
++                    self.async_state.data_state[pair][sub] = PairState::Uav;
++                    self.async_state.cmd_state[pair] = PairState::Uav;
++                    Box::new(MeshBatch {
++                        data: data_buf,
++                        data_offset: 0,
++                        commands: Vec::new(),
++                        passes: Vec::new(),
++                        atomic,
++                        host_om: self.om_now(),
++                        topology_dirty: false,
++                        async_pair: Some(pair),
++                    })
++                } else {
++                    let data = list.mesh_scratch(crate::mesh_indirect::bytes(), ScratchPool::Data)?;
++                    list.keep(&data.buffer);
++                    let mut atomic = crate::mesh_indirect::atomic_on()
++                        && !crate::ebarrier::mesh_on()
++                        && crate::mesh_indirect::atomic_fits(mesh_batch_limit());
++                    if atomic {
++                        // SAFETY: the buffer is live; its GPU address names the header.
++                        let header = unsafe { data.buffer.GetGPUVirtualAddress() } + data.offset;
++                        atomic = zero_counter(list, &data.buffer, header, if data.first { common } else { uav });
++                        MESH_ATOMIC[if atomic { 0 } else { 3 }].fetch_add(1, Ordering::Relaxed);
++                    }
++                    if data.first && !atomic {
++                        // A buffer in COMMON at its first use in the list.
++                        mesh_barriers(
++                            list,
++                            crate::ebarrier::site::MESH_FIRST,
++                            || vec![crate::ebarrier::mesh_first(&data.buffer)],
++                            || vec![transition(&data.buffer, common, uav)],
++                        );
++                    }
++                    Box::new(MeshBatch {
++                        data: data.buffer,
++                        data_offset: data.offset,
++                        commands: Vec::new(),
++                        passes: Vec::new(),
++                        atomic,
++                        host_om: self.om_now(),
++                        topology_dirty: false,
++                        async_pair: None,
++                    })
+                 }
+-                Box::new(MeshBatch {
+-                    data: data.buffer,
+-                    data_offset: data.offset,
+-                    commands: Vec::new(),
+-                    passes: Vec::new(),
+-                    atomic,
+-                    host_om: self.om_now(),
+-                    topology_dirty: false,
+-                })
+             }
+         };
+-        let Some(commands) = list.mesh_scratch(commands_len, ScratchPool::Commands) else {
+-            self.mesh_batch = Some(batch);
+-            return Some(false);
++        let (commands_buf, commands_offset, commands_first) = if let Some(pair) = batch.async_pair {
++            if self.async_state.cmd_cursor[pair] + aligned_cmd > crate::host::async_mesh::CMD_SLOT_BYTES {
++                crate::host::async_mesh::note_fallback_overflow();
++                self.mesh_batch = Some(batch);
++                return Some(false);
++            }
++            let Some(buf) = crate::host::async_mesh::cmd_slot(pair) else {
++                self.mesh_batch = Some(batch);
++                return Some(false);
++            };
++            let off = self.async_state.cmd_cursor[pair];
++            self.async_state.cmd_cursor[pair] += aligned_cmd;
++            (buf, off, false)
++        } else {
++            let Some(commands) = list.mesh_scratch(commands_len, ScratchPool::Commands) else {
++                self.mesh_batch = Some(batch);
++                return Some(false);
++            };
++            (commands.buffer, commands.offset, commands.first)
+         };
+-        list.keep(&commands.buffer);
+-        if !batch.commands.contains(&commands.buffer) {
+-            batch.commands.push(commands.buffer.clone());
++        list.keep(&commands_buf);
++        if !batch.commands.contains(&commands_buf) {
++            batch.commands.push(commands_buf.clone());
+         }
+         let regions = crate::mesh_indirect::regions(&f.layout);
+         // SAFETY: the buffers live until the list is reset.
+         let (base, commands_gpu) = unsafe {
+             (
+                 batch.data.GetGPUVirtualAddress() + batch.data_offset,
+-                commands.buffer.GetGPUVirtualAddress() + commands.offset,
++                commands_buf.GetGPUVirtualAddress() + commands_offset,
+             )
+         };
+         // After the earlier passes' writes of the shared header (the first
+@@ -4506,12 +5114,12 @@ impl State {
+             MESH_ATOMIC[2].fetch_add(1, Ordering::Relaxed);
+         }
+         if crate::ebarrier::mesh_on() {
+-            if commands.first {
++            if commands_first {
+                 mesh_barriers(
+                     list,
+                     crate::ebarrier::site::MESH_FIRST,
+-                    || vec![crate::ebarrier::mesh_first(&commands.buffer)],
+-                    || vec![transition(&commands.buffer, common, uav)],
++                    || vec![crate::ebarrier::mesh_first(&commands_buf)],
++                    || vec![transition(&commands_buf, common, uav)],
+                 );
+             }
+             if between {
+@@ -4525,19 +5133,19 @@ impl State {
+         } else {
+             // One call, as before.
+             let mut before = Vec::with_capacity(2);
+-            if commands.first {
+-                before.push(transition(&commands.buffer, common, uav));
++            if commands_first {
++                before.push(transition(&commands_buf, common, uav));
+             }
+             if between {
+                 before.push(uav_barrier(&batch.data));
+             }
+             if !before.is_empty() {
+-                list.list.mark(if commands.first {
++                list.list.mark(if commands_first {
+                     crate::ebarrier::site::MESH_FIRST
+                 } else {
+                     crate::ebarrier::site::MESH_BETWEEN
+                 });
+-                if commands.first && between {
++                if commands_first && between {
+                     crate::ebarrier::count(crate::ebarrier::site::MESH_BETWEEN, 1);
+                 }
+                 // SAFETY: an open list and live buffers.
+@@ -4569,8 +5177,8 @@ impl State {
+             bound: self.bound_now(),
+             om: self.om_now(),
+             held,
+-            commands: commands.buffer,
+-            offset: commands.offset,
++            commands: commands_buf,
++            offset: commands_offset,
+             draws,
+             records,
+             index: (!f.expanded).then(|| crate::mesh_indirect::index_view(base, &regions)),
+@@ -4695,7 +5303,7 @@ impl State {
+         let mut drawn = false;
+         let mut data_read = false;
+         mesh_stage(list, "bindcompute");
+-        if phase!("mf: bind compute", self.bind_as(list, p, &f.compute, &p.stages[..1], false, true)) {
++        if phase!("mf: bind compute", self.bind_as(list, None, p, &f.compute, &p.stages[..1], false, true)) {
+             data_read = true;
+             // SAFETY: an open list with the compute pass bound and the
+             // commands in INDIRECT_ARGUMENT.
+@@ -5572,6 +6180,24 @@ impl State {
+         (kind, stride, max): (u32, u32, u32),
+         arguments: u64,
+         count: Option<u64>,
++    ) -> bool {
++        let ran = self.execute_indirect_inner(list, (kind, stride, max), arguments, count);
++        if self.mesh_batch.is_none()
++            && (self.mesh_run_batches > 0
++                || !self.async_state.pending.is_empty()
++                || self.async_state.inflight.is_some())
++        {
++            self.finish_mesh_run(list);
++        }
++        ran
++    }
++
++    fn execute_indirect_inner(
++        &mut self,
++        list: &HostList,
++        (kind, stride, max): (u32, u32, u32),
++        arguments: u64,
++        count: Option<u64>,
+     ) -> bool {
+         // Skip before the argument clamp can mutate the indirect buffer.
+         if crate::pipeline::is_skipped(self.pipeline as This) {
+@@ -5763,9 +6389,6 @@ impl State {
+             } else {
+                 why("mesh fallback could not run");
+             }
+-            if self.mesh_batch.is_none() && self.mesh_run_batches > 0 {
+-                self.finish_mesh_run();
+-            }
+             return ran;
+         }
+         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
+@@ -6077,7 +6700,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
+             // once: both read states, which its preparation asks for too.
+             let (tested, _) = TESTED_DEPTH.get();
+             let tested_match = tested != 0 && tested == *resource;
+-            if crate::async_probe::on() {
++            if crate::async_probe::on() || crate::host::async_mesh::on() {
+                 let rt_ds_uav = crate::resource::host_copy(*resource as This)
+                     .is_some_and(|t| t.flags() & 0x7 != 0);
+                 crate::async_probe::note_readable_tex_srv(rt_ds_uav, used_twin || tested_match);
+diff --git a/crates/victory-gpu/src/host.rs b/crates/victory-gpu/src/host.rs
+index e3bb457..63e89d1 100644
+--- a/crates/victory-gpu/src/host.rs
++++ b/crates/victory-gpu/src/host.rs
+@@ -1433,6 +1433,8 @@ pub(crate) struct HostList {
+     scratch: Mutex<Scratch>,
+     /// Device-local chunks for mesh fallback draws (`crate::mesh_scratch`).
+     mesh_scratch: Mutex<crate::mesh_scratch::MeshScratch>,
++    /// Multi-queue `DIRECT` / `COMPUTE` execution plan for Async Compute S4 2d.
++    async_plan: Mutex<async_mesh::AsyncPlan>,
+     /// Host texture states the list assumes, by host copy: at its start and
+     /// at its end. Lists are recorded on many threads and run in submission
+     /// order, so the transitions from a texture's real state are made at
+@@ -4094,6 +4096,7 @@ fn late_line(frames: f64) {
+ }
+ 
+ pub(crate) mod aside;
++pub(crate) mod async_mesh;
+ pub(crate) mod budgets;
+ pub(crate) mod awake;
+ mod card_steps;
+@@ -4612,6 +4615,7 @@ impl Host {
+                 deferred: Mutex::default(),
+                 scratch: Mutex::default(),
+                 mesh_scratch: Mutex::default(),
++                async_plan: Mutex::default(),
+                 states: Mutex::default(),
+                 twins: Mutex::default(),
+                 prelude,
+@@ -6219,6 +6223,12 @@ impl Host {
+             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+         }
+         stage.next("submit: the lists' steps"); crate::seca::enter(crate::seca::Stage::Steps);
++        let any_async = runs.iter().any(|l| l.has_async_plan());
++        let mut async_preludes: Vec<Option<ID3D12CommandList>> = if any_async {
++            Vec::with_capacity(runs.len())
++        } else {
++            Vec::new()
++        };
+         #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
+         for (_run, list) in runs.iter().enumerate() {
+             let uploads = {
+@@ -6230,6 +6240,9 @@ impl Host {
+             let prelude = list.prelude(&uploads);
+             crate::seca::sub::add(crate::seca::sub::T::Prelude, prelude_began.elapsed().as_nanos() as u64);
+             crate::meters::prelude(prelude_began.elapsed(), prelude.is_some());
++            if any_async {
++                async_preludes.push(prelude.clone());
++            }
+             if let Some(prelude) = prelude {
+                 #[cfg(feature = "diagnostics")]
+                 marks.push((lists.len(), crate::copystat::Timed::Prelude));
+@@ -6293,7 +6306,8 @@ impl Host {
+         for (shadow, at, bytes) in batch.placed.drain(..) {
+             shadow.placed_copy(at, &bytes);
+         }
+-        if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
++        let card_check = card.as_ref().and_then(|c| c.check.clone());
++        if let Some(check) = card_check.clone() {
+             #[cfg(feature = "diagnostics")]
+             marks.push((lists.len(), crate::copystat::Timed::Compare));
+             lists.push(Some(check));
+@@ -6338,20 +6352,63 @@ impl Host {
+         if late {
+             *submitted += 1;
+             #[cfg(feature = "diagnostics")]
+-            if let Some([front, behind]) = self.span_lists() {
+-                lists.insert(0, Some(front));
+-                lists.push(Some(behind));
++            let span_pair = self.span_lists();
++            #[cfg(feature = "diagnostics")]
++            if let Some([front, behind]) = &span_pair {
++                lists.insert(0, Some(front.clone()));
++                lists.push(Some(behind.clone()));
+                 firsts.iter_mut().for_each(|first| *first += 1);
+             }
+             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+             // SAFETY: closed lists; the fence is ours.
+             let signalled = unsafe {
+-                let mut from = 0;
+-                for to in cuts.into_iter().chain([lists.len()]) {
+-                    self.queue.ExecuteCommandLists(&lists[from..to]);
+-                    from = to;
++                if any_async {
++                    // One plan per host list: the tokens of a plan number from
++                    // zero, so plans must not share one token space.
++                    let mut plans: Vec<Vec<async_mesh::SubStep>> = Vec::with_capacity(runs.len().max(1));
++                    for (idx, list) in runs.iter().enumerate() {
++                        let mut steps = Vec::new();
++                        #[cfg(feature = "diagnostics")]
++                        if idx == 0
++                            && let Some([front, _]) = &span_pair
++                        {
++                            steps.push(async_mesh::SubStep::Direct(front.clone()));
++                        }
++                        if idx > 0 && parts.contains(&idx) {
++                            steps.push(async_mesh::SubStep::FlushDirect);
++                        }
++                        if let Some(p) = async_preludes.get(idx).and_then(|o| o.as_ref()) {
++                            steps.push(async_mesh::SubStep::Direct(p.clone()));
++                        }
++                        if let Some(run_steps) = list.async_steps() {
++                            steps.extend(run_steps);
++                        } else if let Some(cmd) = list.list.runnable() {
++                            steps.push(async_mesh::SubStep::Direct(cmd));
++                        }
++                        plans.push(steps);
++                    }
++                    if plans.is_empty() {
++                        plans.push(Vec::new());
++                    }
++                    let last = plans.last_mut().expect("one plan at least");
++                    if let Some(check) = &card_check {
++                        last.push(async_mesh::SubStep::Direct(check.clone()));
++                    }
++                    #[cfg(feature = "diagnostics")]
++                    if let Some([_, behind]) = &span_pair {
++                        last.push(async_mesh::SubStep::Direct(behind.clone()));
++                    }
++                    let plan_refs: Vec<&[async_mesh::SubStep]> = plans.iter().map(Vec::as_slice).collect();
++                    async_mesh::dispatch(&self.queue, &plan_refs)
++                        .and_then(|()| self.queue.Signal(&self.fence, *submitted))
++                } else {
++                    let mut from = 0;
++                    for to in cuts.into_iter().chain([lists.len()]) {
++                        self.queue.ExecuteCommandLists(&lists[from..to]);
++                        from = to;
++                    }
++                    self.queue.Signal(&self.fence, *submitted)
+                 }
+-                self.queue.Signal(&self.fence, *submitted)
+             };
+             awake::sent(&self.device);
+             #[cfg(feature = "diagnostics")]
+@@ -6408,7 +6465,31 @@ impl Host {
+             let started = std::time::Instant::now();
+             // SAFETY: closed lists; the fence and event are ours.
+             unsafe {
+-                self.queue.ExecuteCommandLists(group);
++                if any_async && groups.len() == 1 {
++                    let mut plans: Vec<Vec<async_mesh::SubStep>> = Vec::with_capacity(runs.len().max(1));
++                    for (idx, list) in runs.iter().enumerate() {
++                        let mut steps = Vec::new();
++                        if let Some(p) = async_preludes.get(idx).and_then(|o| o.as_ref()) {
++                            steps.push(async_mesh::SubStep::Direct(p.clone()));
++                        }
++                        if let Some(run_steps) = list.async_steps() {
++                            steps.extend(run_steps);
++                        } else if let Some(cmd) = list.list.runnable() {
++                            steps.push(async_mesh::SubStep::Direct(cmd));
++                        }
++                        plans.push(steps);
++                    }
++                    if plans.is_empty() {
++                        plans.push(Vec::new());
++                    }
++                    if let Some(check) = &card_check {
++                        plans.last_mut().expect("one plan at least").push(async_mesh::SubStep::Direct(check.clone()));
++                    }
++                    let plan_refs: Vec<&[async_mesh::SubStep]> = plans.iter().map(Vec::as_slice).collect();
++                    let _ = async_mesh::dispatch(&self.queue, &plan_refs);
++                } else {
++                    self.queue.ExecuteCommandLists(group);
++                }
+                 self.card_sent();
+                 let waited = self
+                     .queue
+@@ -6974,6 +7055,83 @@ impl HostList {
+                 close_report::report(self)
+             ));
+         }
++        let mut plan = self.async_plan.lock().unwrap_or_else(|e| e.into_inner());
++        if plan.is_active()
++            && let Some(cmd) = self.list.runnable()
++        {
++            plan.push(async_mesh::SubStep::Direct(cmd));
++        }
++    }
++
++    pub(crate) fn has_async_plan(&self) -> bool {
++        self.async_plan.lock().unwrap_or_else(|e| e.into_inner()).is_active()
++    }
++
++    pub(crate) fn async_steps(&self) -> Option<Vec<async_mesh::SubStep>> {
++        let plan = self.async_plan.lock().unwrap_or_else(|e| e.into_inner());
++        plan.is_active().then(|| plan.steps.clone())
++    }
++
++    /// Closes the current `DIRECT` segment, swaps in a pooled `DIRECT`
++    /// segment, and optionally appends a `DirectSignal` token for `COMPUTE`.
++    pub(crate) fn split_direct_async(&self, with_signal: bool) -> Option<u32> {
++        let next = async_mesh::take_direct(&mut self.async_plan.lock().unwrap_or_else(|e| e.into_inner()))?;
++        let Ok((closed, prev_pooled)) = self.list.swap_segment(next) else {
++            return None;
++        };
++        let mut plan = self.async_plan.lock().unwrap_or_else(|e| e.into_inner());
++        plan.push(async_mesh::SubStep::Direct(closed));
++        if let Some(prev) = prev_pooled {
++            plan.keep_direct(prev);
++        }
++        if with_signal {
++            let tok = plan.alloc_direct_tok();
++            plan.push(async_mesh::SubStep::DirectSignal(tok));
++            Some(tok)
++        } else {
++            Some(0)
++        }
++    }
++
++    /// An open `COMPUTE` list on this host list's plan allocator.
++    pub(crate) fn take_async_compute(&self) -> Option<async_mesh::PooledList> {
++        async_mesh::take_compute(&mut self.async_plan.lock().unwrap_or_else(|e| e.into_inner()))
++    }
++
++    pub(crate) fn alloc_async_compute_tok(&self) -> u32 {
++        self.async_plan
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .alloc_compute_tok()
++    }
++
++    pub(crate) fn push_async_step(&self, step: async_mesh::SubStep) {
++        self.async_plan
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .push(step);
++    }
++
++    pub(crate) fn keep_async_compute(&self, p: async_mesh::PooledList) {
++        self.async_plan
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .keep_compute(p);
++    }
++
++    pub(crate) fn restore_async(&self) {
++        let extra = self.list.restore_original();
++        let mut plan = self.async_plan.lock().unwrap_or_else(|e| e.into_inner());
++        if plan.is_active() || plan.holds_allocators() || extra.is_some() {
++            plan.recycle(extra);
++        }
++    }
++
++    pub(crate) fn take_shared_data_slots(&self) -> Vec<ID3D12Resource> {
++        self.mesh_scratch
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .take_shared_data_slots()
+     }
+ 
+     /// `work` finds, on a thread of ours, refreshes that belong at this
+@@ -7001,6 +7159,7 @@ impl HostList {
+     /// Releases private scratch chunks and deferred copy refs as soon as the
+     /// submission finishes, without waiting for `bury_lag`.
+     pub(crate) fn release_on_landing(&self) {
++        self.restore_async();
+         {
+             let mut deferred = self.deferred();
+             deferred.copies.clear();
+@@ -7037,6 +7196,7 @@ impl HostList {
+     /// (`park`'s, without the rest of what a reset does: for a list let go
+     /// after its run).
+     pub(crate) fn give_back_allocators(&self) {
++        self.restore_async();
+         if crate::list::allocators::on() {
+             // SAFETY: the caller's: what the list recorded ran.
+             if let Err(e) = unsafe { self.list.park() } {
+@@ -7057,6 +7217,7 @@ impl HostList {
+     }
+ 
+     fn reset_as(&self, park: bool) {
++        self.restore_async();
+         self.changed_something();
+         #[cfg(feature = "diagnostics")]
+         let started = std::time::Instant::now();
+diff --git a/crates/victory-gpu/src/host/async_mesh.rs b/crates/victory-gpu/src/host/async_mesh.rs
+new file mode 100644
+index 0000000..eb8dc83
+--- /dev/null
++++ b/crates/victory-gpu/src/host/async_mesh.rs
+@@ -0,0 +1,1149 @@
++//! Async Compute `S4 2d` engine (`VICTORY_MESH_ASYNC=1`, opt-in `0`):
++//!
++//! Offloads `MeshCS` dispatches of batched indirect mesh passes (`MeshBatch`)
++//! onto a dedicated `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue in gross `R = 2`
++//! ping-pong chunks so `MeshCS(chunk k+1)` overlaps `MeshDraw(chunk k)` on GPU
++//! without allocating extra `Data` VRAM (reusing the 4 x 32 MiB `data_slots`
++//! as two disjoint pairs `{0,1}` and `{2,3}` plus 2 x 2 MiB `cmd_slots`).
++
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::sync::{Mutex, OnceLock};
++
++use windows::Win32::Graphics::Direct3D12::*;
++
++use crate::vram::ledger::{self, Class as Ledger};
++use crate::vram::residency::{self, Priority};
++
++/// Bytes per dedicated indirect-command slot for each ping-pong pair (`2 MiB`).
++pub(crate) const CMD_SLOT_BYTES: u64 = 2 << 20;
++
++const POOL_CAP: usize = 256;
++const ALLOC_POOL_CAP: usize = 128;
++
++/// `VICTORY_MESH_ASYNC=1` (opt-in, off by default): runs multi-chunk
++/// `MeshBatch` `MeshCS` compute passes on a separate `COMPUTE` queue via `R=2`
++/// ping-pong while `DIRECT` runs `MeshDraw`.
++pub(crate) fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var_os("VICTORY_MESH_ASYNC").is_some_and(|v| v != "0");
++        if on {
++            tracing::info!(
++                chunk_batches = chunk_batches(),
++                pure_only = pure_only(),
++                cmd_slot_mib = CMD_SLOT_BYTES >> 20,
++                "async mesh compute S4 2d on (VICTORY_MESH_ASYNC=1)"
++            );
++        }
++        on
++    })
++}
++
++/// Number of `MeshBatch`es grouped into one `COMPUTE` chunk (`1..=2`, default `2`).
++pub(crate) fn chunk_batches() -> usize {
++    static CHUNK: OnceLock<usize> = OnceLock::new();
++    *CHUNK.get_or_init(|| {
++        std::env::var("VICTORY_MESH_ASYNC_CHUNK")
++            .ok()
++            .and_then(|v| v.trim().parse::<usize>().ok())
++            .unwrap_or(2)
++            .clamp(1, 2)
++    })
++}
++
++/// `VICTORY_MESH_ASYNC_PURE=1`: restricts `COMPUTE` offload to buffer-only
++/// `MeshCS` passes (excluding passes that sample textures).
++pub(crate) fn pure_only() -> bool {
++    static PURE: OnceLock<bool> = OnceLock::new();
++    *PURE.get_or_init(|| std::env::var_os("VICTORY_MESH_ASYNC_PURE").is_some_and(|v| v != "0"))
++}
++
++/// A pooled command list and the allocator it records into. The allocator is
++/// shared by every list of one [`AsyncPlan`] (one per queue type): a list may
++/// record into an allocator only while no other list of it is open, which the
++/// segment swap and the one-chunk-at-a-time compute recording guarantee.
++pub(crate) struct PooledList {
++    pub(crate) allocator: ID3D12CommandAllocator,
++    pub(crate) list: ID3D12GraphicsCommandList,
++}
++
++// SAFETY: D3D12 command allocators and command lists are free-threaded; each
++// `PooledList` has one owner at a time until GPU execution finishes.
++unsafe impl Send for PooledList {}
++
++/// Recorded execution steps inside a `HostList` (or composite submission) that
++/// interleaved `DIRECT` and `COMPUTE` queues.
++#[derive(Clone)]
++pub(crate) enum SubStep {
++    Direct(ID3D12CommandList),
++    Compute(ID3D12CommandList),
++    FlushDirect,
++    DirectSignal(u32),
++    ComputeWaitDirect(u32),
++    ComputeSignal(u32),
++    DirectWaitCompute(u32),
++}
++
++// SAFETY: `ID3D12CommandList` is free-threaded and kept alive alongside its allocator.
++unsafe impl Send for SubStep {}
++
++#[derive(Default)]
++pub(crate) struct AsyncPlan {
++    pub(crate) steps: Vec<SubStep>,
++    owned_direct: Vec<PooledList>,
++    owned_compute: Vec<PooledList>,
++    direct_alloc: Option<ID3D12CommandAllocator>,
++    compute_alloc: Option<ID3D12CommandAllocator>,
++    next_direct_tok: u32,
++    next_compute_tok: u32,
++}
++
++impl AsyncPlan {
++    pub(crate) fn is_active(&self) -> bool {
++        !self.steps.is_empty() || !self.owned_direct.is_empty() || !self.owned_compute.is_empty()
++    }
++
++    /// Holds allocators to give back, even if no step was ever recorded.
++    pub(crate) fn holds_allocators(&self) -> bool {
++        self.direct_alloc.is_some() || self.compute_alloc.is_some()
++    }
++
++    pub(crate) fn alloc_direct_tok(&mut self) -> u32 {
++        let t = self.next_direct_tok;
++        self.next_direct_tok = self.next_direct_tok.wrapping_add(1);
++        t
++    }
++
++    pub(crate) fn alloc_compute_tok(&mut self) -> u32 {
++        let t = self.next_compute_tok;
++        self.next_compute_tok = self.next_compute_tok.wrapping_add(1);
++        t
++    }
++
++    pub(crate) fn push(&mut self, step: SubStep) {
++        self.steps.push(step);
++    }
++
++    pub(crate) fn keep_direct(&mut self, p: PooledList) {
++        self.owned_direct.push(p);
++    }
++
++    pub(crate) fn keep_compute(&mut self, p: PooledList) {
++        self.owned_compute.push(p);
++    }
++
++    /// Returns all pooled allocators/lists to `AsyncMeshEngine` pools (safe
++    /// only once nothing of this plan is executing on the GPU) and resets.
++    pub(crate) fn recycle(&mut self, extra_direct: Option<PooledList>) {
++        self.steps.clear();
++        self.next_direct_tok = 0;
++        self.next_compute_tok = 0;
++        for d in self.owned_direct.drain(..) {
++            return_direct(d);
++        }
++        if let Some(d) = extra_direct {
++            return_direct(d);
++        }
++        for c in self.owned_compute.drain(..) {
++            return_compute(c);
++        }
++        // Nothing of the plan runs any more: the allocators are free to reset.
++        if let Some(a) = self.direct_alloc.take() {
++            give_allocator(D3D12_COMMAND_LIST_TYPE_DIRECT, a);
++        }
++        if let Some(a) = self.compute_alloc.take() {
++            give_allocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, a);
++        }
++    }
++}
++
++struct AsyncMeshEngine {
++    compute_queue: ID3D12CommandQueue,
++    compute_fence: ID3D12Fence,
++    compute_val: AtomicU64,
++    direct_fence: ID3D12Fence,
++    direct_val: AtomicU64,
++    /// Closed lists, ready to be reset onto a plan's allocator.
++    compute_lists: Mutex<Vec<ID3D12GraphicsCommandList>>,
++    direct_lists: Mutex<Vec<ID3D12GraphicsCommandList>>,
++    /// Allocators of finished plans, to be reset when taken.
++    compute_allocs: Mutex<Vec<ID3D12CommandAllocator>>,
++    direct_allocs: Mutex<Vec<ID3D12CommandAllocator>>,
++    /// Allocators a new list is born on (it is closed at once, so none is
++    /// ever recorded into), as a list can only be created open.
++    birth_direct: Mutex<ID3D12CommandAllocator>,
++    birth_compute: Mutex<ID3D12CommandAllocator>,
++    cmd_slots: [ID3D12Resource; 2],
++}
++
++// SAFETY: D3D12 queues, fences and resources are free-threaded.
++unsafe impl Sync for AsyncMeshEngine {}
++unsafe impl Send for AsyncMeshEngine {}
++
++static ENGINE: OnceLock<Option<AsyncMeshEngine>> = OnceLock::new();
++
++static CHUNKS_ASYNC: AtomicU64 = AtomicU64::new(0);
++static BATCHES_ASYNC: AtomicU64 = AtomicU64::new(0);
++static PASSES_ASYNC: AtomicU64 = AtomicU64::new(0);
++static BATCHES_SERIAL: AtomicU64 = AtomicU64::new(0);
++static FENCES_D2C: AtomicU64 = AtomicU64::new(0);
++static FENCES_C2D: AtomicU64 = AtomicU64::new(0);
++static FALLBACK_OVERFLOW: AtomicU64 = AtomicU64::new(0);
++static FALLBACK_HAZARD: AtomicU64 = AtomicU64::new(0);
++static DIRECT_LISTS_MADE: AtomicU64 = AtomicU64::new(0);
++static COMPUTE_LISTS_MADE: AtomicU64 = AtomicU64::new(0);
++static DIRECT_ALLOCS_MADE: AtomicU64 = AtomicU64::new(0);
++static COMPUTE_ALLOCS_MADE: AtomicU64 = AtomicU64::new(0);
++static UNRESOLVED_WAITS: AtomicU64 = AtomicU64::new(0);
++
++pub(crate) fn note_async_chunk(batches: usize, passes: usize) {
++    CHUNKS_ASYNC.fetch_add(1, Relaxed);
++    BATCHES_ASYNC.fetch_add(batches as u64, Relaxed);
++    PASSES_ASYNC.fetch_add(passes as u64, Relaxed);
++}
++
++pub(crate) fn note_serial_batch() {
++    BATCHES_SERIAL.fetch_add(1, Relaxed);
++}
++
++pub(crate) fn note_fallback_overflow() {
++    FALLBACK_OVERFLOW.fetch_add(1, Relaxed);
++}
++
++pub(crate) fn note_fallback_hazard() {
++    FALLBACK_HAZARD.fetch_add(1, Relaxed);
++}
++
++impl AsyncMeshEngine {
++    fn new(device: &ID3D12Device, account_ledger: bool) -> windows::core::Result<Self> {
++        // SAFETY: plain D3D12 queue, fence and default-heap buffer creation.
++        unsafe {
++            let compute_queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
++                Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
++                Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
++                ..Default::default()
++            })?;
++            let compute_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
++            let direct_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
++            let make_cmd_slot = |idx: usize| -> windows::core::Result<ID3D12Resource> {
++                let heap = D3D12_HEAP_PROPERTIES {
++                    Type: D3D12_HEAP_TYPE_DEFAULT,
++                    ..Default::default()
++                };
++                let desc = D3D12_RESOURCE_DESC {
++                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++                    Width: CMD_SLOT_BYTES,
++                    Height: 1,
++                    DepthOrArraySize: 1,
++                    MipLevels: 1,
++                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
++                    ..Default::default()
++                };
++                let mut res: Option<ID3D12Resource> = None;
++                device
++                    .CreateCommittedResource(
++                        &heap,
++                        D3D12_HEAP_FLAG_CREATE_NOT_ZEROED,
++                        &desc,
++                        D3D12_RESOURCE_STATE_COMMON,
++                        None,
++                        &mut res,
++                    )
++                    .or_else(|_| {
++                        device.CreateCommittedResource(
++                            &heap,
++                            D3D12_HEAP_FLAG_NONE,
++                            &desc,
++                            D3D12_RESOURCE_STATE_COMMON,
++                            None,
++                            &mut res,
++                        )
++                    })?;
++                let res = res.ok_or_else(windows::core::Error::empty)?;
++                if account_ledger {
++                    crate::host::name(&res, || format!("mesh async cmd slot {idx}"));
++                    ledger::add(Ledger::Scratch, CMD_SLOT_BYTES);
++                    residency::set(&res, Priority::Normal);
++                }
++                Ok(res)
++            };
++            let slot0 = make_cmd_slot(0)?;
++            let slot1 = make_cmd_slot(1)?;
++            Ok(Self {
++                compute_queue,
++                compute_fence,
++                compute_val: AtomicU64::new(0),
++                direct_fence,
++                direct_val: AtomicU64::new(0),
++                compute_lists: Mutex::new(Vec::new()),
++                direct_lists: Mutex::new(Vec::new()),
++                compute_allocs: Mutex::new(Vec::new()),
++                direct_allocs: Mutex::new(Vec::new()),
++                birth_direct: Mutex::new(device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?),
++                birth_compute: Mutex::new(device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)?),
++                cmd_slots: [slot0, slot1],
++            })
++        }
++    }
++
++    fn is_compute(kind: D3D12_COMMAND_LIST_TYPE) -> bool {
++        kind == D3D12_COMMAND_LIST_TYPE_COMPUTE
++    }
++
++    /// An allocator for a plan: a finished plan's, reset, or a new one.
++    fn allocator(&self, device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE) -> windows::core::Result<ID3D12CommandAllocator> {
++        let (pool, made) = if Self::is_compute(kind) {
++            (&self.compute_allocs, &COMPUTE_ALLOCS_MADE)
++        } else {
++            (&self.direct_allocs, &DIRECT_ALLOCS_MADE)
++        };
++        while let Some(a) = pool.lock().unwrap_or_else(|e| e.into_inner()).pop() {
++            // SAFETY: only given back once all GPU work recorded into it completed.
++            if unsafe { a.Reset() }.is_ok() {
++                return Ok(a);
++            }
++        }
++        // SAFETY: plain D3D12 allocator creation.
++        let a = unsafe { device.CreateCommandAllocator(kind)? };
++        made.fetch_add(1, Relaxed);
++        Ok(a)
++    }
++
++    fn give_allocator(&self, kind: D3D12_COMMAND_LIST_TYPE, a: ID3D12CommandAllocator) {
++        let pool = if Self::is_compute(kind) { &self.compute_allocs } else { &self.direct_allocs };
++        let mut pool = pool.lock().unwrap_or_else(|e| e.into_inner());
++        if pool.len() < ALLOC_POOL_CAP {
++            pool.push(a);
++        }
++    }
++
++    /// A closed list (pooled, or new): to be reset onto an allocator.
++    fn closed_list(&self, device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE) -> windows::core::Result<ID3D12GraphicsCommandList> {
++        let (pool, birth, made) = if Self::is_compute(kind) {
++            (&self.compute_lists, &self.birth_compute, &COMPUTE_LISTS_MADE)
++        } else {
++            (&self.direct_lists, &self.birth_direct, &DIRECT_LISTS_MADE)
++        };
++        if let Some(l) = pool.lock().unwrap_or_else(|e| e.into_inner()).pop() {
++            return Ok(l);
++        }
++        let birth = birth.lock().unwrap_or_else(|e| e.into_inner());
++        // SAFETY: plain D3D12 list creation on an allocator no list records into.
++        unsafe {
++            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &*birth, None)?;
++            list.Close()?;
++            made.fetch_add(1, Relaxed);
++            Ok(list)
++        }
++    }
++
++    /// An open list recording into `allocator` (no other list of it open).
++    fn open_list(
++        &self,
++        device: &ID3D12Device,
++        kind: D3D12_COMMAND_LIST_TYPE,
++        allocator: &ID3D12CommandAllocator,
++    ) -> windows::core::Result<ID3D12GraphicsCommandList> {
++        let mut last = windows::core::Error::empty();
++        for _ in 0..4 {
++            let list = self.closed_list(device, kind)?;
++            // SAFETY: a closed list, and an allocator with no other list open.
++            match unsafe { list.Reset(allocator, None) } {
++                Ok(()) => return Ok(list),
++                // (A pooled list left open by an abandoned recording: dropped.)
++                Err(e) => last = e,
++            }
++        }
++        Err(last)
++    }
++
++    fn give_list(&self, kind: D3D12_COMMAND_LIST_TYPE, list: ID3D12GraphicsCommandList) {
++        let pool = if Self::is_compute(kind) { &self.compute_lists } else { &self.direct_lists };
++        let mut pool = pool.lock().unwrap_or_else(|e| e.into_inner());
++        if pool.len() < POOL_CAP {
++            pool.push(list);
++        }
++    }
++
++    fn dispatch(&self, direct_queue: &ID3D12CommandQueue, plans: &[&[SubStep]]) -> windows::core::Result<()> {
++        let mut pending_direct: Vec<Option<ID3D12CommandList>> = Vec::new();
++        let mut pending_compute: Vec<Option<ID3D12CommandList>> = Vec::new();
++        let flush_direct = |buf: &mut Vec<Option<ID3D12CommandList>>| {
++            if !buf.is_empty() {
++                // SAFETY: all lists in `buf` are closed `DIRECT` command lists.
++                unsafe { direct_queue.ExecuteCommandLists(buf) };
++                buf.clear();
++            }
++        };
++        let flush_compute = |buf: &mut Vec<Option<ID3D12CommandList>>| {
++            if !buf.is_empty() {
++                // SAFETY: all lists in `buf` are closed `COMPUTE` command lists.
++                unsafe { self.compute_queue.ExecuteCommandLists(buf) };
++                buf.clear();
++            }
++        };
++
++        let mut direct_map: Vec<u64> = Vec::new();
++        let mut compute_map: Vec<u64> = Vec::new();
++
++        for plan in plans {
++            direct_map.clear();
++            compute_map.clear();
++            for step in *plan {
++                match step {
++                    SubStep::Direct(cmd) => pending_direct.push(Some(cmd.clone())),
++                    SubStep::Compute(cmd) => pending_compute.push(Some(cmd.clone())),
++                    SubStep::FlushDirect => flush_direct(&mut pending_direct),
++                    SubStep::DirectSignal(tok) => {
++                        flush_direct(&mut pending_direct);
++                        let val = self.direct_val.fetch_add(1, Relaxed) + 1;
++                        let idx = *tok as usize;
++                        if direct_map.len() <= idx {
++                            direct_map.resize(idx + 1, 0);
++                        }
++                        direct_map[idx] = val;
++                        // SAFETY: monotonic fence signal on `direct_queue`.
++                        unsafe { direct_queue.Signal(&self.direct_fence, val)? };
++                        FENCES_D2C.fetch_add(1, Relaxed);
++                    }
++                    SubStep::ComputeWaitDirect(tok) => {
++                        flush_compute(&mut pending_compute);
++                        let val = direct_map.get(*tok as usize).copied().unwrap_or(0);
++                        if val > 0 {
++                            // SAFETY: `direct_fence` signal was already queued above.
++                            unsafe { self.compute_queue.Wait(&self.direct_fence, val)? };
++                        } else {
++                            UNRESOLVED_WAITS.fetch_add(1, Relaxed);
++                        }
++                    }
++                    SubStep::ComputeSignal(tok) => {
++                        flush_compute(&mut pending_compute);
++                        let val = self.compute_val.fetch_add(1, Relaxed) + 1;
++                        let idx = *tok as usize;
++                        if compute_map.len() <= idx {
++                            compute_map.resize(idx + 1, 0);
++                        }
++                        compute_map[idx] = val;
++                        // SAFETY: monotonic fence signal on `compute_queue`.
++                        unsafe { self.compute_queue.Signal(&self.compute_fence, val)? };
++                        FENCES_C2D.fetch_add(1, Relaxed);
++                    }
++                    SubStep::DirectWaitCompute(tok) => {
++                        flush_direct(&mut pending_direct);
++                        let val = compute_map.get(*tok as usize).copied().unwrap_or(0);
++                        if val > 0 {
++                            // SAFETY: `compute_fence` signal was already queued above.
++                            unsafe { direct_queue.Wait(&self.compute_fence, val)? };
++                        } else {
++                            // A wait that names no signal of its plan: skipped, so loud.
++                            UNRESOLVED_WAITS.fetch_add(1, Relaxed);
++                        }
++                    }
++                }
++            }
++        }
++        flush_compute(&mut pending_compute);
++        flush_direct(&mut pending_direct);
++        Ok(())
++    }
++}
++
++fn engine() -> Option<&'static AsyncMeshEngine> {
++    ENGINE
++        .get_or_init(|| {
++            let host = crate::host::host()?;
++            match AsyncMeshEngine::new(&host.device, true) {
++                Ok(e) => Some(e),
++                Err(err) => {
++                    tracing::warn!(error = %err, "failed to initialize async mesh engine; staying on direct queue");
++                    None
++                }
++            }
++        })
++        .as_ref()
++}
++
++pub(crate) fn cmd_slot(pair: usize) -> Option<ID3D12Resource> {
++    engine()?.cmd_slots.get(pair).cloned()
++}
++
++/// A closed `DIRECT` list on `plan`'s allocator, to be swapped in (and reset)
++/// by `Rec::swap_segment` once the segment it replaces is closed.
++pub(crate) fn take_direct(plan: &mut AsyncPlan) -> Option<PooledList> {
++    let host = crate::host::host()?;
++    let e = engine()?;
++    if plan.direct_alloc.is_none() {
++        plan.direct_alloc = Some(e.allocator(&host.device, D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?);
++    }
++    let allocator = plan.direct_alloc.clone()?;
++    let list = e.closed_list(&host.device, D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
++    Some(PooledList { allocator, list })
++}
++
++/// An open `COMPUTE` list on `plan`'s allocator (the plan records one
++/// compute list at a time).
++pub(crate) fn take_compute(plan: &mut AsyncPlan) -> Option<PooledList> {
++    let host = crate::host::host()?;
++    let e = engine()?;
++    if plan.compute_alloc.is_none() {
++        plan.compute_alloc = Some(e.allocator(&host.device, D3D12_COMMAND_LIST_TYPE_COMPUTE).ok()?);
++    }
++    let allocator = plan.compute_alloc.clone()?;
++    let list = e.open_list(&host.device, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator).ok()?;
++    Some(PooledList { allocator, list })
++}
++
++fn give_allocator(kind: D3D12_COMMAND_LIST_TYPE, a: ID3D12CommandAllocator) {
++    if let Some(e) = ENGINE.get().and_then(|o| o.as_ref()) {
++        e.give_allocator(kind, a);
++    }
++}
++
++/// Gives a closed `DIRECT` list back (its allocator belongs to the plan).
++pub(crate) fn return_direct(p: PooledList) {
++    if let Some(e) = ENGINE.get().and_then(|o| o.as_ref()) {
++        e.give_list(D3D12_COMMAND_LIST_TYPE_DIRECT, p.list);
++    }
++}
++
++/// Gives a closed `COMPUTE` list back (its allocator belongs to the plan).
++pub(crate) fn return_compute(p: PooledList) {
++    if let Some(e) = ENGINE.get().and_then(|o| o.as_ref()) {
++        e.give_list(D3D12_COMMAND_LIST_TYPE_COMPUTE, p.list);
++    }
++}
++
++pub(crate) fn dispatch(direct_queue: &ID3D12CommandQueue, plans: &[&[SubStep]]) -> windows::core::Result<()> {
++    let Some(e) = engine() else {
++        return Ok(());
++    };
++    e.dispatch(direct_queue, plans)
++}
++
++/// Emits 10 s telemetry when `VICTORY_MESH_ASYNC=1` and any mesh activity ran.
++pub(crate) fn report() {
++    if !on() {
++        return;
++    }
++    let chunks_async = CHUNKS_ASYNC.swap(0, Relaxed);
++    let batches_async = BATCHES_ASYNC.swap(0, Relaxed);
++    let passes_async = PASSES_ASYNC.swap(0, Relaxed);
++    let batches_serial = BATCHES_SERIAL.swap(0, Relaxed);
++    let fences_d2c = FENCES_D2C.swap(0, Relaxed);
++    let fences_c2d = FENCES_C2D.swap(0, Relaxed);
++    let fallback_overflow = FALLBACK_OVERFLOW.swap(0, Relaxed);
++    let fallback_hazard = FALLBACK_HAZARD.swap(0, Relaxed);
++    let direct_lists_made = DIRECT_LISTS_MADE.load(Relaxed);
++    let compute_lists_made = COMPUTE_LISTS_MADE.load(Relaxed);
++    let direct_allocs_made = DIRECT_ALLOCS_MADE.load(Relaxed);
++    let compute_allocs_made = COMPUTE_ALLOCS_MADE.load(Relaxed);
++    let unresolved_waits = UNRESOLVED_WAITS.swap(0, Relaxed);
++    if chunks_async == 0 && batches_serial == 0 {
++        return;
++    }
++    tracing::info!(
++        chunks_async,
++        batches_async,
++        passes_async,
++        batches_serial,
++        fences_d2c,
++        fences_c2d,
++        fallback_overflow,
++        fallback_hazard,
++        direct_lists_made,
++        compute_lists_made,
++        direct_allocs_made,
++        compute_allocs_made,
++        unresolved_waits,
++        "async mesh S4 2d since the last line (VICTORY_MESH_ASYNC)"
++    );
++}
++
++#[cfg(test)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum TokenOp {
++    DirectSignal(u32),
++    ComputeWaitDirect(u32),
++    ComputeSignal(u32),
++    DirectWaitCompute(u32),
++}
++
++#[cfg(test)]
++fn remap_tokens(plans: &[&[TokenOp]], mut d_next: u64, mut c_next: u64) -> (Vec<(TokenOp, u64)>, u64, u64) {
++    let mut out = Vec::new();
++    let mut d_map = Vec::new();
++    let mut c_map = Vec::new();
++    for plan in plans {
++        d_map.clear();
++        c_map.clear();
++        for &op in *plan {
++            match op {
++                TokenOp::DirectSignal(tok) => {
++                    d_next += 1;
++                    let idx = tok as usize;
++                    if d_map.len() <= idx {
++                        d_map.resize(idx + 1, 0);
++                    }
++                    d_map[idx] = d_next;
++                    out.push((op, d_next));
++                }
++                TokenOp::ComputeWaitDirect(tok) => {
++                    let v = d_map.get(tok as usize).copied().unwrap_or(0);
++                    out.push((op, v));
++                }
++                TokenOp::ComputeSignal(tok) => {
++                    c_next += 1;
++                    let idx = tok as usize;
++                    if c_map.len() <= idx {
++                        c_map.resize(idx + 1, 0);
++                    }
++                    c_map[idx] = c_next;
++                    out.push((op, c_next));
++                }
++                TokenOp::DirectWaitCompute(tok) => {
++                    let v = c_map.get(tok as usize).copied().unwrap_or(0);
++                    out.push((op, v));
++                }
++            }
++        }
++    }
++    (out, d_next, c_next)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
++    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
++    use windows::Win32::Graphics::Dxgi::*;
++    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
++    use windows::core::Interface;
++
++    #[test]
++    fn token_remapping_is_strictly_monotonic_across_plans() {
++        let p0 = [
++            TokenOp::DirectSignal(0),
++            TokenOp::ComputeWaitDirect(0),
++            TokenOp::ComputeSignal(0),
++            TokenOp::DirectWaitCompute(0),
++            TokenOp::DirectSignal(1),
++            TokenOp::ComputeWaitDirect(1),
++            TokenOp::ComputeSignal(1),
++            TokenOp::DirectWaitCompute(1),
++        ];
++        let p1 = [
++            TokenOp::DirectSignal(0),
++            TokenOp::ComputeWaitDirect(0),
++            TokenOp::ComputeSignal(0),
++            TokenOp::DirectWaitCompute(0),
++        ];
++        let (out, d_end, c_end) = remap_tokens(&[&p0, &p1], 10, 20);
++        assert_eq!(d_end, 13);
++        assert_eq!(c_end, 23);
++        assert_eq!(
++            out,
++            vec![
++                (TokenOp::DirectSignal(0), 11),
++                (TokenOp::ComputeWaitDirect(0), 11),
++                (TokenOp::ComputeSignal(0), 21),
++                (TokenOp::DirectWaitCompute(0), 21),
++                (TokenOp::DirectSignal(1), 12),
++                (TokenOp::ComputeWaitDirect(1), 12),
++                (TokenOp::ComputeSignal(1), 22),
++                (TokenOp::DirectWaitCompute(1), 22),
++                (TokenOp::DirectSignal(0), 13),
++                (TokenOp::ComputeWaitDirect(0), 13),
++                (TokenOp::ComputeSignal(0), 23),
++                (TokenOp::DirectWaitCompute(0), 23),
++            ]
++        );
++    }
++
++    fn warp_debug_device() -> Option<(ID3D12Device, Option<ID3D12InfoQueue>, ID3D12CommandQueue, std::sync::MutexGuard<'static, ()>)> {
++        let turn = crate::indirect::tests::warp_turn();
++        unsafe {
++            let mut layer: Option<ID3D12Debug> = None;
++            if D3D12GetDebugInterface(&mut layer).is_ok()
++                && let Some(l) = layer
++            {
++                l.EnableDebugLayer();
++            }
++            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
++            let adapter: IDXGIAdapter = factory.EnumWarpAdapter().ok()?;
++            let mut device: Option<ID3D12Device> = None;
++            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
++            let device = device?;
++            let info = device.cast::<ID3D12InfoQueue>().ok();
++            let direct_queue: ID3D12CommandQueue = device
++                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
++                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
++                    ..Default::default()
++                })
++                .ok()?;
++            Some((device, info, direct_queue, turn))
++        }
++    }
++
++    fn drain_debug_errors(info: Option<&ID3D12InfoQueue>) -> Vec<String> {
++        let Some(info) = info else { return Vec::new() };
++        let mut errs = Vec::new();
++        unsafe {
++            let count = info.GetNumStoredMessages();
++            for i in 0..count {
++                let mut len = 0usize;
++                if info.GetMessage(i, None, &mut len).is_ok() && len > 0 {
++                    let mut buf = vec![0u8; len];
++                    let ptr = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
++                    if info.GetMessage(i, Some(ptr), &mut len).is_ok() {
++                        let msg = &*ptr;
++                        if matches!(msg.Severity, D3D12_MESSAGE_SEVERITY_CORRUPTION | D3D12_MESSAGE_SEVERITY_ERROR) {
++                            let s = std::slice::from_raw_parts(msg.pDescription, msg.DescriptionByteLength);
++                            errs.push(String::from_utf8_lossy(s).trim_end_matches('\0').to_owned());
++                        }
++                    }
++                }
++            }
++            info.ClearStoredMessages();
++        }
++        errs
++    }
++
++    #[test]
++    fn warp_debug_layer_ping_pong_compute_to_direct() {
++        let Some((device, info, direct_queue, _turn)) = warp_debug_device() else {
++            return;
++        };
++        let _ = drain_debug_errors(info.as_ref());
++        let engine = AsyncMeshEngine::new(&device, false).expect("async engine on WARP");
++        let d_alloc = engine.allocator(&device, D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
++        let c_alloc = engine.allocator(&device, D3D12_COMMAND_LIST_TYPE_COMPUTE).unwrap();
++
++        const CS_SRC: &str = r#"
++            #define RS "UAV(u0), RootConstants(num32BitConstants=1, b0)"
++            RWByteAddressBuffer dst : register(u0);
++            cbuffer Arg : register(b0) { uint val; };
++            [RootSignature(RS)]
++            [numthreads(1, 1, 1)]
++            void main() { dst.Store(0, val); }
++        "#;
++        let bytecode = crate::host::compile(CS_SRC, windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
++        let (root_sig, pso) = unsafe {
++            let root_sig: ID3D12RootSignature = device.CreateRootSignature(0, &bytecode).unwrap();
++            let pso: ID3D12PipelineState = device
++                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
++                    pRootSignature: std::mem::transmute_copy(&root_sig),
++                    CS: D3D12_SHADER_BYTECODE {
++                        pShaderBytecode: bytecode.as_ptr().cast(),
++                        BytecodeLength: bytecode.len(),
++                    },
++                    ..Default::default()
++                })
++                .unwrap();
++            (root_sig, pso)
++        };
++
++        let make_default_uav = || -> ID3D12Resource {
++            unsafe {
++                let mut r: Option<ID3D12Resource> = None;
++                device
++                    .CreateCommittedResource(
++                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
++                        D3D12_HEAP_FLAG_NONE,
++                        &D3D12_RESOURCE_DESC {
++                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++                            Width: 256,
++                            Height: 1,
++                            DepthOrArraySize: 1,
++                            MipLevels: 1,
++                            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++                            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
++                            ..Default::default()
++                        },
++                        D3D12_RESOURCE_STATE_COMMON,
++                        None,
++                        &mut r,
++                    )
++                    .unwrap();
++                r.unwrap()
++            }
++        };
++
++        let data_pair = [make_default_uav(), make_default_uav()];
++        let out_readback: ID3D12Resource = unsafe {
++            let mut r: Option<ID3D12Resource> = None;
++            device
++                .CreateCommittedResource(
++                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
++                    D3D12_HEAP_FLAG_NONE,
++                    &D3D12_RESOURCE_DESC {
++                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++                        Width: 256,
++                        Height: 1,
++                        DepthOrArraySize: 1,
++                        MipLevels: 1,
++                        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++                        ..Default::default()
++                    },
++                    D3D12_RESOURCE_STATE_COPY_DEST,
++                    None,
++                    &mut r,
++                )
++                .unwrap();
++            r.unwrap()
++        };
++
++        let mut steps = Vec::new();
++        let mut _keep = Vec::new();
++        let mut prev_c_tok: Option<u32> = None;
++        let mut pair_in_copy_src = [false, false];
++
++        // Simulate 4 ping-pong chunks alternating Pair 0 and Pair 1:
++        // DIRECT pre-prep -> COMPUTE writes 42+i -> DIRECT copies to readback at i*4.
++        for i in 0..4u32 {
++            let p = (i % 2) as usize;
++            let d = engine.open_list(&device, D3D12_COMMAND_LIST_TYPE_DIRECT, &d_alloc).unwrap();
++            unsafe {
++                if pair_in_copy_src[p] {
++                    d.ResourceBarrier(&[crate::host::transition(
++                        &data_pair[p],
++                        D3D12_RESOURCE_STATE_COPY_SOURCE,
++                        D3D12_RESOURCE_STATE_COMMON,
++                    )]);
++                    pair_in_copy_src[p] = false;
++                }
++                d.Close().unwrap();
++                steps.push(SubStep::Direct(d.cast().unwrap()));
++            }
++            _keep.push(d);
++            steps.push(SubStep::DirectSignal(i));
++
++            let c = engine.open_list(&device, D3D12_COMMAND_LIST_TYPE_COMPUTE, &c_alloc).unwrap();
++            unsafe {
++                c.ResourceBarrier(&[crate::host::transition(
++                    &data_pair[p],
++                    D3D12_RESOURCE_STATE_COMMON,
++                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                )]);
++                c.SetComputeRootSignature(&root_sig);
++                c.SetPipelineState(&pso);
++                let val = 42u32 + i;
++                c.SetComputeRoot32BitConstants(1, 1, (&raw const val).cast(), 0);
++                c.SetComputeRootUnorderedAccessView(0, data_pair[p].GetGPUVirtualAddress());
++                c.Dispatch(1, 1, 1);
++                c.ResourceBarrier(&[crate::host::transition(
++                    &data_pair[p],
++                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                    D3D12_RESOURCE_STATE_COMMON,
++                )]);
++                c.Close().unwrap();
++            }
++            steps.push(SubStep::ComputeWaitDirect(i));
++            steps.push(SubStep::Compute(c.cast().unwrap()));
++            steps.push(SubStep::ComputeSignal(i));
++            _keep.push(c);
++
++            if let Some(prev_c) = prev_c_tok {
++                let prev_i = i - 1;
++                let prev_p = (prev_i % 2) as usize;
++                let dr = engine.open_list(&device, D3D12_COMMAND_LIST_TYPE_DIRECT, &d_alloc).unwrap();
++                unsafe {
++                    dr.CopyBufferRegion(&out_readback, u64::from(prev_i) * 4, &data_pair[prev_p], 0, 4);
++                    dr.Close().unwrap();
++                }
++                steps.push(SubStep::DirectWaitCompute(prev_c));
++                steps.push(SubStep::Direct(dr.cast().unwrap()));
++                _keep.push(dr);
++                pair_in_copy_src[prev_p] = true;
++            }
++            prev_c_tok = Some(i);
++        }
++        if let Some(last_c) = prev_c_tok {
++            let last_i = 3u32;
++            let last_p = (last_i % 2) as usize;
++            let dr = engine.open_list(&device, D3D12_COMMAND_LIST_TYPE_DIRECT, &d_alloc).unwrap();
++            unsafe {
++                dr.CopyBufferRegion(&out_readback, u64::from(last_i) * 4, &data_pair[last_p], 0, 4);
++                dr.Close().unwrap();
++            }
++            steps.push(SubStep::DirectWaitCompute(last_c));
++            steps.push(SubStep::Direct(dr.cast().unwrap()));
++            _keep.push(dr);
++        }
++
++        engine.dispatch(&direct_queue, &[&steps]).unwrap();
++        unsafe {
++            let done_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
++            let ev = CreateEventW(None, false, false, None).unwrap();
++            direct_queue.Signal(&done_fence, 1).unwrap();
++            done_fence.SetEventOnCompletion(1, ev).unwrap();
++            assert_eq!(WaitForSingleObject(ev, 5000), WAIT_OBJECT_0);
++            let _ = CloseHandle(ev);
++
++            let mut ptr = std::ptr::null_mut();
++            let range = D3D12_RANGE { Begin: 0, End: 16 };
++            out_readback.Map(0, Some(&range), Some(&mut ptr)).unwrap();
++            let got = std::slice::from_raw_parts(ptr.cast::<u32>(), 4).to_vec();
++            out_readback.Unmap(0, None);
++            assert_eq!(got, vec![42, 43, 44, 45]);
++        }
++        let errs = drain_debug_errors(info.as_ref());
++        assert!(errs.is_empty(), "D3D12 Debug Layer errors in ping-pong test: {errs:#?}");
++    }
++
++    #[test]
++    fn warp_debug_layer_compute_reads_direct_shader_resource_texture() {
++        let Some((device, info, direct_queue, _turn)) = warp_debug_device() else {
++            return;
++        };
++        let _ = drain_debug_errors(info.as_ref());
++        let engine = AsyncMeshEngine::new(&device, false).expect("async engine on WARP");
++        let d_alloc = engine.allocator(&device, D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
++        let c_alloc = engine.allocator(&device, D3D12_COMMAND_LIST_TYPE_COMPUTE).unwrap();
++
++        const TEX_CS: &str = r#"
++            #define RS "DescriptorTable(SRV(t0)), UAV(u0)"
++            Texture2D<float4> tex : register(t0);
++            RWByteAddressBuffer dst : register(u0);
++            [RootSignature(RS)]
++            [numthreads(1, 1, 1)]
++            void main() {
++                float4 c = tex.Load(int3(0, 0, 0));
++                dst.Store(0, asuint(c.x));
++            }
++        "#;
++        let bytecode = crate::host::compile(TEX_CS, windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
++        unsafe {
++            let root_sig: ID3D12RootSignature = device.CreateRootSignature(0, &bytecode).unwrap();
++            let pso: ID3D12PipelineState = device
++                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
++                    pRootSignature: std::mem::transmute_copy(&root_sig),
++                    CS: D3D12_SHADER_BYTECODE {
++                        pShaderBytecode: bytecode.as_ptr().cast(),
++                        BytecodeLength: bytecode.len(),
++                    },
++                    ..Default::default()
++                })
++                .unwrap();
++
++            let mut tex: Option<ID3D12Resource> = None;
++            device
++                .CreateCommittedResource(
++                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
++                    D3D12_HEAP_FLAG_NONE,
++                    &D3D12_RESOURCE_DESC {
++                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++                        Width: 4,
++                        Height: 4,
++                        DepthOrArraySize: 1,
++                        MipLevels: 1,
++                        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32A32_FLOAT,
++                        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
++                        ..Default::default()
++                    },
++                    D3D12_RESOURCE_STATE_COPY_DEST,
++                    None,
++                    &mut tex,
++                )
++                .unwrap();
++            let tex = tex.unwrap();
++
++            let mut dst: Option<ID3D12Resource> = None;
++            device
++                .CreateCommittedResource(
++                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
++                    D3D12_HEAP_FLAG_NONE,
++                    &D3D12_RESOURCE_DESC {
++                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++                        Width: 64,
++                        Height: 1,
++                        DepthOrArraySize: 1,
++                        MipLevels: 1,
++                        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++                        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
++                        ..Default::default()
++                    },
++                    D3D12_RESOURCE_STATE_COMMON,
++                    None,
++                    &mut dst,
++                )
++                .unwrap();
++            let dst = dst.unwrap();
++
++            let heap: ID3D12DescriptorHeap = device
++                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
++                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
++                    NumDescriptors: 1,
++                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
++                    ..Default::default()
++                })
++                .unwrap();
++            device.CreateShaderResourceView(&tex, None, heap.GetCPUDescriptorHandleForHeapStart());
++
++            // Transition texture on DIRECT to ALL_SHADER_RESOURCE (`NPSR | PSR = 0xC0`),
++            // matching `ensure_state(..., SHADER_RESOURCE)`.
++            let d = engine.open_list(&device, D3D12_COMMAND_LIST_TYPE_DIRECT, &d_alloc).unwrap();
++            d.ResourceBarrier(&[crate::host::transition(
++                &tex,
++                D3D12_RESOURCE_STATE_COPY_DEST,
++                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
++            )]);
++            d.Close().unwrap();
++
++            let c = engine.open_list(&device, D3D12_COMMAND_LIST_TYPE_COMPUTE, &c_alloc).unwrap();
++            c.SetDescriptorHeaps(&[Some(heap.clone())]);
++            c.SetComputeRootSignature(&root_sig);
++            c.SetPipelineState(&pso);
++            c.SetComputeRootDescriptorTable(0, heap.GetGPUDescriptorHandleForHeapStart());
++            c.SetComputeRootUnorderedAccessView(1, dst.GetGPUVirtualAddress());
++            c.Dispatch(1, 1, 1);
++            c.Close().unwrap();
++
++            let steps = [
++                SubStep::Direct(d.cast().unwrap()),
++                SubStep::DirectSignal(0),
++                SubStep::ComputeWaitDirect(0),
++                SubStep::Compute(c.cast().unwrap()),
++            ];
++            engine.dispatch(&direct_queue, &[&steps]).unwrap();
++
++            let done_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
++            let ev = CreateEventW(None, false, false, None).unwrap();
++            engine.compute_queue.Signal(&done_fence, 1).unwrap();
++            done_fence.SetEventOnCompletion(1, ev).unwrap();
++            assert_eq!(WaitForSingleObject(ev, 5000), WAIT_OBJECT_0);
++            let _ = CloseHandle(ev);
++
++            let errs = drain_debug_errors(info.as_ref());
++            assert!(
++                errs.is_empty(),
++                "D3D12 Debug Layer reported errors when COMPUTE queue reads 0xC0 texture: {errs:#?}"
++            );
++        }
++    }
++
++    /// Two host lists of one submission: each numbers its tokens from zero, so
++    /// they go to `dispatch` as two plans, and each plan's waits resolve to its
++    /// own signals. Lists share one allocator per queue type, as a plan's do.
++    #[test]
++    fn warp_two_plans_with_equal_tokens_stay_apart() {
++        let Some((device, info, direct_queue, _turn)) = warp_debug_device() else {
++            return;
++        };
++        let _ = drain_debug_errors(info.as_ref());
++        let engine = AsyncMeshEngine::new(&device, false).expect("async engine on WARP");
++        let d_alloc = engine.allocator(&device, D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
++        let c_alloc = engine.allocator(&device, D3D12_COMMAND_LIST_TYPE_COMPUTE).unwrap();
++        let waits_before = UNRESOLVED_WAITS.load(Relaxed);
++
++        const CS_SRC: &str = r#"
++            #define RS "UAV(u0), RootConstants(num32BitConstants=1, b0)"
++            RWByteAddressBuffer dst : register(u0);
++            cbuffer Arg : register(b0) { uint val; };
++            [RootSignature(RS)]
++            [numthreads(1, 1, 1)]
++            void main() { dst.Store(0, val); }
++        "#;
++        let bytecode = crate::host::compile(CS_SRC, windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
++        unsafe {
++            let root_sig: ID3D12RootSignature = device.CreateRootSignature(0, &bytecode).unwrap();
++            let pso: ID3D12PipelineState = device
++                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
++                    pRootSignature: std::mem::transmute_copy(&root_sig),
++                    CS: D3D12_SHADER_BYTECODE {
++                        pShaderBytecode: bytecode.as_ptr().cast(),
++                        BytecodeLength: bytecode.len(),
++                    },
++                    ..Default::default()
++                })
++                .unwrap();
++            let buffer = |heap: D3D12_HEAP_TYPE, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| -> ID3D12Resource {
++                let mut r: Option<ID3D12Resource> = None;
++                device
++                    .CreateCommittedResource(
++                        &D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() },
++                        D3D12_HEAP_FLAG_NONE,
++                        &D3D12_RESOURCE_DESC {
++                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++                            Width: 256,
++                            Height: 1,
++                            DepthOrArraySize: 1,
++                            MipLevels: 1,
++                            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++                            Flags: flags,
++                            ..Default::default()
++                        },
++                        state,
++                        None,
++                        &mut r,
++                    )
++                    .unwrap();
++                r.unwrap()
++            };
++            let data = [
++                buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
++                buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON),
++            ];
++            let back = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
++
++            // One plan per host list, each with its own `tok = 0` chunk:
++            // DIRECT signal -> COMPUTE writes -> DIRECT copies out.
++            let plan_of = |i: usize, val: u32| -> Vec<SubStep> {
++                let mut steps = Vec::new();
++                let c = engine.open_list(&device, D3D12_COMMAND_LIST_TYPE_COMPUTE, &c_alloc).unwrap();
++                c.ResourceBarrier(&[crate::host::transition(
++                    &data[i],
++                    D3D12_RESOURCE_STATE_COMMON,
++                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                )]);
++                c.SetComputeRootSignature(&root_sig);
++                c.SetPipelineState(&pso);
++                c.SetComputeRoot32BitConstants(1, 1, (&raw const val).cast(), 0);
++                c.SetComputeRootUnorderedAccessView(0, data[i].GetGPUVirtualAddress());
++                c.Dispatch(1, 1, 1);
++                c.ResourceBarrier(&[crate::host::transition(
++                    &data[i],
++                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                    D3D12_RESOURCE_STATE_COMMON,
++                )]);
++                c.Close().unwrap();
++                let d = engine.open_list(&device, D3D12_COMMAND_LIST_TYPE_DIRECT, &d_alloc).unwrap();
++                d.CopyBufferRegion(&back, (i * 4) as u64, &data[i], 0, 4);
++                d.Close().unwrap();
++                steps.push(SubStep::DirectSignal(0));
++                steps.push(SubStep::ComputeWaitDirect(0));
++                steps.push(SubStep::Compute(c.cast().unwrap()));
++                steps.push(SubStep::ComputeSignal(0));
++                steps.push(SubStep::DirectWaitCompute(0));
++                steps.push(SubStep::Direct(d.cast().unwrap()));
++                steps
++            };
++            let (a, b) = (plan_of(0, 7), plan_of(1, 9));
++            engine.dispatch(&direct_queue, &[&a, &b]).unwrap();
++
++            let done_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
++            let ev = CreateEventW(None, false, false, None).unwrap();
++            direct_queue.Signal(&done_fence, 1).unwrap();
++            done_fence.SetEventOnCompletion(1, ev).unwrap();
++            assert_eq!(WaitForSingleObject(ev, 5000), WAIT_OBJECT_0);
++            let _ = CloseHandle(ev);
++
++            let mut ptr = std::ptr::null_mut();
++            let range = D3D12_RANGE { Begin: 0, End: 8 };
++            back.Map(0, Some(&range), Some(&mut ptr)).unwrap();
++            let got = std::slice::from_raw_parts(ptr.cast::<u32>(), 2).to_vec();
++            back.Unmap(0, None);
++            assert_eq!(got, vec![7, 9]);
++        }
++        assert_eq!(UNRESOLVED_WAITS.load(Relaxed), waits_before, "a wait named no signal of its plan");
++        let errs = drain_debug_errors(info.as_ref());
++        assert!(errs.is_empty(), "D3D12 Debug Layer errors with two plans: {errs:#?}");
++        eprintln!("two plans with equal tokens: ran on WARP");
++    }
++}
+diff --git a/crates/victory-gpu/src/host/rec.rs b/crates/victory-gpu/src/host/rec.rs
+index 5efbf53..8bf9dd1 100644
+--- a/crates/victory-gpu/src/host/rec.rs
++++ b/crates/victory-gpu/src/host/rec.rs
+@@ -16,6 +16,7 @@
+ //! with the ring on (B1), a parked list has none and is *dormant*, and its
+ //! first use takes one and opens the list.
+ 
++use std::cell::UnsafeCell;
+ use std::sync::Mutex;
+ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
+ 
+@@ -47,11 +48,16 @@ unsafe impl Send for Held {}
+ pub(crate) static STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+ 
+ pub(crate) struct Rec {
+-    list: ID3D12GraphicsCommandList,
++    list: UnsafeCell<ID3D12GraphicsCommandList>,
+     any: AtomicBool,
+     held: Mutex<Held>,
+     /// The allocator the list records into; none while dormant.
+     lease: Mutex<Option<Lease>>,
++    /// Original `(list, lease)` parked while async direct splits temporarily
++    /// install pooled segments; restored on [`Rec::restore_original`].
++    swapped_out: Mutex<Option<(ID3D12GraphicsCommandList, Option<Lease>)>>,
++    /// Allocator backing the currently active swapped-in direct segment.
++    pooled_alloc: Mutex<Option<ID3D12CommandAllocator>>,
+     /// [`DORMANT`], [`OPEN`] or [`CLOSED`].
+     state: AtomicU8,
+     /// Uses since the list was last opened: what its allocator holds
+@@ -66,9 +72,13 @@ pub(crate) struct Rec {
+     work: AtomicBool,
+     /// The list as `ID3D12GraphicsCommandList7`, asked once
+     /// ([`Rec::enhanced`]).
+-    list7: std::sync::OnceLock<Option<ID3D12GraphicsCommandList7>>,
++    list7: UnsafeCell<Option<Option<ID3D12GraphicsCommandList7>>>,
+ }
+ 
++// SAFETY: A host list is recorded on one title thread before submission, and
++// `restore_original` runs only once GPU work is idle or before reset.
++unsafe impl Sync for Rec {}
++
+ /// Closed, with no allocator (parked with the ring on): what the D3D12 list
+ /// holds is stale and must not run; its next use opens it.
+ const DORMANT: u8 = 0;
+@@ -83,18 +93,26 @@ impl Rec {
+     pub(crate) fn new(list: ID3D12GraphicsCommandList, lease: Lease) -> Self {
+         allocators::LISTS[OPEN as usize].fetch_add(1, Relaxed);
+         Self {
+-            list,
++            list: UnsafeCell::new(list),
+             any: AtomicBool::new(false),
+             held: Mutex::new(Held(Vec::new())),
+             lease: Mutex::new(Some(lease)),
++            swapped_out: Mutex::new(None),
++            pooled_alloc: Mutex::new(None),
+             state: AtomicU8::new(OPEN),
+             uses: AtomicU32::new(0),
+             hint: AtomicU8::new(Class::Small as u8),
+             work: AtomicBool::new(true),
+-            list7: std::sync::OnceLock::new(),
++            list7: UnsafeCell::new(None),
+         }
+     }
+ 
++    fn raw(&self) -> &ID3D12GraphicsCommandList {
++        // SAFETY: only swapped by `swap_segment` (no active `&ID3D12GraphicsCommandList`
++        // survives across a split) and `restore_original` (when list is idle).
++        unsafe { &*self.list.get() }
++    }
++
+     /// A barrier of `site` ([`crate::ebarrier::site`]) is about to be
+     /// recorded here (by [`Rec::barriers`] or [`Rec::enhanced`], which do not
+     /// count as work): counted, and dead if no other command was recorded
+@@ -114,7 +132,10 @@ impl Rec {
+         if self.any.load(Relaxed) {
+             self.flush();
+         }
+-        self.list7.get_or_init(|| windows::core::Interface::cast(&self.list).ok()).as_ref()
++        // SAFETY: recording thread only; cleared when `swap_segment` / `restore_original` replaces the list.
++        unsafe { &mut *self.list7.get() }
++            .get_or_insert_with(|| windows::core::Interface::cast(self.raw()).ok())
++            .as_ref()
+     }
+ 
+     fn set_state(&self, to: u8) {
+@@ -149,7 +170,7 @@ impl Rec {
+         };
+         // SAFETY: a closed list; an allocator no open list records into and
+         // nothing it recorded is executing from (`allocators::give_back`).
+-        if let Err(e) = unsafe { self.list.Reset(&taken.allocator, None) } {
++        if let Err(e) = unsafe { self.raw().Reset(&taken.allocator, None) } {
+             super::fail(format_args!("a host command list did not open ({e})"));
+         }
+         *lease = Some(taken);
+@@ -191,7 +212,7 @@ impl Rec {
+         // SAFETY: the caller's.
+         unsafe {
+             held.allocator.Reset()?;
+-            self.list.Reset(&held.allocator, None)?;
++            self.raw().Reset(&held.allocator, None)?;
+         }
+         self.uses.store(0, Relaxed);
+         self.set_state(OPEN);
+@@ -215,7 +236,7 @@ impl Rec {
+             self.held.lock().unwrap_or_else(|e| e.into_inner()).0.clear();
+             self.any.store(false, Relaxed);
+             // SAFETY: an open list.
+-            let _ = unsafe { self.list.Close() };
++            let _ = unsafe { self.raw().Close() };
+         }
+         if let Some(held) = lease.take() {
+             // SAFETY: the caller's.
+@@ -225,18 +246,87 @@ impl Rec {
+         Ok(())
+     }
+ 
++    /// Closes the current segment, swaps in `next`, and returns the closed
++    /// segment command list plus the previous pooled segment (if already split
++    /// earlier in this recording).
++    pub(crate) fn swap_segment(
++        &self,
++        next: super::async_mesh::PooledList,
++    ) -> windows::core::Result<(ID3D12CommandList, Option<super::async_mesh::PooledList>)> {
++        if self.dormant() {
++            self.wake();
++        }
++        if self.any.load(Relaxed) {
++            self.flush();
++        }
++        // SAFETY: open list on the recording thread, about to be closed and swapped.
++        unsafe { self.raw().Close()? };
++        self.set_state(CLOSED);
++        let closed: ID3D12CommandList = windows::core::Interface::cast(self.raw())?;
++
++        // `next` comes closed, onto an allocator the closed segment may share:
++        // reset only now that no list of the allocator is open.
++        // SAFETY: a closed list; its allocator has no other list open.
++        if let Err(e) = unsafe { next.list.Reset(&next.allocator, None) } {
++            super::fail(format_args!("a pooled host command list did not reset ({e})"));
++        }
++
++        // SAFETY: no `&ID3D12GraphicsCommandList` reference spans across this call.
++        let prev_list = unsafe { std::ptr::replace(self.list.get(), next.list) };
++        unsafe { *self.list7.get() = None };
++
++        let mut swapped = self.swapped_out.lock().unwrap_or_else(|e| e.into_inner());
++        let prev_pooled = if swapped.is_none() {
++            let orig_lease = self.lease.lock().unwrap_or_else(|e| e.into_inner()).take();
++            *swapped = Some((prev_list, orig_lease));
++            None
++        } else {
++            self.pooled_alloc
++                .lock()
++                .unwrap_or_else(|e| e.into_inner())
++                .take()
++                .map(|allocator| super::async_mesh::PooledList { allocator, list: prev_list })
++        };
++        *self.pooled_alloc.lock().unwrap_or_else(|e| e.into_inner()) = Some(next.allocator);
++        self.uses.store(0, Relaxed);
++        self.work.store(true, Relaxed);
++        self.any.store(false, Relaxed);
++        self.set_state(OPEN);
++        Ok((closed, prev_pooled))
++    }
++
++    /// Restores the permanent host list & lease after async splits have
++    /// finished executing on the GPU, returning the last pooled segment.
++    pub(crate) fn restore_original(&self) -> Option<super::async_mesh::PooledList> {
++        let (orig_list, orig_lease) = self.swapped_out.lock().unwrap_or_else(|e| e.into_inner()).take()?;
++        self.held.lock().unwrap_or_else(|e| e.into_inner()).0.clear();
++        self.any.store(false, Relaxed);
++        // SAFETY: list is idle (post-landing or reset).
++        let active_list = unsafe { std::ptr::replace(self.list.get(), orig_list) };
++        unsafe { *self.list7.get() = None };
++        let active_alloc = self.pooled_alloc.lock().unwrap_or_else(|e| e.into_inner()).take();
++        if self.state.load(Relaxed) == OPEN {
++            // Abandoned while recording: closed, as the pool keeps closed lists.
++            // SAFETY: an open list, idle.
++            let _ = unsafe { active_list.Close() };
++        }
++        *self.lease.lock().unwrap_or_else(|e| e.into_inner()) = orig_lease;
++        self.set_state(CLOSED);
++        active_alloc.map(|allocator| super::async_mesh::PooledList { allocator, list: active_list })
++    }
++
+     /// The list to give a queue: a dormant one is opened and closed empty
+     /// first (what it held before is stale).
+     pub(crate) fn runnable(&self) -> Option<ID3D12CommandList> {
+         if self.dormant() {
+             self.wake();
+             // SAFETY: the list just opened.
+-            if let Err(e) = unsafe { self.list.Close() } {
++            if let Err(e) = unsafe { self.raw().Close() } {
+                 super::fail(format_args!("an empty host command list did not close ({e})"));
+             }
+             self.set_state(CLOSED);
+         }
+-        windows::core::Interface::cast(&self.list).ok()
++        windows::core::Interface::cast(self.raw()).ok()
+     }
+ 
+     /// Records `barriers` now, or holds them for the next use of the list.
+@@ -256,7 +346,7 @@ impl Rec {
+                 self.flush();
+             }
+             // SAFETY: the caller's.
+-            unsafe { self.list.ResourceBarrier(barriers) };
++            unsafe { self.raw().ResourceBarrier(barriers) };
+             return;
+         }
+         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+@@ -269,7 +359,7 @@ impl Rec {
+                 held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+             }
+             // SAFETY: as in `flush`.
+-            unsafe { self.list.ResourceBarrier(&held.0) };
++            unsafe { self.raw().ResourceBarrier(&held.0) };
+             held.0.clear();
+             STATS[1].fetch_add(1, Relaxed);
+         }
+@@ -289,7 +379,7 @@ impl Rec {
+         }
+         // SAFETY: the barriers were asked for on this open list, in order;
+         // their resources are alive (`Held`).
+-        unsafe { self.list.ResourceBarrier(&held.0) };
++        unsafe { self.raw().ResourceBarrier(&held.0) };
+         held.0.clear();
+         STATS[1].fetch_add(1, Relaxed);
+     }
+@@ -325,7 +415,7 @@ impl std::ops::Deref for Rec {
+         if !self.work.load(Relaxed) {
+             self.work.store(true, Relaxed);
+         }
+-        &self.list
++        self.raw()
+     }
+ }
+ 
+diff --git a/crates/victory-gpu/src/mesh_scratch.rs b/crates/victory-gpu/src/mesh_scratch.rs
+index 44ab851..bdb3094 100644
+--- a/crates/victory-gpu/src/mesh_scratch.rs
++++ b/crates/victory-gpu/src/mesh_scratch.rs
+@@ -112,6 +112,19 @@ impl MeshScratch {
+         out
+     }
+ 
++    /// Shared `data_slots` buffers previously touched by this list via
++    /// [`Self::alloc`] (`Data` pool), cleared so [`Self::ring_to_common`]
++    /// will not transition them again when `Async Compute` takes over.
++    pub(crate) fn take_shared_data_slots(&mut self) -> Vec<ID3D12Resource> {
++        let mut out = Vec::new();
++        for chunk in &mut self.pools[ScratchPool::Data as usize].chunks {
++            if chunk.shared && std::mem::take(&mut chunk.touched) {
++                out.push(chunk.buffer.clone());
++            }
++        }
++        out
++    }
++
+     /// Reuses already-transitioned chunks for subsequent draws on the same list.
+     pub(crate) fn recycle(&mut self) {
+         self.pools.iter_mut().for_each(Pool::recycle);
+diff --git a/crates/victory-gpu/src/vram/data_slots.rs b/crates/victory-gpu/src/vram/data_slots.rs
+index 3234b77..129004b 100644
+--- a/crates/victory-gpu/src/vram/data_slots.rs
++++ b/crates/victory-gpu/src/vram/data_slots.rs
+@@ -155,6 +155,15 @@ fn make(slot: usize) -> Option<ID3D12Resource> {
+     }
+ }
+ 
++/// The buffer for fixed slot index `slot` (`0..SLOTS`), created lazily once,
++/// used by Async Compute `S4 2d` (`host::async_mesh`) to pair slots cleanly.
++pub(crate) fn slot_resource(slot: usize) -> Option<ID3D12Resource> {
++    if !on() {
++        return None;
++    }
++    BUFFERS.get(slot)?.get_or_init(|| make(slot)).clone()
++}
++
+ /// For the memory line: chunks given, requests too big for a buffer, and
+ /// requests of lists that held every buffer, since the start.
+ pub(crate) fn stats() -> (u64, u64, u64) {
+diff --git a/crates/victory-gpu/src/vram/mod.rs b/crates/victory-gpu/src/vram/mod.rs
+index 8834732..69d6025 100644
+--- a/crates/victory-gpu/src/vram/mod.rs
++++ b/crates/victory-gpu/src/vram/mod.rs
+@@ -313,6 +313,8 @@ fn report_process(now_ms: u64) {
+     crate::bindcache::report();
+     #[cfg(windows)]
+     crate::async_probe::report();
++    #[cfg(windows)]
++    crate::host::async_mesh::report();
+ }
+ 
+ /// The pools of blocks of textures (the card's memory) and of their staging

@@ -1,0 +1,1827 @@
+diff --git a/crates/victory-gpu/src/draw.rs b/crates/victory-gpu/src/draw.rs
+index 1103178..92e2cae 100644
+--- a/crates/victory-gpu/src/draw.rs
++++ b/crates/victory-gpu/src/draw.rs
+@@ -3571,9 +3571,7 @@ impl State {
+         let regions = crate::mesh_indirect::regions(&f.layout);
+         let draws = (u64::from(records) * u64::from(COMPUTE_STRIDE)).next_multiple_of(256);
+         let commands_len = draws + u64::from(records) * u64::from(draw_stride(f.expanded));
+-        let (Ok(draws32), Ok(index_bytes)) =
+-            (u32::try_from(draws), u32::try_from(regions.index_bytes))
+-        else {
++        let Ok(draws32) = u32::try_from(draws) else {
+             once!(
+                 records,
+                 "an indirect mesh dispatch too large for the fallback"
+@@ -3606,6 +3604,8 @@ impl State {
+             f.expanded,
+             base,
+             draws32,
++            // Its own buffer: the stretches start after the header.
++            true,
+         );
+         let read =
+             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_INDEX_BUFFER;
+@@ -3631,7 +3631,7 @@ impl State {
+         mesh_stage(list, "convert");
+         phase!(
+             "mf: convert pass",
+-            crate::mesh_indirect::record(l, convert, &plan, args, count, commands_gpu, list.budget())
++            crate::mesh_indirect::record(l, convert, &plan, args, count, commands_gpu, list.budget(), base)
+         );
+         mesh_stage(list, "argbarrier");
+         // SAFETY: an open list and a live buffer.
+@@ -3669,7 +3669,7 @@ impl State {
+                 // words writable by shaders (as the argument pass's).
+                 unsafe {
+                     l.ResourceBarrier(&[uav_barrier(data_buffer)]);
+-                    crate::mesh_indirect::record_live(l, live, &plan, args, count, base + regions.indices, notes);
++                    crate::mesh_indirect::record_live(l, live, &plan, args, count, base, notes);
+                 }
+                 self.host_pipeline = 0;
+                 self.host_roots[1] = 0;
+@@ -3685,23 +3685,12 @@ impl State {
+                 list.ran_indirect(p.pso.as_raw() as usize, &p.name, 10, records, &self.user);
+                 // SAFETY: an open list with the draw bound.
+                 unsafe {
+-                    // t0 changes per command (the draw signature sets it);
+-                    // t1 and t2 are the regions'.
+-                    for (param, at) in f
+-                        .inputs
+-                        .into_iter()
+-                        .zip([0, regions.indices, regions.prims])
+-                        .skip(1)
+-                    {
+-                        l.SetGraphicsRootShaderResourceView(param, base + at);
+-                    }
++                    // t0-t2 change per command (the draw signature sets
++                    // them: each record's stretch); indexed draws start at
++                    // their record's first index in the buffer's.
+                     l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4)); // triangle list
+                     if !f.expanded {
+-                        l.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
+-                            BufferLocation: base + regions.indices,
+-                            SizeInBytes: index_bytes,
+-                            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+-                        }));
++                        l.IASetIndexBuffer(Some(&crate::mesh_indirect::index_view(base, &regions)));
+                     }
+                     #[cfg(feature = "diagnostics")]
+                     list.note_op(|| self.op_text(format!("indirect mesh {records} drawn"), false));
+diff --git a/crates/victory-gpu/src/list.rs b/crates/victory-gpu/src/list.rs
+index 61e9128..1ed4e10 100644
+--- a/crates/victory-gpu/src/list.rs
++++ b/crates/victory-gpu/src/list.rs
+@@ -29,7 +29,7 @@ macro_rules! timed {
+     };
+ }
+ 
+-const ALLOCATOR_IIDS: [Iid; 4] = [
++pub(crate) const ALLOCATOR_IIDS: [Iid; 4] = [
+     guid(
+         0x6102dee4,
+         0xaf59,
+@@ -45,7 +45,7 @@ const ALLOCATOR_IIDS: [Iid; 4] = [
+ /// all their slots): those whose ids are the same as on PC, the console's
+ /// own List5 and List6 (the title asks for List6), then the
+ /// device child's.
+-const LIST_IIDS: [Iid; 10] = [
++pub(crate) const LIST_IIDS: [Iid; 10] = [
+     guid(
+         0x7116d91c,
+         0xe7e4,
+@@ -413,8 +413,59 @@ fn cut(this: This, wait: ValueWait) {
+     }
+ }
+ 
++/// Splits the recording of list `this` here without a wait: the host list
++/// so far is closed and kept as a part of its own ([`Part`], with the waits
++/// that stood before it), then each of `extra` (closed by the caller) as a
++/// part without waits, in order; the title's calls record into a new host
++/// list from here on, with what the title set so far on it (as at a
++/// [`cut`]). A submission runs the parts in order where it would have run
++/// the list: with the lists around them in one submission of the card
++/// while no part waits ([`detach`], [`detach_parts`]). Used where the
++/// recording runs in another order than the title's calls (lists recorded
++/// beside the title's, run after what it recorded so far), and behind a
++/// value the title writes (`VICTORY_CUT_WRITES=1`). `extra` comes back,
++/// and nothing is split, without a new host list or a host list to split.
++#[cfg(windows)]
++pub(crate) fn part_here(
++    this: This,
++    extra: Vec<crate::host::HostList>,
++) -> Result<(), Vec<crate::host::HostList>> {
++    if this.is_null() {
++        return Err(extra);
++    }
++    // SAFETY: the title passes one of our lists; a list is recorded by one
++    // thread at a time and is not submitted while it records.
++    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
++    let Some(current) = list.host.as_ref() else {
++        return Err(extra);
++    };
++    let Some(fresh) = fresh_list() else {
++        return Err(extra);
++    };
++    current.close();
++    if let Some(done) = list.host.replace(fresh) {
++        // The part so far keeps its waits; nothing stands before the next
++        // ones but the parts before them.
++        let waits = std::mem::take(&mut list.gate);
++        list.earlier.push(Part { waits, host: done });
++    }
++    list.earlier.extend(extra.into_iter().map(|host| Part {
++        waits: Vec::new(),
++        host,
++    }));
++    if let Some(host) = list.host.as_ref() {
++        list.state
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .replay(host);
++    }
++    Ok(())
++}
++
+ /// Whether list `this` recorded a wait for a memory value (with waits cut
+-/// into lists).
++/// into lists): a submission then gives its queue the list part by part
++/// ([`detach_parts`]). A list split only where nothing waits
++/// ([`part_here`]) is not one: its parts run where the list would have.
+ #[cfg(windows)]
+ pub(crate) fn cut_list(this: This) -> bool {
+     if this.is_null() {
+@@ -423,7 +474,18 @@ pub(crate) fn cut_list(this: This) -> bool {
+     // SAFETY: one of our lists, closed and submitted: nothing records
+     // into it.
+     let list = unsafe { &*this.cast::<List>() };
+-    !list.earlier.is_empty() || !list.gate.is_empty()
++    !list.gate.is_empty() || list.earlier.iter().any(|p| !p.waits.is_empty())
++}
++
++/// Whether any of `lists` was split into parts ([`part_here`], [`cut`]):
++/// its title list's host list is only its last part, so a submission runs
++/// what [`detach`] takes, not the title lists' host lists.
++#[cfg(windows)]
++pub(crate) fn any_parts(lists: &[This]) -> bool {
++    lists.iter().any(|&this| {
++        // SAFETY: the title passes our lists, closed and submitted.
++        !this.is_null() && !unsafe { &*this.cast::<List>() }.earlier.is_empty()
++    })
+ }
+ 
+ /// What a queue is given for submitted lists that were cut at their waits:
+@@ -523,17 +585,23 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
+ 
+ /// Takes the host sides of submitted lists (each once, however often the
+ /// submission names it) and leaves each list a new, closed host list for
+-/// its next reset: what was taken, and which of them run in what order.
++/// its next reset: what was taken, and which of them run in what order. A
++/// list split into parts ([`part_here`]) gives them all, in order, its
++/// upload memory and draw state going with its last part.
++/// shortcut: the waits of a list's parts are not kept here (the paths that
++/// honour waits take such lists with [`detach_parts`]; logged once).
+ #[cfg(windows)]
+ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
+-    let mut taken: Vec<(This, Detached)> = Vec::new();
++    let mut taken: Vec<Detached> = Vec::new();
++    // Each list taken, and where its parts are in `taken`.
++    let mut seen: Vec<(This, std::ops::Range<usize>)> = Vec::new();
+     let mut order = Vec::new();
+     for &this in lists {
+         if this.is_null() {
+             continue;
+         }
+-        if let Some(i) = taken.iter().position(|(t, _)| *t == this) {
+-            order.push(i);
++        if let Some((_, at)) = seen.iter().find(|(t, _)| *t == this) {
++            order.extend(at.clone());
+             continue;
+         }
+         let Some(fresh) = fresh_list() else {
+@@ -542,30 +610,37 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
+         // A new host list is open; the title's next call on its list is a
+         // reset, which wants it closed.
+         fresh.close();
+-        let list = this.cast_mut().cast::<List>();
+         // SAFETY: one of our lists, closed and submitted: nothing records
+         // into it until the title resets it.
+-        let (host, uploads, state) = unsafe {
+-            let Some(host) = (*list).host.replace(fresh) else {
+-                continue;
+-            };
+-            let uploads =
+-                std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
+-            let state =
+-                std::mem::take(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()));
+-            (host, uploads, state)
++        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
++        let Some(host) = list.host.replace(fresh) else {
++            continue;
+         };
+-        order.push(taken.len());
+-        taken.push((
+-            this,
+-            Detached {
+-                host,
+-                _uploads: uploads,
+-                _state: state,
+-            },
+-        ));
++        let earlier = std::mem::take(&mut list.earlier);
++        let gate = std::mem::take(&mut list.gate);
++        if !gate.is_empty() || earlier.iter().any(|p| !p.waits.is_empty()) {
++            static ONCE: std::sync::Once = std::sync::Once::new();
++            ONCE.call_once(|| {
++                tracing::warn!("a list's waits for memory values are passed over: its parts run at once")
++            });
++        }
++        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
++        let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
++        let first = taken.len();
++        taken.extend(earlier.into_iter().map(|part| Detached {
++            host: part.host,
++            _uploads: Vec::new(),
++            _state: Default::default(),
++        }));
++        taken.push(Detached {
++            host,
++            _uploads: uploads,
++            _state: state,
++        });
++        order.extend(first..taken.len());
++        seen.push((this, first..taken.len()));
+     }
+-    (taken.into_iter().map(|(_, d)| d).collect(), order)
++    (taken, order)
+ }
+ 
+ pub(crate) extern "system" fn create_allocator(
+@@ -2305,28 +2380,9 @@ fn value_written(this: This, address: u64, value: u64) {
+         {
+             return;
+         }
+-        // SAFETY: the title passes one of our lists; a list is recorded by
+-        // one thread at a time and is not submitted while it records.
+-        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+-        let Some(current) = list.host.as_ref() else {
+-            return;
+-        };
+-        let Some(fresh) = fresh_list() else {
+-            return;
+-        };
+-        current.close();
+-        if let Some(done) = list.host.replace(fresh) {
+-            // The part so far keeps its waits; nothing stands before the
+-            // next one but this part itself.
+-            let waits = std::mem::take(&mut list.gate);
+-            list.earlier.push(Part { waits, host: done });
+-        }
+-        if let Some(host) = list.host.as_ref() {
+-            list.state
+-                .lock()
+-                .unwrap_or_else(|e| e.into_inner())
+-                .replay(host);
+-        }
++        // (Without a new host list the value is stored when the whole list
++        // has run, as without the switch.)
++        let _ = part_here(this, Vec::new());
+     }
+     #[cfg(not(windows))]
+     let _ = (this, address, value);
+diff --git a/crates/victory-gpu/src/mesh_indirect.rs b/crates/victory-gpu/src/mesh_indirect.rs
+index ff26d16..42862b6 100644
+--- a/crates/victory-gpu/src/mesh_indirect.rs
++++ b/crates/victory-gpu/src/mesh_indirect.rs
+@@ -9,11 +9,14 @@
+ //!   per-primitive outputs, an unindexed draw of three vertices per
+ //!   primitive).
+ //!
+-//! Records follow each other in the buffer, so `t1` (indices) and `t2`
+-//! (per-primitive records) stay bound at the start of their regions: a
+-//! record's draw starts at its first index (`StartIndexLocation`) or its
+-//! first primitive's first vertex (`StartVertexLocation`, which
+-//! `SV_VertexID` includes).
++//! Each record's output is one stretch of the buffer, its vertices, then
++//! its indices, then its per-primitive records (`V|I|P`), and its draw
++//! command names all three (`t0`-`t2`), so every draw starts at 0, but an
++//! indexed one: it reads the index buffer bound at the start of the
++//! records' output ([`index_view`]) from its record's first index. Where the stretches start is a counter in the
++//! buffer's header ([`HEADER`]), on the GPU: a pass starts at 0 (`reset`)
++//! or where the pass before it in the same buffer ended, so passes can
++//! share a buffer without knowing each other's group counts.
+ //!
+ //! The pass is HLSL compiled by the system's compiler, like the argument
+ //! clamp ([`crate::indirect`]).
+@@ -52,26 +55,46 @@ pub(crate) fn bytes() -> u64 {
+ /// Bytes per compute command: three root UAV addresses, a dispatch, and
+ /// padding to keep addresses 8-byte aligned.
+ pub(crate) const COMPUTE_STRIDE: u32 = 40;
+-/// Bytes per draw command: a root SRV address and an indexed draw (padded)
+-/// or an unindexed one.
++/// Bytes per draw command: the root SRV addresses of `t0`-`t2`, then an
++/// unindexed draw or an indexed one (padded). Indexed draws read the index
++/// buffer bound once at the start of the records' output ([`index_view`]):
++/// an index buffer view in the command costs the card about 0.4 us a draw
++/// (`tests::bench`), root views next to nothing.
+ pub(crate) const fn draw_stride(expanded: bool) -> u32 {
+-    if expanded { 24 } else { 32 }
++    if expanded { 40 } else { 48 }
+ }
+ 
++/// The index buffer the indexed draws of a buffer at `data` read (each from
++/// its record's first index): the records' output after the header.
++pub(crate) fn index_view(data: u64, regions: &Regions) -> D3D12_INDEX_BUFFER_VIEW {
++    D3D12_INDEX_BUFFER_VIEW {
++        BufferLocation: data + HEADER,
++        SizeInBytes: regions.limit as u32,
++        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
++    }
++}
++/// Bytes at the start of an output buffer before its records' output: the
++/// counter of the bytes passes used after it (word 0) and where the last
++/// pass started (word 1).
++pub(crate) const HEADER: u64 = 256;
++
+ const SOURCE: &str = r#"
+-#define RS "RootConstants(num32BitConstants=16, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
++#define RS "RootConstants(num32BitConstants=16, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)"
+ cbuffer Plan : register(b0) {
+-    uint records; uint stride; uint counted; uint capacity;
++    uint records; uint stride; uint counted; uint limit;
+     uint vertex_bytes; uint primitives; uint prim_bytes; uint expanded;
+-    uint2 vertices; uint2 indices; uint2 prims; uint draws; uint noted;
++    uint2 area; uint reset; uint pad0; uint pad1; uint pad2; uint draws; uint noted;
+ };
+ // The title's records (clamped: x groups, then 1, 1) and their count.
+ ByteAddressBuffer args : register(t0);
+ ByteAddressBuffer count : register(t1);
+ RWByteAddressBuffer commands : register(u0);
+ // The list's budget words (if `noted`): at 20 (word 5) the most groups one
+-// dispatch asked for, at 24 (word 6) the groups past `capacity`, not drawn.
++// dispatch asked for, at 24 (word 6) the groups past `limit`, not drawn.
+ RWByteAddressBuffer notes : register(u1);
++// The output buffer's header: at 0 the bytes of `area` used, at 4 where
++// this pass started.
++RWByteAddressBuffer header : register(u2);
+ uint2 at(uint2 base, uint offset) {
+     uint lo = base.x + offset;
+     return uint2(lo, base.y + (lo < base.x ? 1u : 0u));
+@@ -80,33 +103,49 @@ uint2 at(uint2 base, uint offset) {
+ [numthreads(1, 1, 1)]
+ void main() {
+     uint n = counted != 0 ? min(count.Load(0), records) : records;
+-    // Groups of the records so far: where the next record's output starts.
+-    uint used = 0;
++    // Bytes of `area` so far: where the next record's output starts.
++    uint used = reset != 0 ? 0u : header.Load(0);
++    uint start = used;
++    uint per_group = max(vertex_bytes + primitives * 12 + prim_bytes, 1u);
+     uint asked = 0;
+     uint dropped = 0;
+     for (uint i = 0; i < records; i++) {
+         uint g = i < n ? args.Load(i * stride) : 0u;
+         asked += g;
+-        if (g > capacity - used) {
++        uint left = limit > used ? limit - used : 0u;
++        if (g > left / per_group) {
+             dropped += g;
+             g = 0;
+         }
++        uint2 v = at(area, used);
++        uint2 ix = at(area, used + g * vertex_bytes);
++        uint2 pr = at(area, used + g * (vertex_bytes + primitives * 12));
+         uint c = i * 40;
+-        commands.Store2(c, at(vertices, used * vertex_bytes));
+-        commands.Store2(c + 8, at(indices, used * primitives * 12));
+-        commands.Store2(c + 16, at(prims, used * prim_bytes));
++        commands.Store2(c, v);
++        commands.Store2(c + 8, ix);
++        commands.Store2(c + 16, pr);
+         commands.Store3(c + 24, uint3(g, 1, 1));
+-        uint first = used * primitives * 3;
+-        uint d = draws + i * (expanded != 0 ? 24 : 32);
+-        commands.Store2(d, at(vertices, used * vertex_bytes));
+-        // Count, one instance, first index or vertex, then a base vertex
+-        // and first instance of 0 (indexed) or a first instance of 0.
+-        commands.Store4(d + 8, uint4(primitives * 3 * g, 1, first, 0));
+-        if (expanded == 0) {
+-            commands.Store(d + 24, 0);
++        if (expanded != 0) {
++            uint d = draws + i * 40;
++            commands.Store2(d, v);
++            commands.Store2(d + 8, ix);
++            commands.Store2(d + 16, pr);
++            // Vertices, one instance, first vertex and instance 0.
++            commands.Store4(d + 24, uint4(primitives * 3 * g, 1, 0, 0));
++        } else {
++            uint d = draws + i * 48;
++            commands.Store2(d, v);
++            commands.Store2(d + 8, ix);
++            commands.Store2(d + 16, pr);
++            // Indices, one instance, the record's first index in the index
++            // buffer bound at `area` (32-bit), then a base vertex and first
++            // instance of 0 (and padding).
++            commands.Store4(d + 24, uint4(primitives * 3 * g, 1, (used + g * vertex_bytes) / 4, 0));
++            commands.Store2(d + 40, uint2(0, 0));
+         }
+-        used += g;
++        used += g * per_group;
+     }
++    header.Store2(0, uint2(used, start));
+     if (noted != 0) {
+         uint was;
+         notes.InterlockedMax(20, asked, was);
+@@ -203,7 +242,7 @@ fn make_from(device: &ID3D12Device, source: &str, name: windows::core::PCSTR) ->
+ 
+ /// The command signatures a fallback pipeline's indirect mesh dispatches
+ /// execute, under its root signature `root` (`outputs`: the root
+-/// parameters of `u0`-`u2`; `vertices`: of `t0`).
++/// parameters of `u0`-`u2`; `inputs`: of `t0`-`t2`).
+ pub(crate) struct Signatures {
+     pub(crate) compute: ID3D12CommandSignature,
+     pub(crate) draw: ID3D12CommandSignature,
+@@ -213,7 +252,7 @@ pub(crate) fn signatures(
+     device: &ID3D12Device,
+     (compute_root, draw_root): (&ID3D12RootSignature, &ID3D12RootSignature),
+     outputs: [u32; 3],
+-    vertices: u32,
++    inputs: [u32; 3],
+     expanded: bool,
+ ) -> windows::core::Result<Signatures> {
+     let uav = |index| D3D12_INDIRECT_ARGUMENT_DESC {
+@@ -234,21 +273,21 @@ pub(crate) fn signatures(
+         uav(outputs[2]),
+         plain(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH),
+     ];
+-    let draw = [
+-        D3D12_INDIRECT_ARGUMENT_DESC {
+-            Type: D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW,
+-            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+-                ShaderResourceView: D3D12_INDIRECT_ARGUMENT_DESC_0_3 {
+-                    RootParameterIndex: vertices,
+-                },
++    let srv = |index| D3D12_INDIRECT_ARGUMENT_DESC {
++        Type: D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW,
++        Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
++            ShaderResourceView: D3D12_INDIRECT_ARGUMENT_DESC_0_3 {
++                RootParameterIndex: index,
+             },
+         },
+-        plain(if expanded {
+-            D3D12_INDIRECT_ARGUMENT_TYPE_DRAW
+-        } else {
+-            D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED
+-        }),
+-    ];
++    };
++    // The layout `SOURCE` writes (see `draw_stride`).
++    let mut draw = vec![srv(inputs[0]), srv(inputs[1]), srv(inputs[2])];
++    draw.push(plain(if expanded {
++        D3D12_INDIRECT_ARGUMENT_TYPE_DRAW
++    } else {
++        D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED
++    }));
+     let make = |args: &[D3D12_INDIRECT_ARGUMENT_DESC], stride, root: &ID3D12RootSignature| {
+         let desc = D3D12_COMMAND_SIGNATURE_DESC {
+             ByteStride: stride,
+@@ -267,15 +306,15 @@ pub(crate) fn signatures(
+     })
+ }
+ 
+-/// Where an indirect mesh dispatch's output goes in its buffer, and how
+-/// many groups fit: vertex records at 0, indices at `indices`, per-primitive
+-/// records at `prims`; `bytes` in all.
++/// How much output an indirect mesh dispatch may write after its buffer's
++/// [`HEADER`], and how many groups that is: `limit` bytes of records'
++/// stretches (`capacity` groups of `per_group` bytes), `bytes` of buffer in
++/// all.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub(crate) struct Regions {
+     pub(crate) capacity: u32,
+-    pub(crate) indices: u64,
+-    pub(crate) prims: u64,
+-    pub(crate) index_bytes: u64,
++    pub(crate) per_group: u64,
++    pub(crate) limit: u64,
+     pub(crate) bytes: u64,
+ }
+ 
+@@ -285,23 +324,24 @@ pub(crate) fn regions(layout: &victory_shader::emit::MeshLayout) -> Regions {
+ 
+ /// [`regions`] in `bytes` of output.
+ fn regions_in(layout: &victory_shader::emit::MeshLayout, bytes: u64) -> Regions {
+-    let per_group: u64 = layout.bytes(1).iter().sum();
+-    // Alignment adds at most 2 * 255 bytes, the end 16.
++    let per_group: u64 = layout.bytes(1).iter().sum::<u64>().max(1);
++    // The header and the end's 16 fit in what was the old regions' slack.
+     let room = bytes.saturating_sub(1024);
+-    let capacity = (room / per_group.max(1)).clamp(1, u64::from(u32::MAX)) as u32;
+-    let [v, i, p] = layout.bytes(capacity);
+-    let aligned = |n: u64| n.next_multiple_of(256);
++    let capacity = (room / per_group).clamp(1, u64::from(u32::MAX)) as u32;
++    let limit = (u64::from(capacity) * per_group).min(u64::from(u32::MAX));
+     Regions {
+         capacity,
+-        indices: aligned(v),
+-        prims: aligned(v) + aligned(i),
+-        index_bytes: i,
+-        // At least a little past `u2`'s start (see `draw`).
+-        bytes: aligned(v) + aligned(i) + p.max(16),
++        per_group,
++        limit,
++        // At least a little past the last stretch's start (a record of no
++        // groups names it).
++        bytes: HEADER + limit + 16,
+     }
+ }
+ 
+-/// The pass's root constants (see `SOURCE`'s `Plan`).
++/// The pass's root constants (see `SOURCE`'s `Plan`): its output's records
++/// go after the header of the buffer at `data`, from the start (`reset`) or
++/// after the passes before it in that buffer.
+ #[allow(clippy::too_many_arguments)]
+ pub(crate) fn plan(
+     (records, stride, counted): (u32, u32, bool),
+@@ -310,27 +350,25 @@ pub(crate) fn plan(
+     expanded: bool,
+     data: u64,
+     draws: u32,
++    reset: bool,
+ ) -> [u32; 16] {
+-    let split = |a: u64| [a as u32, (a >> 32) as u32];
+     let [v, _, p] = layout.bytes(1);
+-    let [vl, vh] = split(data);
+-    let [il, ih] = split(data + regions.indices);
+-    let [pl, ph] = split(data + regions.prims);
++    let area = data + HEADER;
+     [
+         records,
+         stride,
+         u32::from(counted),
+-        regions.capacity,
++        regions.limit as u32,
+         v as u32,
+         layout.max_primitives,
+         p as u32,
+         u32::from(expanded),
+-        vl,
+-        vh,
+-        il,
+-        ih,
+-        pl,
+-        ph,
++        area as u32,
++        (area >> 32) as u32,
++        u32::from(reset),
++        0,
++        0,
++        0,
+         draws,
+         0,
+     ]
+@@ -338,11 +376,13 @@ pub(crate) fn plan(
+ 
+ /// Records the pass: `records` title records `stride` bytes apart at
+ /// `args` (and their count at `count`, if the title gives one), both in
+-/// NON_PIXEL_SHADER_RESOURCE; the commands go to `commands`, in
+-/// UNORDERED_ACCESS. With `notes` (the list's budget words, writable): the
+-/// most groups the dispatch asked for goes to its word 5 (a maximum), and
+-/// the groups past the output buffer, not drawn, to word 6 (a sum).
+-/// Replaces the list's compute root signature and pipeline.
++/// NON_PIXEL_SHADER_RESOURCE; the commands go to `commands`, and the
++/// counter to the header at `data` (the output buffer `plan` was made
++/// with), both in UNORDERED_ACCESS. With `notes` (the list's budget words,
++/// writable): the most groups the dispatch asked for goes to its word 5 (a
++/// maximum), and the groups past the output buffer, not drawn, to word 6
++/// (a sum). Replaces the list's compute root signature and pipeline.
++#[allow(clippy::too_many_arguments)]
+ pub(crate) fn record(
+     list: &ID3D12GraphicsCommandList,
+     c: &Convert,
+@@ -351,6 +391,7 @@ pub(crate) fn record(
+     count: Option<u64>,
+     commands: u64,
+     notes: Option<u64>,
++    data: u64,
+ ) {
+     let mut plan = *plan;
+     plan[15] = u32::from(notes.is_some());
+@@ -365,6 +406,7 @@ pub(crate) fn record(
+         list.SetComputeRootShaderResourceView(2, count.unwrap_or(args));
+         list.SetComputeRootUnorderedAccessView(3, commands);
+         list.SetComputeRootUnorderedAccessView(4, notes.unwrap_or(commands));
++        list.SetComputeRootUnorderedAccessView(5, data);
+         list.Dispatch(1, 1, 1);
+     }
+ }
+@@ -393,47 +435,56 @@ pub(crate) fn live_on() -> bool {
+ }
+ 
+ /// The counting pass of [`live_on`]: the root signature and plan of the
+-/// argument pass (`SOURCE`), with `u0` the dispatch's index region.
++/// argument pass (`SOURCE`), with `u0` the output buffer's records (after
++/// its header) and `u2` its header.
+ #[cfg(feature = "diagnostics")]
+ const LIVE_SOURCE: &str = r#"
+-#define RS "RootConstants(num32BitConstants=16, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
++#define RS "RootConstants(num32BitConstants=16, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), UAV(u2)"
+ cbuffer Plan : register(b0) {
+-    uint records; uint stride; uint counted; uint capacity;
++    uint records; uint stride; uint counted; uint limit;
+     uint vertex_bytes; uint primitives; uint prim_bytes; uint expanded;
+-    uint2 vertices; uint2 indices; uint2 prims; uint draws; uint noted;
++    uint2 area; uint reset; uint pad0; uint pad1; uint pad2; uint draws; uint noted;
+ };
+ ByteAddressBuffer args : register(t0);
+ ByteAddressBuffer count : register(t1);
+-// Three indices a primitive slot, `primitives` slots a group, the groups of
+-// the records one after the other (as the argument pass placed them).
++// Each record's stretch as the argument pass placed it: vertices, then
++// three indices a primitive slot, `primitives` slots a group.
+ RWByteAddressBuffer slots : register(u0);
+ // The list's budget words: at 28 (word 7) the live primitives, at 32
+ // (word 8) the slots drawn.
+ RWByteAddressBuffer notes : register(u1);
++// At 4: where the argument pass started this dispatch's stretches.
++RWByteAddressBuffer header : register(u2);
+ groupshared uint live_sum;
+ [RootSignature(RS)]
+ [numthreads(64, 1, 1)]
+ void main(uint t : SV_GroupIndex) {
+     uint n = counted != 0 ? min(count.Load(0), records) : records;
+-    // The groups the argument pass gave output to (the others run empty).
+-    uint used = 0;
+-    for (uint i = 0; i < n; i++) {
+-        uint g = args.Load(i * stride);
+-        if (g <= capacity - used) {
+-            used += g;
+-        }
+-    }
++    uint per_group = max(vertex_bytes + primitives * 12 + prim_bytes, 1u);
++    uint used = header.Load(4);
+     if (t == 0) {
+         live_sum = 0;
+     }
+     GroupMemoryBarrierWithGroupSync();
+-    uint all = used * primitives;
++    uint all = 0;
+     uint mine = 0;
+-    for (uint j = t; j < all; j += 64) {
+-        uint3 v = slots.Load3(j * 12);
+-        if ((v.x | v.y | v.z) != 0) {
+-            mine++;
++    // The records the argument pass gave output to (the others run empty).
++    for (uint i = 0; i < n; i++) {
++        uint g = args.Load(i * stride);
++        uint left = limit > used ? limit - used : 0u;
++        if (g > left / per_group) {
++            continue;
+         }
++        uint first = used + g * vertex_bytes;
++        uint drawn = g * primitives;
++        for (uint j = t; j < drawn; j += 64) {
++            uint3 v = slots.Load3(first + j * 12);
++            if ((v.x | v.y | v.z) != 0) {
++                mine++;
++            }
++        }
++        all += drawn;
++        used += g * per_group;
+     }
+     uint was;
+     InterlockedAdd(live_sum, mine, was);
+@@ -459,10 +510,10 @@ pub(crate) fn live() -> Option<&'static Convert> {
+ }
+ 
+ /// Records the counting pass for a dispatch recorded with `plan` (as
+-/// [`record`] was): `slots` the GPU address of its index region, in
+-/// UNORDERED_ACCESS, with the program's writes done (a UAV barrier before);
+-/// `notes` the list's budget words. Replaces the list's compute root
+-/// signature and pipeline.
++/// [`record`] was): `data` the GPU address of its output buffer (header
++/// and records), in UNORDERED_ACCESS, with the program's writes done (a
++/// UAV barrier before); `notes` the list's budget words. Replaces the
++/// list's compute root signature and pipeline.
+ #[cfg(feature = "diagnostics")]
+ pub(crate) fn record_live(
+     list: &ID3D12GraphicsCommandList,
+@@ -470,7 +521,7 @@ pub(crate) fn record_live(
+     plan: &[u32; 16],
+     args: u64,
+     count: Option<u64>,
+-    slots: u64,
++    data: u64,
+     notes: u64,
+ ) {
+     // SAFETY: an open list; our root signature and pipeline, and buffers
+@@ -481,8 +532,9 @@ pub(crate) fn record_live(
+         list.SetComputeRoot32BitConstants(0, 16, plan.as_ptr().cast(), 0);
+         list.SetComputeRootShaderResourceView(1, args);
+         list.SetComputeRootShaderResourceView(2, count.unwrap_or(args));
+-        list.SetComputeRootUnorderedAccessView(3, slots);
++        list.SetComputeRootUnorderedAccessView(3, data + HEADER);
+         list.SetComputeRootUnorderedAccessView(4, notes);
++        list.SetComputeRootUnorderedAccessView(5, data);
+         list.Dispatch(1, 1, 1);
+     }
+ }
+diff --git a/crates/victory-gpu/src/mesh_indirect/tests.rs b/crates/victory-gpu/src/mesh_indirect/tests.rs
+index 9a56161..6ea94b9 100644
+--- a/crates/victory-gpu/src/mesh_indirect/tests.rs
++++ b/crates/victory-gpu/src/mesh_indirect/tests.rs
+@@ -7,6 +7,8 @@ use windows::core::Interface;
+ 
+ use super::*;
+ 
++mod bench;
++
+ fn device() -> Option<ID3D12Device> {
+     let mut device: Option<ID3D12Device> = None;
+     // SAFETY: a plain device creation with a valid out pointer.
+@@ -75,26 +77,73 @@ fn transition(
+     }
+ }
+ 
+-/// Runs the pass over `args` (dwords) with `count` and returns the
+-/// command dwords it wrote, and the budget words it noted in (zeroed
+-/// before).
++fn uav_barrier(r: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
++    D3D12_RESOURCE_BARRIER {
++        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
++        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
++        Anonymous: D3D12_RESOURCE_BARRIER_0 {
++            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
++                // SAFETY: a borrowed pointer; the barrier never releases it.
++                pResource: unsafe { std::mem::transmute_copy(r) },
++            }),
++        },
++    }
++}
++
++/// Executes `list` on a queue of its own and waits for it.
++///
++/// # Safety
++/// A closed list of `device`'s.
++unsafe fn execute(device: &ID3D12Device, list: &ID3D12GraphicsCommandList) {
++    // SAFETY: as the caller promises; the fence wait ends the GPU's use of
++    // the list's objects before they drop.
++    unsafe {
++        let queue: ID3D12CommandQueue = device
++            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
++                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
++                ..Default::default()
++            })
++            .unwrap();
++        queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
++        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
++        queue.Signal(&fence, 1).unwrap();
++        while fence.GetCompletedValue() < 1 {
++            device.GetDeviceRemovedReason().unwrap();
++            std::thread::yield_now();
++        }
++    }
++}
++
++/// What [`run`] read back.
++struct Out {
++    /// The commands of every pass.
++    words: Vec<u32>,
++    /// The budget words 0-6 (zeroed before).
++    notes: Vec<u32>,
++    /// The output buffer's header: bytes used, where the last pass started.
++    header: [u32; 2],
++}
++
++/// Runs the pass over `args` (dwords) with `count`, once per plan in
++/// `passes` (each with its commands at its byte offset), all with one
++/// header (zeroed before), and returns what they wrote.
+ fn run(
+     device: &ID3D12Device,
+     args: &[u32],
+-    _records: (u32, u32),
+     count: Option<u32>,
+-    plan: impl Fn(u64) -> [u32; 16],
++    passes: &[(u64, [u32; 16])],
+     out_dwords: usize,
+-) -> (Vec<u32>, Vec<u32>) {
++) -> Out {
+     let c = make(device).expect("the pass compiles and the device takes it");
+     let mut input = args.to_vec();
+     let count_at = input.len() * 4;
+     input.push(count.unwrap_or(0));
+     let in_bytes = (input.len() * 4) as u64;
+-    // The budget words after the commands, 256-byte aligned (the buffer
+-    // starts zeroed).
++    // The budget words and then the header after the commands, 256-byte
++    // aligned (the buffer starts zeroed).
+     let notes_at = ((out_dwords * 4) as u64).next_multiple_of(256);
+-    let out_bytes = notes_at + 32;
++    let header_at = notes_at + 256;
++    let out_bytes = header_at + HEADER;
+     let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+     let upload = buffer(
+         device,
+@@ -103,13 +152,7 @@ fn run(
+         D3D12_RESOURCE_FLAG_NONE,
+         D3D12_RESOURCE_STATE_GENERIC_READ,
+     );
+-    let data = buffer(
+-        device,
+-        D3D12_HEAP_TYPE_DEFAULT,
+-        in_bytes,
+-        uav,
+-        D3D12_RESOURCE_STATE_COPY_DEST,
+-    );
++    let data = buffer(device, D3D12_HEAP_TYPE_DEFAULT, in_bytes, uav, D3D12_RESOURCE_STATE_COPY_DEST);
+     let out = buffer(
+         device,
+         D3D12_HEAP_TYPE_DEFAULT,
+@@ -124,19 +167,12 @@ fn run(
+         D3D12_RESOURCE_FLAG_NONE,
+         D3D12_RESOURCE_STATE_COPY_DEST,
+     );
+-    // SAFETY: D3D12 calls on live objects; the fence wait ends the GPU's
+-    // use of them before they drop.
++    // SAFETY: D3D12 calls on live objects; `execute` waits for the GPU.
+     unsafe {
+         let mut p = std::ptr::null_mut();
+         upload.Map(0, None, Some(&mut p)).unwrap();
+         std::ptr::copy_nonoverlapping(input.as_ptr(), p.cast::<u32>(), input.len());
+         upload.Unmap(0, None);
+-        let queue: ID3D12CommandQueue = device
+-            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+-                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+-                ..Default::default()
+-            })
+-            .unwrap();
+         let alloc: ID3D12CommandAllocator = device
+             .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+             .unwrap();
+@@ -150,17 +186,23 @@ fn run(
+             crate::indirect::ARGUMENTS, // where a clamp leaves its records
+         )]);
+         let base = data.GetGPUVirtualAddress();
+-        let commands = out.GetGPUVirtualAddress();
+-        let constants = plan(commands);
+-        record(
+-            &list,
+-            &c,
+-            &constants,
+-            base,
+-            count.map(|_| base + count_at as u64),
+-            commands,
+-            Some(commands + notes_at),
+-        );
++        let at = out.GetGPUVirtualAddress();
++        for (k, (offset, constants)) in passes.iter().enumerate() {
++            if k > 0 {
++                // The next pass reads the counter this one wrote.
++                list.ResourceBarrier(&[uav_barrier(&out)]);
++            }
++            record(
++                &list,
++                &c,
++                constants,
++                base,
++                count.map(|_| base + count_at as u64),
++                at + offset,
++                Some(at + notes_at),
++                at + header_at,
++            );
++        }
+         list.ResourceBarrier(&[transition(
+             &out,
+             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+@@ -168,17 +210,16 @@ fn run(
+         )]);
+         list.CopyResource(&readback, &out);
+         list.Close().unwrap();
+-        queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+-        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+-        queue.Signal(&fence, 1).unwrap();
+-        while fence.GetCompletedValue() < 1 {
+-            device.GetDeviceRemovedReason().unwrap();
+-            std::thread::yield_now();
+-        }
++        execute(device, &list);
+         let mut p = std::ptr::null_mut();
+         readback.Map(0, None, Some(&mut p)).unwrap();
+         let all = std::slice::from_raw_parts(p.cast::<u32>(), (out_bytes / 4) as usize);
+-        let v = (all[..out_dwords].to_vec(), all[notes_at as usize / 4..][..7].to_vec());
++        let header = &all[header_at as usize / 4..];
++        let v = Out {
++            words: all[..out_dwords].to_vec(),
++            notes: all[notes_at as usize / 4..][..7].to_vec(),
++            header: [header[0], header[1]],
++        };
+         readback.Unmap(0, None);
+         v
+     }
+@@ -195,8 +236,92 @@ fn layout(primitive_dwords: u32) -> victory_shader::emit::MeshLayout {
+     }
+ }
+ 
+-/// Three records of 2, 0 and 5 groups (12-byte records, 16 bytes apart);
+-/// the count says the first two only, or all of them without a count.
++/// Where the reference places a record's stretch (bytes after the header).
++#[derive(Debug, Clone, Copy)]
++struct Placed {
++    groups: u64,
++    vertices: u64,
++    indices: u64,
++    prims: u64,
++}
++
++/// The pass's placement, written again on the CPU: records of `groups`
++/// (the first `n` counted), from `start`; with the bytes used after them,
++/// the groups asked for and the groups dropped.
++fn place(
++    groups: &[u64],
++    n: usize,
++    layout: &victory_shader::emit::MeshLayout,
++    regions: &Regions,
++    start: u64,
++) -> (Vec<Placed>, u64, u64, u64) {
++    let [vb, ib, _] = layout.bytes(1);
++    let (mut used, mut asked, mut dropped) = (start, 0, 0);
++    let mut placed = Vec::new();
++    for (i, &groups) in groups.iter().enumerate() {
++        let mut g = if i < n { groups } else { 0 };
++        asked += g;
++        if g > regions.limit.saturating_sub(used) / regions.per_group {
++            dropped += g;
++            g = 0;
++        }
++        placed.push(Placed {
++            groups: g,
++            vertices: used,
++            indices: used + g * vb,
++            prims: used + g * (vb + ib),
++        });
++        used += g * regions.per_group;
++    }
++    (placed, used, asked, dropped)
++}
++
++/// Checks the commands of one pass at dword `at` of `words` against
++/// `placed`, with the output's records at `area`.
++fn check_commands(words: &[u32], at: usize, draws: u32, expanded: bool, area: u64, placed: &[Placed]) {
++    let address = |w: &[u32]| u64::from(w[0]) | u64::from(w[1]) << 32;
++    let stride = (draw_stride(expanded) / 4) as usize;
++    for (i, pl) in placed.iter().enumerate() {
++        let g = pl.groups as u32;
++        let c = &words[at + i * 10..at + i * 10 + 10];
++        assert_eq!(address(&c[0..2]), area + pl.vertices, "record {i}: u0");
++        assert_eq!(address(&c[2..4]), area + pl.indices, "record {i}: u1");
++        assert_eq!(address(&c[4..6]), area + pl.prims, "record {i}: u2");
++        assert_eq!(c[6..9], [g, 1, 1], "record {i}: dispatch");
++        let d0 = at + (draws / 4) as usize + i * stride;
++        let d = &words[d0..d0 + stride];
++        assert_eq!(address(&d[0..2]), area + pl.vertices, "record {i}: t0");
++        assert_eq!(address(&d[2..4]), area + pl.indices, "record {i}: t1");
++        assert_eq!(address(&d[4..6]), area + pl.prims, "record {i}: t2");
++        // 32 triangles a group, every draw from 0.
++        if expanded {
++            assert_eq!(d[6..10], [32 * 3 * g, 1, 0, 0], "record {i}: draw");
++        } else {
++            // From the record's first index in the buffer bound at `area`.
++            let first = (pl.indices / 4) as u32;
++            assert_eq!(d[6..12], [32 * 3 * g, 1, first, 0, 0, 0], "record {i}: draw");
++        }
++    }
++}
++
++/// The regions of `layout` with room for `capacity` groups only if given.
++fn regions_for(layout: &victory_shader::emit::MeshLayout, capacity: Option<u64>) -> Regions {
++    let regions = match capacity {
++        Some(groups) => regions_in(layout, 1024 + groups * layout.bytes(1).iter().sum::<u64>()),
++        None => regions(layout),
++    };
++    if let Some(groups) = capacity {
++        assert_eq!(u64::from(regions.capacity), groups);
++    }
++    regions
++}
++
++/// Three records of 2, 0 and 5 groups (12-byte records, 16 bytes apart).
++const ARGS: [u32; 12] = [2, 1, 1, 0, 0, 1, 1, 0, 5, 1, 1, 0];
++const GROUPS: [u64; 3] = [2, 0, 5];
++
++/// The records of [`ARGS`]; the count says the first two only, or all of
++/// them without a count.
+ fn check(expanded: bool, count: Option<u32>) {
+     check_in(expanded, count, None);
+ }
+@@ -208,75 +333,28 @@ fn check_in(expanded: bool, count: Option<u32>, capacity: Option<u64>) {
+         return;
+     };
+     let layout = layout(if expanded { 4 } else { 0 });
+-    let regions = match capacity {
+-        Some(groups) => regions_in(&layout, 1024 + groups * layout.bytes(1).iter().sum::<u64>()),
+-        None => regions(&layout),
+-    };
+-    if let Some(groups) = capacity {
+-        assert_eq!(u64::from(regions.capacity), groups);
+-    }
++    let regions = regions_for(&layout, capacity);
+     let data = 0x1_0000_0000u64;
+     let records = 3;
+     let draws = records * COMPUTE_STRIDE;
+-    let args = [2, 1, 1, 0, 0, 1, 1, 0, 5, 1, 1, 0];
+     let out_dwords = ((draws + records * draw_stride(expanded)) / 4) as usize;
+-    let (words, notes) = run(
+-        &device,
+-        &args,
+-        (records, 16),
+-        count,
+-        |_| {
+-            plan(
+-                (records, 16, count.is_some()),
+-                &layout,
+-                &regions,
+-                expanded,
+-                data,
+-                draws,
+-            )
+-        },
+-        out_dwords,
++    let constants = plan(
++        (records, 16, count.is_some()),
++        &layout,
++        &regions,
++        expanded,
++        data,
++        draws,
++        true,
+     );
+-    let n = count.unwrap_or(records);
+-    let groups = [2, 0, 5].map(|g| g as u64);
+-    let mut used = 0u64;
+-    let (mut asked, mut dropped) = (0u64, 0u64);
+-    let [vb, ib, pb] = layout.bytes(1);
+-    for i in 0..records as usize {
+-        let mut g = if (i as u32) < n { groups[i] } else { 0 };
+-        asked += g;
+-        if g > u64::from(regions.capacity) - used {
+-            dropped += g;
+-            g = 0;
+-        }
+-        let c = &words[i * 10..i * 10 + 10];
+-        let address = |w: &[u32]| u64::from(w[0]) | u64::from(w[1]) << 32;
+-        assert_eq!(address(&c[0..2]), data + used * vb, "record {i}: u0");
+-        assert_eq!(
+-            address(&c[2..4]),
+-            data + regions.indices + used * ib,
+-            "record {i}: u1"
+-        );
+-        assert_eq!(
+-            address(&c[4..6]),
+-            data + regions.prims + used * pb,
+-            "record {i}: u2"
+-        );
+-        assert_eq!(c[6..9], [g as u32, 1, 1], "record {i}: dispatch");
+-        let at = (draws / 4) as usize + i * (draw_stride(expanded) / 4) as usize;
+-        let d = &words[at..at + (draw_stride(expanded) / 4) as usize];
+-        assert_eq!(address(&d[0..2]), data + used * vb, "record {i}: t0");
+-        let first = (used * 32 * 3) as u32;
+-        assert_eq!(
+-            d[2..6],
+-            [32 * 3 * g as u32, 1, first, 0],
+-            "record {i}: draw"
+-        );
+-        used += g;
+-    }
++    let out = run(&device, &ARGS, count, &[(0, constants)], out_dwords);
++    let n = count.unwrap_or(records) as usize;
++    let (placed, used, asked, dropped) = place(&GROUPS, n, &layout, &regions, 0);
++    check_commands(&out.words, 0, draws, expanded, data + HEADER, &placed);
++    assert_eq!(out.header, [used as u32, 0], "header");
+     // Words 5 and 6 of the budget: what the dispatch asked for, and the
+     // groups it did not draw; the others are not the pass's.
+-    assert_eq!(notes, [0, 0, 0, 0, 0, asked as u32, dropped as u32], "notes");
++    assert_eq!(out.notes, [0, 0, 0, 0, 0, asked as u32, dropped as u32], "notes");
+ }
+ 
+ #[test]
+@@ -301,8 +379,49 @@ fn groups_past_the_buffer_run_empty_and_are_counted() {
+     check_in(true, None, Some(4));
+ }
+ 
+-/// The counting pass (`VICTORY_MESH_LIVE`) over records of 2, 0 and 5
+-/// groups of 32 primitive slots, with `count` as for [`check`] and room for
++/// Three passes in one buffer, the first from the start (`reset`): each
++/// starts where the one before ended, and in room for 16 groups (7 + 7 + 2)
++/// the third's last record (5 more) no longer fits.
++#[test]
++fn passes_share_a_buffer_by_the_counter() {
++    let Some(device) = device() else {
++        eprintln!("no D3D12 device; skipped");
++        return;
++    };
++    for expanded in [false, true] {
++        let layout = layout(if expanded { 4 } else { 0 });
++        let regions = regions_for(&layout, Some(16));
++        let data = 0x2_0000_0000u64;
++        let records = 3;
++        let draws = records * COMPUTE_STRIDE;
++        let per_pass = u64::from(draws + records * draw_stride(expanded)).next_multiple_of(256);
++        let passes: Vec<_> = (0..3u64)
++            .map(|k| {
++                let constants = plan((records, 16, false), &layout, &regions, expanded, data, draws, k == 0);
++                (k * per_pass, constants)
++            })
++            .collect();
++        let out = run(&device, &ARGS, None, &passes, (3 * per_pass / 4) as usize);
++        let (mut start, mut last, mut drops) = (0, 0, 0);
++        for (k, (offset, _)) in passes.iter().enumerate() {
++            let (placed, used, _, dropped) = place(&GROUPS, 3, &layout, &regions, start);
++            check_commands(&out.words, (offset / 4) as usize, draws, expanded, data + HEADER, &placed);
++            // Stretches never overlap the ones of the passes before.
++            assert!(placed.iter().all(|p| p.groups == 0 || p.vertices >= start), "pass {k}");
++            (last, start) = (start, used);
++            drops += dropped;
++        }
++        assert_eq!(drops, 5, "the third pass's last record");
++        assert_eq!(out.header, [start as u32, last as u32], "header");
++        assert!(start <= regions.limit);
++        // Written of the drop rule's own words: what fits is the room left
++        // in whole groups, as when each pass had a buffer of its own.
++        assert_eq!(start, 16 * regions.per_group);
++    }
++}
++
++/// The counting pass (`VICTORY_MESH_LIVE`) over the records of [`ARGS`],
++/// 32 primitive slots a group, with `count` as for [`check`] and room for
+ /// `capacity` groups: the live slots (any index not 0) and the slots drawn,
+ /// in budget words 7 and 8.
+ #[cfg(feature = "diagnostics")]
+@@ -313,49 +432,51 @@ fn check_live(count: Option<u32>, capacity: Option<u64>) {
+     };
+     let c = make_from(&device, LIVE_SOURCE, s!("mesh_live")).expect("the counting pass compiles");
+     let layout = layout(0);
+-    let regions = match capacity {
+-        Some(groups) => regions_in(&layout, 1024 + groups * layout.bytes(1).iter().sum::<u64>()),
+-        None => regions(&layout),
+-    };
++    let regions = regions_for(&layout, capacity);
+     let records = 3u32;
+-    let groups = [2u64, 0, 5];
+     let n = count.unwrap_or(records) as usize;
+-    let mut used = 0u64;
+-    for &g in &groups[..n] {
+-        if g <= u64::from(regions.capacity) - used {
+-            used += g;
++    let (placed, used, _, _) = place(&GROUPS, n, &layout, &regions, 0);
++    // The output buffer: the header (0: the pass started at 0), then every
++    // placed record's stretch with its slots: every 3rd culled (0, 0, 0),
++    // the others with one index not 0 (as the first triangle of group 0
++    // may be 0, 0, 1); and live slots past the ones drawn, to be left out.
++    let area_bytes = used + 7 * regions.per_group;
++    let mut area = vec![0u32; (HEADER + area_bytes) as usize / 4];
++    let (mut j, mut live, mut all) = (0u32, 0u32, 0u32);
++    for p in &placed {
++        for k in 0..(p.groups * 32) as usize {
++            let at = (HEADER + p.indices) as usize / 4 + k * 3;
++            if j % 3 != 0 {
++                area[at + 2] = j + 1;
++                live += 1;
++            }
++            j += 1;
++            all += 1;
+         }
+     }
+-    // Every 3rd slot culled (0, 0, 0), the others with one index not 0 (as
+-    // the first triangle of group 0 may be 0, 0, 1), and slots past the
+-    // ones drawn live, to be left out.
+-    let all = (groups.iter().sum::<u64>() * 32) as usize;
+-    let slots: Vec<u32> = (0..all).flat_map(|j| if j % 3 == 0 { [0, 0, 0] } else { [0, 0, j as u32 + 1] }).collect();
+-    let live = (0..(used * 32) as usize).filter(|j| j % 3 != 0).count() as u32;
+-    let mut input = vec![2, 1, 1, 0, 0, 1, 1, 0, 5, 1, 1, 0];
++    for w in &mut area[(HEADER + used) as usize / 4..] {
++        *w = 7;
++    }
++    let mut input = ARGS.to_vec();
+     let count_at = input.len() * 4;
+     input.push(count.unwrap_or(0));
+     let in_bytes = (input.len() * 4) as u64;
+-    let notes_at = ((slots.len() * 4) as u64).next_multiple_of(256);
++    let notes_at = ((area.len() * 4) as u64).next_multiple_of(256);
+     let out_bytes = notes_at + 64;
+     let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+     let upload = buffer(&device, D3D12_HEAP_TYPE_UPLOAD, in_bytes + out_bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+     let data = buffer(&device, D3D12_HEAP_TYPE_DEFAULT, in_bytes, uav, D3D12_RESOURCE_STATE_COPY_DEST);
+     let out = buffer(&device, D3D12_HEAP_TYPE_DEFAULT, out_bytes, uav, D3D12_RESOURCE_STATE_COPY_DEST);
+     let readback = buffer(&device, D3D12_HEAP_TYPE_READBACK, out_bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+-    // SAFETY: D3D12 calls on live objects; the fence wait ends the GPU's
+-    // use of them before they drop.
++    // SAFETY: D3D12 calls on live objects; `execute` waits for the GPU.
+     let words = unsafe {
+         let mut p = std::ptr::null_mut();
+         upload.Map(0, None, Some(&mut p)).unwrap();
+         let p = p.cast::<u32>();
+         std::ptr::copy_nonoverlapping(input.as_ptr(), p, input.len());
+         std::ptr::write_bytes(p.add(input.len()), 0, (out_bytes / 4) as usize);
+-        std::ptr::copy_nonoverlapping(slots.as_ptr(), p.add(input.len()), slots.len());
++        std::ptr::copy_nonoverlapping(area.as_ptr(), p.add(input.len()), area.len());
+         upload.Unmap(0, None);
+-        let queue: ID3D12CommandQueue = device
+-            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+-            .unwrap();
+         let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+         let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+         list.CopyBufferRegion(&data, 0, &upload, 0, in_bytes);
+@@ -366,25 +487,19 @@ fn check_live(count: Option<u32>, capacity: Option<u64>) {
+         ]);
+         let base = data.GetGPUVirtualAddress();
+         let at = out.GetGPUVirtualAddress();
+-        let constants = plan((records, 16, count.is_some()), &layout, &regions, false, 0x1_0000_0000, records * COMPUTE_STRIDE);
++        let constants = plan((records, 16, count.is_some()), &layout, &regions, false, at, records * COMPUTE_STRIDE, true);
+         record_live(&list, &c, &constants, base, count.map(|_| base + count_at as u64), at, at + notes_at);
+         list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+         list.CopyResource(&readback, &out);
+         list.Close().unwrap();
+-        queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+-        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+-        queue.Signal(&fence, 1).unwrap();
+-        while fence.GetCompletedValue() < 1 {
+-            device.GetDeviceRemovedReason().unwrap();
+-            std::thread::yield_now();
+-        }
++        execute(&device, &list);
+         let mut p = std::ptr::null_mut();
+         readback.Map(0, None, Some(&mut p)).unwrap();
+         let w = std::slice::from_raw_parts(p.cast::<u32>().add(notes_at as usize / 4), 9).to_vec();
+         readback.Unmap(0, None);
+         w
+     };
+-    assert_eq!(words, [0, 0, 0, 0, 0, 0, 0, live, (used * 32) as u32], "budget words");
++    assert_eq!(words, [0, 0, 0, 0, 0, 0, 0, live, all], "budget words");
+ }
+ 
+ #[cfg(feature = "diagnostics")]
+@@ -404,10 +519,13 @@ fn the_buffer_fits_its_regions() {
+         for prims in [0, 4] {
+             let l = layout(prims);
+             let r = regions_in(&l, bytes);
+-            let [v, i, p] = l.bytes(r.capacity);
+-            assert!(r.indices >= v && r.prims >= r.indices + i && r.bytes >= r.prims + p);
++            assert_eq!(r.per_group, l.bytes(1).iter().sum::<u64>());
++            assert_eq!(r.limit, u64::from(r.capacity) * r.per_group);
++            assert_eq!(r.bytes, HEADER + r.limit + 16);
+             assert!(r.bytes <= bytes, "{r:?}");
+-            assert_eq!(r.index_bytes, i);
++            // A full buffer's stretches are its groups' records, no more.
++            let [v, i, p] = l.bytes(r.capacity);
++            assert_eq!(v + i + p, r.limit);
+             if prims == 0 {
+                 // A bigger buffer fits more groups.
+                 assert!(r.capacity > fewer, "{mb} MiB: {r:?}");
+@@ -417,3 +535,318 @@ fn the_buffer_fits_its_regions() {
+     }
+     assert!(regions(&layout(0)).bytes <= bytes());
+ }
++
++/// Compiles `source`'s `main` for `target`.
++fn compile(source: &str, target: windows::core::PCSTR) -> Vec<u8> {
++    let mut code: Option<ID3DBlob> = None;
++    let mut errors: Option<ID3DBlob> = None;
++    // SAFETY: the source and names live through the call; out pointers ours.
++    let done = unsafe {
++        D3DCompile(
++            source.as_ptr().cast(),
++            source.len(),
++            None,
++            None,
++            None,
++            s!("main"),
++            target,
++            0,
++            0,
++            &mut code,
++            Some(&mut errors),
++        )
++    };
++    if done.is_err() {
++        let text = errors.map(|e| {
++            // SAFETY: the blob's own bytes.
++            let b = unsafe { std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) };
++            String::from_utf8_lossy(b).into_owned()
++        });
++        panic!("{text:?}");
++    }
++    let code = code.unwrap();
++    // SAFETY: the blob's own bytes.
++    unsafe { std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize()) }.to_vec()
++}
++
++/// An 8x8 target, drawn by the pass's draw commands through the draw
++/// signature of [`signatures`]: records of 1, 0 and 1 groups of one
++/// triangle each (as a program run as compute would leave them, written
++/// here at the stretches the pass gives them), the first in the lower
++/// left corner, the third in the lower right one. With room for 1 group
++/// the third runs empty. Whether these pixels are lit: lower left, lower
++/// right, and top middle (neither triangle's).
++fn draw_through_signature(device: &ID3D12Device, expanded: bool, capacity: u64) -> [bool; 3] {
++    const SIZE: u32 = 8;
++    let c = make(device).expect("the pass compiles");
++    // A program's output: 3 vertices of a float4 position, 1 triangle, and
++    // (expanded) a per-primitive record the vertex shader leaves alone.
++    let layout = victory_shader::emit::MeshLayout {
++        threads: 1,
++        max_vertices: 3,
++        max_primitives: 1,
++        vertex_dwords: 4,
++        primitive_dwords: if expanded { 4 } else { 0 },
++    };
++    let regions = regions_for(&layout, Some(capacity));
++    let args: [u32; 12] = [1, 1, 1, 0, 0, 1, 1, 0, 1, 1, 1, 0];
++    let (placed, _, _, _) = place(&[1, 0, 1], 3, &layout, &regions, 0);
++    let mut out = vec![0u32; regions.bytes as usize / 4];
++    let corners: [[[f32; 2]; 3]; 3] = [
++        [[-1.0, -1.0], [-1.0, 1.0], [0.0, -1.0]],
++        [[0.0; 2]; 3],
++        [[1.0, -1.0], [1.0, 1.0], [0.0, -1.0]],
++    ];
++    for (p, corners) in placed.iter().zip(corners) {
++        if p.groups == 0 {
++            continue;
++        }
++        for (k, [x, y]) in corners.into_iter().enumerate() {
++            let at = (HEADER + p.vertices) as usize / 4 + k * 4;
++            out[at..at + 4].copy_from_slice(&[x.to_bits(), y.to_bits(), 0.5f32.to_bits(), 1.0f32.to_bits()]);
++        }
++        let at = (HEADER + p.indices) as usize / 4;
++        out[at..at + 3].copy_from_slice(&[0, 1, 2]);
++    }
++    let vs = compile(
++        &format!(
++            r#"
++#define RS "SRV(t0), SRV(t1), SRV(t2)"
++ByteAddressBuffer vertices : register(t0);
++ByteAddressBuffer indices : register(t1);
++ByteAddressBuffer prims : register(t2);
++[RootSignature(RS)]
++float4 main(uint id : SV_VertexID) : SV_Position {{
++    uint v = {} ? indices.Load(id * 4) : id;
++    return asfloat(vertices.Load4(v * 16));
++}}"#,
++            u32::from(expanded)
++        ),
++        s!("vs_5_1"),
++    );
++    let ps = compile("float4 main() : SV_Target { return 1; }", s!("ps_5_1"));
++    let cs = compile(
++        "#define RS \"UAV(u0), UAV(u1), UAV(u2)\"\n[RootSignature(RS)] [numthreads(1, 1, 1)] void main() {}",
++        s!("cs_5_1"),
++    );
++    let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
++    let in_bytes = (args.len() * 4) as u64;
++    let out_bytes = regions.bytes;
++    let records = 3u32;
++    let draws = (records * COMPUTE_STRIDE).next_multiple_of(256);
++    let commands_bytes = u64::from(draws + records * draw_stride(expanded));
++    let pitch = 256u32;
++    // SAFETY: D3D12 calls on live objects; `execute` waits for the GPU.
++    unsafe {
++        let root: ID3D12RootSignature = device.CreateRootSignature(0, &vs).unwrap();
++        let compute_root: ID3D12RootSignature = device.CreateRootSignature(0, &cs).unwrap();
++        let sigs = signatures(device, (&compute_root, &root), [0, 1, 2], [0, 1, 2], expanded)
++            .expect("the device takes the command signatures");
++        let mut blend = D3D12_BLEND_DESC::default();
++        blend.RenderTarget[0].RenderTargetWriteMask = 0xf;
++        let mut formats = [DXGI_FORMAT(0); 8];
++        formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
++        let code = |b: &[u8]| D3D12_SHADER_BYTECODE {
++            pShaderBytecode: b.as_ptr().cast(),
++            BytecodeLength: b.len(),
++        };
++        let pso: ID3D12PipelineState = device
++            .CreateGraphicsPipelineState(&D3D12_GRAPHICS_PIPELINE_STATE_DESC {
++                pRootSignature: std::mem::transmute_copy(&root),
++                VS: code(&vs),
++                PS: code(&ps),
++                BlendState: blend,
++                SampleMask: u32::MAX,
++                RasterizerState: D3D12_RASTERIZER_DESC {
++                    FillMode: D3D12_FILL_MODE_SOLID,
++                    CullMode: D3D12_CULL_MODE_NONE,
++                    DepthClipEnable: true.into(),
++                    ..Default::default()
++                },
++                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
++                NumRenderTargets: 1,
++                RTVFormats: formats,
++                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                ..Default::default()
++            })
++            .unwrap();
++        let upload = buffer(
++            device,
++            D3D12_HEAP_TYPE_UPLOAD,
++            in_bytes + out_bytes,
++            D3D12_RESOURCE_FLAG_NONE,
++            D3D12_RESOURCE_STATE_GENERIC_READ,
++        );
++        let input = buffer(device, D3D12_HEAP_TYPE_DEFAULT, in_bytes, uav, D3D12_RESOURCE_STATE_COPY_DEST);
++        let data = buffer(device, D3D12_HEAP_TYPE_DEFAULT, out_bytes, uav, D3D12_RESOURCE_STATE_COPY_DEST);
++        let commands = buffer(
++            device,
++            D3D12_HEAP_TYPE_DEFAULT,
++            commands_bytes,
++            uav,
++            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++        );
++        let readback = buffer(
++            device,
++            D3D12_HEAP_TYPE_READBACK,
++            u64::from(pitch * SIZE),
++            D3D12_RESOURCE_FLAG_NONE,
++            D3D12_RESOURCE_STATE_COPY_DEST,
++        );
++        let mut target: Option<ID3D12Resource> = None;
++        device
++            .CreateCommittedResource(
++                &D3D12_HEAP_PROPERTIES {
++                    Type: D3D12_HEAP_TYPE_DEFAULT,
++                    ..Default::default()
++                },
++                D3D12_HEAP_FLAG_NONE,
++                &D3D12_RESOURCE_DESC {
++                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++                    Width: u64::from(SIZE),
++                    Height: SIZE,
++                    DepthOrArraySize: 1,
++                    MipLevels: 1,
++                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
++                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                    Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
++                    ..Default::default()
++                },
++                D3D12_RESOURCE_STATE_RENDER_TARGET,
++                None,
++                &mut target,
++            )
++            .unwrap();
++        let target = target.unwrap();
++        let rtvs: ID3D12DescriptorHeap = device
++            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
++                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
++                NumDescriptors: 1,
++                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
++                NodeMask: 0,
++            })
++            .unwrap();
++        let rtv = rtvs.GetCPUDescriptorHandleForHeapStart();
++        device.CreateRenderTargetView(&target, None, rtv);
++
++        let mut p = std::ptr::null_mut();
++        upload.Map(0, None, Some(&mut p)).unwrap();
++        let p = p.cast::<u32>();
++        std::ptr::copy_nonoverlapping(args.as_ptr(), p, args.len());
++        std::ptr::copy_nonoverlapping(out.as_ptr(), p.add(args.len()), out.len());
++        upload.Unmap(0, None);
++        let alloc: ID3D12CommandAllocator = device
++            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
++            .unwrap();
++        let list: ID3D12GraphicsCommandList = device
++            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
++            .unwrap();
++        list.CopyBufferRegion(&input, 0, &upload, 0, in_bytes);
++        list.CopyBufferRegion(&data, 0, &upload, in_bytes, out_bytes);
++        list.ResourceBarrier(&[
++            transition(&input, D3D12_RESOURCE_STATE_COPY_DEST, crate::indirect::ARGUMENTS),
++            transition(&data, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
++        ]);
++        // The pass, as `draw.rs` records it: its own buffer, from the start.
++        let base = data.GetGPUVirtualAddress();
++        let constants = plan((records, 16, false), &layout, &regions, expanded, base, draws, true);
++        let commands_gpu = commands.GetGPUVirtualAddress();
++        record(&list, &c, &constants, input.GetGPUVirtualAddress(), None, commands_gpu, None, base);
++        list.ResourceBarrier(&[
++            transition(
++                &commands,
++                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
++            ),
++            transition(
++                &data,
++                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_INDEX_BUFFER,
++            ),
++        ]);
++        list.ClearRenderTargetView(rtv, &[0.0; 4], None);
++        list.OMSetRenderTargets(1, Some(&rtv), false, None);
++        list.RSSetViewports(&[D3D12_VIEWPORT {
++            TopLeftX: 0.0,
++            TopLeftY: 0.0,
++            Width: SIZE as f32,
++            Height: SIZE as f32,
++            MinDepth: 0.0,
++            MaxDepth: 1.0,
++        }]);
++        list.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
++            left: 0,
++            top: 0,
++            right: SIZE as i32,
++            bottom: SIZE as i32,
++        }]);
++        list.SetGraphicsRootSignature(&root);
++        list.SetPipelineState(&pso);
++        list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
++        // Nothing bound to t0-t2 (the commands set them), the index buffer
++        // at the records' output, as `draw.rs` binds it.
++        if !expanded {
++            list.IASetIndexBuffer(Some(&index_view(base, &regions)));
++        }
++        list.ExecuteIndirect(&sigs.draw, records, &commands, u64::from(draws), None, 0);
++        list.ResourceBarrier(&[transition(
++            &target,
++            D3D12_RESOURCE_STATE_RENDER_TARGET,
++            D3D12_RESOURCE_STATE_COPY_SOURCE,
++        )]);
++        let dst = D3D12_TEXTURE_COPY_LOCATION {
++            pResource: std::mem::transmute_copy(&readback),
++            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
++            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
++                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
++                    Offset: 0,
++                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
++                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
++                        Width: SIZE,
++                        Height: SIZE,
++                        Depth: 1,
++                        RowPitch: pitch,
++                    },
++                },
++            },
++        };
++        let src = D3D12_TEXTURE_COPY_LOCATION {
++            pResource: std::mem::transmute_copy(&target),
++            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
++            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
++        };
++        list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
++        list.Close().unwrap();
++        execute(device, &list);
++        let mut p = std::ptr::null_mut();
++        readback.Map(0, None, Some(&mut p)).unwrap();
++        let pixels = std::slice::from_raw_parts(p.cast::<u32>(), (pitch * SIZE / 4) as usize);
++        let lit = |x: u32, y: u32| pixels[(y * pitch / 4 + x) as usize] != 0;
++        let v = [lit(0, SIZE - 1), lit(SIZE - 1, SIZE - 1), lit(SIZE / 2 - 1, 0)];
++        readback.Unmap(0, None);
++        v
++    }
++}
++
++/// The draw signature sets each record's `t0`-`t2` (and an indexed draw's
++/// first index): both records' triangles land where their own vertices
++/// say, and a record past the room is not drawn.
++#[test]
++fn draws_read_each_records_own_stretch() {
++    let Some(device) = device() else {
++        eprintln!("no D3D12 device; skipped");
++        return;
++    };
++    for expanded in [false, true] {
++        assert_eq!(
++            draw_through_signature(&device, expanded, 8),
++            [true, true, false],
++            "expanded={expanded}"
++        );
++        assert_eq!(
++            draw_through_signature(&device, expanded, 1),
++            [true, false, false],
++            "expanded={expanded}, room for 1"
++        );
++    }
++}
+diff --git a/crates/victory-gpu/src/pipeline/host.rs b/crates/victory-gpu/src/pipeline/host.rs
+index dae38e3..9a4ebb1 100644
+--- a/crates/victory-gpu/src/pipeline/host.rs
++++ b/crates/victory-gpu/src/pipeline/host.rs
+@@ -1022,7 +1022,7 @@ impl HostPipeline {
+                 &host.device,
+                 (&compute_root, &root),
+                 outputs,
+-                inputs[0],
++                inputs,
+                 expanded,
+             );
+             if let Err(e) = &signatures {
+diff --git a/crates/victory-gpu/src/queue.rs b/crates/victory-gpu/src/queue.rs
+index ea21a1c..6e88a93 100644
+--- a/crates/victory-gpu/src/queue.rs
++++ b/crates/victory-gpu/src/queue.rs
+@@ -164,17 +164,12 @@ fn submit_cut(this: This, lists: &[This]) {
+         let (taken, order) = crate::list::detach(&lists[..first]);
+         host.execute_late(taken, order);
+     } else if first > 0 {
+-        let now: Vec<_> = lists[..first]
+-            .iter()
+-            .filter_map(|&l| crate::list::host_list(l))
+-            .collect();
+-        host.execute(&now);
+         // They have run: their descriptor tables' slots are free again, as
+         // on the path without cuts ([`execute`]). This path replaced that
+         // one without the call, so the lists that run at once kept their
+         // slots until the title's reset and the ring ran out as before
+         // (run 45: 3,143 of 15,942 tables refused in one frame).
+-        crate::list::tables_done(&lists[..first]);
++        run_now(host, &lists[..first]);
+     }
+     if first < lists.len() {
+         let parts = crate::list::detach_parts(&lists[first..]);
+@@ -206,6 +201,24 @@ fn submit_cut(this: This, lists: &[This]) {
+     release_held(false);
+ }
+ 
++/// Runs `lists` and waits for them; then their descriptor tables' slots are
++/// free again. A list split into parts ([`crate::list::part_here`]) runs
++/// them all, in order: its title list's host list is only the last.
++#[cfg(windows)]
++fn run_now(host: &crate::host::Host, lists: &[This]) {
++    if crate::list::any_parts(lists) {
++        let (taken, order) = crate::list::detach(lists);
++        let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| taken[i].host()).collect();
++        host.execute(&runs);
++        // Their tables' slots and upload memory go with what was taken.
++        crate::list::recycle(taken, &order);
++        return;
++    }
++    let now: Vec<_> = lists.iter().filter_map(|&l| crate::list::host_list(l)).collect();
++    host.execute(&now);
++    crate::list::tables_done(lists);
++}
++
+ /// A submission to a queue that honours waits, list by list ([`split`]).
+ /// shortcut: a wait still holds its whole list, not only the commands
+ /// after it; and lists named twice among those held stay in one piece.
+@@ -239,11 +252,15 @@ fn submit_split(this: This, lists: &[This]) {
+         )
+     });
+     if cut > 0 {
+-        let now: Vec<_> = lists[..cut]
+-            .iter()
+-            .filter_map(|&l| crate::list::host_list(l))
+-            .collect();
+-        host.execute(&now);
++        if crate::list::any_parts(&lists[..cut]) {
++            run_now(host, &lists[..cut]);
++        } else {
++            let now: Vec<_> = lists[..cut]
++                .iter()
++                .filter_map(|&l| crate::list::host_list(l))
++                .collect();
++            host.execute(&now);
++        }
+     }
+     if cut < lists.len() {
+         static SEEN: AtomicU64 = AtomicU64::new(0);
+@@ -626,12 +643,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
+         if kept {
+             return;
+         }
+-        let host_lists: Vec<_> = lists
+-            .iter()
+-            .filter_map(|&l| crate::list::host_list(l))
+-            .collect();
+-        host.execute(&host_lists);
+-        crate::list::tables_done(lists);
++        run_now(host, lists);
+         // What the lists wrote at the bottom of the pipe may be a fence
+         // another queue waits for.
+         release_held(false);
+@@ -1385,4 +1397,132 @@ mod tests {
+         Written::GpuTimestamp.write(at[1..].as_mut_ptr().cast(), 8);
+         assert!(at[1] > first);
+     }
++
++    /// A list split where nothing waits ([`crate::list::part_here`]), with a
++    /// host list recorded beside it run between its two parts, is run whole
++    /// by a plain submission, in that order: the part before the split puts
++    /// 7 in a buffer; the list beside copies it out and puts 9 there; the
++    /// part after copies that out. Out comes 7, 9 (0, 7 or 7, 7 if a part
++    /// were left out or ran out of order). And the list is whole again
++    /// after its reset: a second recording runs as one list.
++    #[cfg(windows)]
++    #[test]
++    fn a_list_split_without_waits_runs_its_parts_in_order() {
++        use windows::Win32::Graphics::Direct3D12::*;
++        use windows::Win32::Graphics::Dxgi::Common::*;
++        let Some(host) = crate::host::host() else {
++            eprintln!("no host GPU; skipped");
++            return;
++        };
++        let buffer = |heap, state| {
++            let mut r: Option<ID3D12Resource> = None;
++            // SAFETY: a plain buffer creation.
++            unsafe {
++                host.device
++                    .CreateCommittedResource(
++                        &D3D12_HEAP_PROPERTIES {
++                            Type: heap,
++                            ..Default::default()
++                        },
++                        D3D12_HEAP_FLAG_NONE,
++                        &D3D12_RESOURCE_DESC {
++                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++                            Width: 256,
++                            Height: 1,
++                            DepthOrArraySize: 1,
++                            MipLevels: 1,
++                            Format: DXGI_FORMAT_UNKNOWN,
++                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++                            ..Default::default()
++                        },
++                        state,
++                        None,
++                        &mut r,
++                    )
++                    .unwrap();
++            }
++            r.unwrap()
++        };
++        let source = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
++        let middle = buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
++        let out = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
++        // SAFETY: an upload buffer of 256 bytes, mapped while written.
++        unsafe {
++            let mut p = std::ptr::null_mut();
++            source.Map(0, None, Some(&mut p)).unwrap();
++            p.cast::<[u32; 2]>().write([7, 9]);
++            source.Unmap(0, None);
++        }
++        let (dest, read) = (D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
++        let null = std::ptr::null();
++        let mut allocator = null;
++        assert_eq!(
++            crate::list::create_allocator(null, 0, &crate::list::ALLOCATOR_IIDS[0], &mut allocator),
++            S_OK
++        );
++        let mut list = null;
++        assert_eq!(
++            crate::list::create_list(null, 0, 0, allocator, null, &crate::list::LIST_IIDS[1], &mut list),
++            S_OK
++        );
++        let desc = QueueDesc {
++            kind: 0,
++            priority: 0,
++            flags: 0,
++            nodes: 0,
++        };
++        let mut q = null;
++        assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut q), S_OK);
++        let read_out = || {
++            // SAFETY: a read-back buffer of 256 bytes; the submission was
++            // waited for.
++            unsafe {
++                let mut p = std::ptr::null_mut();
++                out.Map(0, None, Some(&mut p)).unwrap();
++                let v = p.cast::<[u32; 2]>().read();
++                out.Unmap(0, None);
++                v
++            }
++        };
++        let host_of = |l: This| crate::list::host_list(l).expect("a host list");
++        // SAFETY: open lists of ours and live buffers in the states named.
++        unsafe {
++            host_of(list).list.CopyBufferRegion(&middle, 0, &source, 0, 4);
++            let beside = host.new_list().unwrap();
++            beside.list.ResourceBarrier(&[crate::host::transition(&middle, dest, read)]);
++            beside.list.CopyBufferRegion(&out, 0, &middle, 0, 4);
++            beside.list.ResourceBarrier(&[crate::host::transition(&middle, read, dest)]);
++            beside.list.CopyBufferRegion(&middle, 0, &source, 4, 4);
++            beside.close();
++            assert!(crate::list::part_here(list, vec![beside]).is_ok());
++            assert!(!crate::list::cut_list(list), "no part waits");
++            assert!(crate::list::any_parts(&[list]));
++            let after = host_of(list);
++            after.list.ResourceBarrier(&[crate::host::transition(&middle, dest, read)]);
++            after.list.CopyBufferRegion(&out, 4, &middle, 0, 4);
++            after.list.ResourceBarrier(&[crate::host::transition(&middle, read, dest)]);
++            after.close();
++        }
++        execute(q, 1, &list);
++        assert_eq!(read_out(), [7, 9], "the three parts, in order");
++        assert!(!crate::list::any_parts(&[list]), "the submission took the parts");
++        // Recorded again after a reset: one host list, as before.
++        let reset = slot::<extern "system" fn(This, This, This) -> HRESULT>(list, 0x50);
++        assert_eq!(reset(list, allocator, null), S_OK);
++        // SAFETY: as above.
++        unsafe {
++            let again = host_of(list);
++            again.list.ResourceBarrier(&[crate::host::transition(&middle, dest, read)]);
++            again.list.CopyBufferRegion(&out, 0, &middle, 0, 4);
++            again.list.ResourceBarrier(&[crate::host::transition(&middle, read, dest)]);
++            again.close();
++        }
++        execute(q, 1, &list);
++        assert_eq!(read_out(), [9, 9], "the list recorded again runs");
++        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
++        for object in [list, allocator, q] {
++            assert_eq!(release(object), 0);
++        }
++    }
+ }
