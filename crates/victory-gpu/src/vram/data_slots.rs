@@ -43,9 +43,15 @@ use super::residency::{self, Priority};
 /// How many buffers there are.
 pub(crate) const SLOTS: usize = 4;
 
-/// The bytes of each: what an indirect mesh batch asks for
-/// (`VICTORY_MESH_INDIRECT_MB`, 16 by default).
-pub(crate) const SLOT_BYTES: u64 = 16 << 20;
+/// Default bytes of a slot (`16 MiB`).
+const DEFAULT_SLOT_BYTES: u64 = 16 << 20;
+
+/// The bytes of each slot: matches `VICTORY_MESH_INDIRECT_MB` (at least `16 MiB`)
+/// so raising the indirect mesh buffer to 32/64 MiB still uses the 4 shared slots
+/// instead of falling back to per-list committed buffers.
+pub(crate) fn slot_bytes() -> u64 {
+    crate::mesh_indirect::bytes().max(DEFAULT_SLOT_BYTES)
+}
 
 static BUFFERS: [OnceLock<Option<ID3D12Resource>>; SLOTS] = [const { OnceLock::new() }; SLOTS];
 
@@ -72,7 +78,7 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| {
         let on = std::env::var_os("VICTORY_DATA_SLOTS").is_none_or(|v| v != "0");
         if on {
-            tracing::info!("mesh data comes from {SLOTS} shared buffers of {} MiB (VICTORY_DATA_SLOTS=0: from the data ring)", SLOT_BYTES >> 20);
+            tracing::info!("mesh data comes from {SLOTS} shared buffers of {} MiB (VICTORY_DATA_SLOTS=0: from the data ring)", slot_bytes() >> 20);
         }
         on
     })
@@ -109,7 +115,7 @@ pub(crate) fn take(mask: &mut u8, need: u64) -> Option<ID3D12Resource> {
     if !on() {
         return None;
     }
-    if need > SLOT_BYTES {
+    if need > slot_bytes() {
         TOO_BIG.fetch_add(1, Relaxed);
         return None;
     }
@@ -129,15 +135,16 @@ pub(crate) fn take(mask: &mut u8, need: u64) -> Option<ID3D12Resource> {
 fn make(slot: usize) -> Option<ID3D12Resource> {
     let host = crate::host::host()?;
     // Made once, not zeroed: the mesh programs write what they read.
+    let size = slot_bytes();
     let made = host
-        .committed_uav(SLOT_BYTES, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)
-        .or_else(|_| host.committed_uav(SLOT_BYTES, D3D12_HEAP_FLAG_NONE));
+        .committed_uav(size, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED)
+        .or_else(|_| host.committed_uav(size, D3D12_HEAP_FLAG_NONE));
     match made {
         Ok(buffer) => {
             crate::host::name(&buffer, || format!("mesh data slot {slot}"));
-            ledger::add(Ledger::Scratch, SLOT_BYTES);
+            ledger::add(Ledger::Scratch, size);
             residency::set(&buffer, Priority::Normal);
-            tracing::info!(slot, mib = SLOT_BYTES >> 20, "mesh data slot made");
+            tracing::info!(slot, mib = size >> 20, "mesh data slot made");
             Some(buffer)
         }
         Err(e) => {
@@ -190,7 +197,7 @@ mod tests {
 
     #[test]
     fn what_an_indirect_batch_asks_for_fits_a_buffer() {
-        // (The default of `VICTORY_MESH_INDIRECT_MB`.)
-        assert_eq!(SLOT_BYTES, 16 << 20);
+        assert!(slot_bytes() >= DEFAULT_SLOT_BYTES);
+        assert!(crate::mesh_indirect::bytes() <= slot_bytes());
     }
 }

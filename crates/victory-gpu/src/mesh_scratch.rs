@@ -54,7 +54,7 @@ impl MeshScratch {
             if pool == ScratchPool::Data
                 && let Some(buffer) = data_slots::take(slots, size)
             {
-                return Some(Made { buffer, base: 0, lease: None, size: data_slots::SLOT_BYTES, shared: true });
+                return Some(Made { buffer, base: 0, lease: None, size: data_slots::slot_bytes(), shared: true });
             }
             // A region of the ring that serves the pool, if it has one. (Not
             // the data ring while the data slots work: what no slot serves
@@ -103,7 +103,7 @@ impl MeshScratch {
             for chunk in &mut pool.chunks {
                 // (A slot is a whole buffer at 0: the list moved it out of COMMON
                 // at its first use, `touched`, and it rests in UNORDERED_ACCESS.)
-                debug_assert!(!chunk.shared || (chunk.base == 0 && chunk.size == data_slots::SLOT_BYTES));
+                debug_assert!(!chunk.shared || (chunk.base == 0 && chunk.size == data_slots::slot_bytes()));
                 if chunk.shared && std::mem::take(&mut chunk.touched) {
                     out.push(chunk.buffer.clone());
                 }
