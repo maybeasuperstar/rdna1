@@ -7,7 +7,7 @@
 //! and the same values can be set there with no code at all (with the title
 //! closed). These switches do it without touching the title's files, for A/B
 //! runs and launch scripts: the places in `CSettingsManager::ApplySettings`
-//! (+0x22434a0, game_scarlett_master.exe 1.0.2.1, the function
+//! (+0x22434a0, the retail executable 1.0.2.1, the function
 //! `crate::resolution` changes the output size in) that copy each value from
 //! the live settings into the global the engine reads are made to store the
 //! value asked for instead. Each place is compared byte for byte first and
