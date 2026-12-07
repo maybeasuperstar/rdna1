@@ -4229,7 +4229,7 @@ fn continues(last: (usize, usize, usize), next: (usize, usize, usize)) -> bool {
 }
 
 /// See [`HostList::defer_gpu_write`].
-fn declare_once() -> bool {
+pub(crate) fn declare_once() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_DECLARE_ONCE").map_or(true, |v| v != "0"))
 }

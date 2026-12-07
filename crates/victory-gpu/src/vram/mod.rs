@@ -309,6 +309,8 @@ fn report_process(now_ms: u64) {
             "phase 3 switches since the last line (VICTORY_WAIT_DEFER, VICTORY_SWEEP_NO_SETTLE)"
         );
     }
+    #[cfg(windows)]
+    crate::bindcache::report();
 }
 
 /// The pools of blocks of textures (the card's memory) and of their staging
