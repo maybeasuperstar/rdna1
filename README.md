@@ -44,7 +44,7 @@ commit history is the changelog.
 
 - **Mesh-shader fallback on compute** (`mesh-compute-fallback`), with batched
   indirect passes in one command list (`VICTORY_MESH_BATCH`), a GPU-built
-  converter, and deferred output-merge/topology state (`VICTORY_MESH_DEFER_OM`).
+  converter, and deferred output-merge/topology state (`VICTORY_MESH_BATCH_DEFER_OM`, opt-in).
 - **Barycentric emulation** for GPUs without `SV_Barycentrics` (`bary_emul.rs`).
 - **`dot4` through exact float FMA**: the native packed `dot4` gives wrong results
   on `gfx1010` with constant weights.
@@ -81,18 +81,45 @@ settings you will run with:
 target\release\victory.exe shaders <the shader archives>
 ```
 
-Then run (a reference environment for an RX 5600 XT; adjust paths):
+Then run (the full environment used for the numbers above, for an RX 5600 XT;
+set your own paths; do not clear other `VICTORY_*` variables):
 
 ```powershell
 $env:VICTORY_DATA_DIR = "<your data dir>"
 $env:VICTORY_CACHE_DIR = "<your cache dir>"
+$env:VICTORY_PLANES = "1"
 $env:VICTORY_DISPLAY_MODE = "1280x720"
-$env:VICTORY_PORT_CONSTANTS = "1"
-$env:VICTORY_PORT_CBV = "1"
-$env:VICTORY_INDIRECT_BATCH = "2"
+$env:VICTORY_AMBIENT = "1"
+$env:VICTORY_TEXTURE_POOL = "0"
+$env:VICTORY_TEXTURE_BLOCKS = "1"
+$env:VICTORY_STAGING_POOL = "1"
+$env:VICTORY_MESH_FREE_MB = "64"
+$env:VICTORY_PIPELINE_WAIT_MS = "1500"
+$env:VICTORY_PIPELINE_WORKERS = "3"
+$env:VICTORY_RELAY = "2"
+$env:VICTORY_LATE_WAIT_LISTS = "48"
+$env:VICTORY_CARD_STEPS = "1"
+$env:VICTORY_WIDE_SPIN = "100"
+$env:VICTORY_CARD_BUFFERS_MB = "640"
+$env:VICTORY_CARD_BUFFERS_MIN_MB = "1"
 $env:VICTORY_WC_NO_BACK = "1"
+$env:VICTORY_WC_NO_BACK_MIN_KB = "1024"
 $env:VICTORY_WC_NO_BACK_HOST = "1"
-target\release\victory.exe run <path of your copy's executable> --execute --console series-s
+$env:VICTORY_PORT_CONSTANTS = "1"
+$env:VICTORY_INDIRECT_BATCH = "2"
+$env:VICTORY_PORT_CBV = "1"
+$env:VICTORY_PORT_GUARD = "1"
+$env:VICTORY_REFRESH_FRONT = "1"
+$env:VICTORY_SWEEP_NO_SETTLE = "1"
+$env:VICTORY_LET_GO_FAST = "1"
+$env:VICTORY_POOL_CLASSES = "1"
+$env:VICTORY_POOL_MEDIUM = "1"
+$env:VICTORY_QUOTA_FLOORS = "1"
+$env:VICTORY_MESH_INDIRECT_MB = "32"
+$env:VICTORY_MESH_BATCH = "16"
+Remove-Item env:VICTORY_MESH_BATCH_DEFER_OM -ErrorAction SilentlyContinue
+Remove-Item env:VICTORY_AB -ErrorAction SilentlyContinue
+.\target\release\victory.exe run <path of your copy's executable> --execute --console series-s
 ```
 
 `scripts\play.ps1` wraps the common cases; `-Safe` leaves out the newest, faster

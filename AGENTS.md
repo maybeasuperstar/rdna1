@@ -52,11 +52,8 @@ cargo clippy --workspace --all-targets
 cargo xtask policy                                    # required before committing
 ```
 
-Reference run environment (RX 5600 XT, 1280x720, Series S profile):
-`VICTORY_DISPLAY_MODE=1280x720`, `VICTORY_PORT_CONSTANTS=1`, `VICTORY_PORT_CBV=1`,
-`VICTORY_INDIRECT_BATCH=2`, `VICTORY_WC_NO_BACK=1`, `VICTORY_WC_NO_BACK_HOST=1`,
-`VICTORY_LATE_WAIT_LISTS=48`, `VICTORY_WIDE_SPIN=100`, then
-`victory.exe run <exe> --execute --console series-s`.
+Reference run environment (RX 5600 XT, 1280x720, Series S profile): the full block is in
+[README.md](README.md#how-to-run-it). Keep every variable of it set; changing one at a time is how an A/B is done.
 
 ## Reading logs
 
